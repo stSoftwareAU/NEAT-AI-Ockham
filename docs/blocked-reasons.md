@@ -121,14 +121,13 @@ now answers every aggregate case:
   and labels the candidate `TransformClass::Approximate`, so the full-corpus
   scorer judges the approximation instead of the razor pre-judging it.
 
-Ockham keeps the refusals that mention an aggregate — across three transforms:
-the ablation's `AggregateNeuron`, `AggregateTarget` and `UnknownSquash`, the
-exact collapse's `AggregateTarget`, and the merge's `AggregateTarget` — but none
-of them ends a visit. The collapse and the merge are **alternate rungs**: a
+Ockham keeps the refusals that mention an aggregate — the exact collapse's
+`AggregateTarget` and the merge's `AggregateTarget`, each a pre-check in its own
+transform — but none of them ends a visit. The collapse and the merge are **alternate rungs**: a
 better candidate when they are available, and when they refuse the ladder falls
 through to the core prune, which takes the visit. `AblationSkip` is the skip type
-of the rewrite Issue #182 retired (`ablate_mean`) and of the cleanup cascade the
-other transforms still run through, so no sweep path reads its code today; its
+of the rewrite Issue #182 retired (`ablate_mean`) and of the cleanup cascade
+Issue #295 moved to core, so nothing in Ockham produces it today; its
 mapping is kept correct so a future reader of that enum is not told an aggregate
 is a category. Either way the refusal is a finding about one transform, filed
 under `other` with the skip's own message in the detail, and `aggregate-squash`

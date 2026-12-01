@@ -86,9 +86,11 @@ Ockham keeps what core does not own: which candidate to try, the statistics it
 measures, the sampled screen, the full-corpus scoring, bundling and replay, the
 reports — and the candidate kinds that are not prunes at all (the exact identity
 collapse, the correlated merge, the Issue #103 constant substitution). Those
-three still carry their own rewrites through `ablation::cleanup_cascade`; they
-are the capabilities not yet migrated, and the same rule applies to them when
-their turn comes.
+three keep their own strategy rewrite — which candidate, and the rewrite that is
+the proposal (the collapse, the merge's fitted relation, the substitution's mean
+constant). The structural cleanup after it is core's `cleanup_creature_with`,
+reached through `ablation::core_cleanup` (Issue #295), so Ockham no longer runs
+a cleanup of its own.
 
 Core's report travels with every candidate it built: `prune::PruneDetail` is
 written into the sweep candidate, the screened-out record and the telemetry row,

@@ -9,8 +9,10 @@
 //!
 //! This module tests them. The substitution keeps the **edge** and replaces the
 //! **source**: the hidden neuron becomes a `constant` neuron emitting its
-//! measured mean, its incoming synapses go, and its outgoing synapses — weights
-//! and roles untouched — stay exactly where they were.
+//! measured mean, its incoming synapses go, and its outgoing synapses — roles
+//! untouched — still carry the constant to every target. Core's cleanup then
+//! normalises the constant to bias 1 and moves the mean into its outward
+//! weights, so the contribution `mean × weight` reaches each target unchanged.
 //!
 //! ```text
 //! before:  x → h(TANH) --condition--> IF → output
@@ -34,7 +36,7 @@ use std::fmt;
 
 use neat_core::{CreatureExport, NeuronExport};
 
-use crate::ablation::{RemovedNeuron, StructureSnapshot, first_dead_non_output, remove_neuron};
+use crate::ablation::{RemovedNeuron, StructureSnapshot, core_cleanup};
 use crate::blocked::BlockedReason;
 use crate::fixtures::sort_synapses_canonically;
 use crate::incumbent::validate_creature;
@@ -101,7 +103,7 @@ pub struct ConstantSubstitution {
     pub uuid: String,
     /// Mean the constant emits.
     pub mean: f64,
-    /// Neurons the cascade removed once they fed nothing.
+    /// Neurons core's cleanup removed or folded once they fed nothing.
     pub removed_neurons: Vec<RemovedNeuron>,
     /// Structure before the transform.
     pub before: StructureSnapshot,
@@ -114,8 +116,10 @@ pub struct ConstantSubstitution {
 /// Replace hidden neuron `uuid` with a constant emitting `mean`.
 ///
 /// The incoming half of the neuron is deleted and whatever upstream structure
-/// that leaves feeding nothing cascades away with it; the outgoing half is
-/// preserved byte for byte, roles included. The incumbent is never mutated.
+/// that leaves feeding nothing cascades away with it; the outgoing half
+/// keeps its roles and the constant's contribution `mean × weight` reaches
+/// each target unchanged (core's cleanup may rewrite the constant to bias 1
+/// with the mean in its outward weights). The incumbent is never mutated.
 pub fn substitute_constant(
     incumbent: &CreatureExport,
     uuid: &str,
@@ -159,7 +163,7 @@ pub fn substitute_constant(
         .neurons
         .insert(constant_slot(&working.neurons), constant);
 
-    let removed_neurons = cascade_dead_sources(&mut working);
+    let removed_neurons = core_cleanup(&mut working).map_err(SubstitutionSkip::Invalid)?;
     sort_synapses_canonically(&mut working);
     validate_creature(&working).map_err(|e| SubstitutionSkip::Invalid(e.to_string()))?;
 
@@ -180,32 +184,6 @@ fn constant_slot(neurons: &[NeuronExport]) -> usize {
         .iter()
         .position(|n| n.neuron_type != CONSTANT_TYPE)
         .unwrap_or(neurons.len())
-}
-
-/// Remove every non-output neuron left feeding nothing, until none remain.
-///
-/// A neuron with no outgoing synapse cannot reach an output, so removing it
-/// changes no output value — and NEAT-AI-core rejects one that stays (rules 16
-/// and 18). Only *incoming* edges are deleted with it, so no surviving neuron
-/// loses an input: an `IF` target keeps one edge of each role, and an aggregate
-/// keeps the same arity.
-fn cascade_dead_sources(working: &mut CreatureExport) -> Vec<RemovedNeuron> {
-    let mut removed = Vec::new();
-    while let Some(uuid) = first_dead_non_output(working) {
-        let neuron_type = working
-            .neurons
-            .iter()
-            .find(|n| n.uuid == uuid)
-            .map(|n| n.neuron_type.clone())
-            .unwrap_or_else(|| "hidden".into());
-        removed.push(RemovedNeuron {
-            uuid: uuid.clone(),
-            neuron_type,
-            reason: "no-outgoing",
-        });
-        remove_neuron(working, &uuid);
-    }
-    removed
 }
 
 #[cfg(test)]
@@ -279,28 +257,18 @@ mod tests {
         validate_creature(&result.creature).expect("candidate must validate");
         assert_eq!(incumbent, typed_if_fixture(), "incumbent must be untouched");
 
-        let substituted = result
-            .creature
-            .neurons
-            .iter()
-            .find(|n| n.uuid == "h_cond")
-            .expect("the neuron stays, as a constant");
-        assert_eq!(substituted.neuron_type, "constant");
-        assert_eq!(
-            substituted.squash, None,
-            "rule 15: a constant has no squash"
-        );
-        assert!((substituted.bias - 0.5).abs() < f64::EPSILON);
+        // Core resolves an IF whose condition the substitution made constant.
+        let xs = [-2.0f32, -0.5, 0.0, 0.75, 3.0];
+        for (x, got) in xs.iter().zip(outputs(&result.creature, &xs)) {
+            assert!(
+                (got - x).abs() < 1e-6,
+                "x={x}: the positive branch yields the input, got {got}"
+            );
+        }
         assert!(
-            result
-                .creature
-                .synapses
-                .iter()
-                .any(|s| s.from_uuid == "h_cond"
-                    && s.to_uuid == "h_if"
-                    && s.synapse_type.as_deref() == Some("condition")),
-            "the role-carrying edge must survive untouched: {:?}",
-            result.creature.synapses
+            result.removed_neurons.iter().any(|n| n.uuid == "h_cond"),
+            "h_cond goes with the condition edge: {:?}",
+            result.removed_neurons
         );
         assert!(
             result
@@ -412,14 +380,13 @@ mod tests {
     /// validation failure, never emitted as something to score.
     #[test]
     fn a_candidate_that_fails_validation_is_reported_not_emitted() {
-        // Dropping the `positive` edge leaves the IF neuron short of a role, so
-        // the candidate breaks rule 12 however the substitution is built.
+        // Core repairs a role-short IF exactly, so use a defect it refuses: a
+        // synapse from a neuron uuid that no neuron carries.
         let mut incumbent = typed_if_fixture();
-        incumbent
-            .synapses
-            .retain(|s| s.synapse_type.as_deref() != Some("positive"));
+        incumbent.synapses.push(synapse("ghost", "output-0", 1.0));
         let err = substitute_constant(&incumbent, "h_cond", 0.5).unwrap_err();
         assert!(matches!(err, SubstitutionSkip::Invalid(_)), "{err}");
         assert_eq!(err.blocked_reason(), BlockedReason::ValidationFailed);
+        assert!(err.to_string().contains("ghost"), "{err}");
     }
 }

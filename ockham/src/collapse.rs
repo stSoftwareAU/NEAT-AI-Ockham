@@ -23,7 +23,7 @@ use std::fmt;
 use neat_core::{CreatureExport, SquashType, SynapseExport, parse_squash_name};
 use serde::Serialize;
 
-use crate::ablation::{StructureSnapshot, TransformClass, cleanup_cascade};
+use crate::ablation::{StructureSnapshot, TransformClass, core_cleanup};
 use crate::blocked::BlockedReason;
 use crate::fixtures::sort_synapses_canonically;
 use crate::incumbent::validate_creature;
@@ -293,8 +293,7 @@ pub fn collapse_identity(
         .synapses
         .retain(|s| s.from_uuid != uuid && s.to_uuid != uuid);
 
-    cleanup_cascade(&mut working, &mut Vec::new(), &mut Vec::new())
-        .map_err(|e| CollapseSkip::Invalid(e.to_string()))?;
+    core_cleanup(&mut working).map_err(CollapseSkip::Invalid)?;
     sort_synapses_canonically(&mut working);
 
     let after = StructureSnapshot::of(&working);
