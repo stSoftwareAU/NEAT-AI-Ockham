@@ -3316,7 +3316,10 @@ mod tests {
         let report = run.exact_cleanup.expect("the pre-pass reports");
         assert!(report.changed, "{}", report.summary());
         assert_eq!(report.before.hidden_neurons, 2);
-        assert_eq!(report.after.hidden_neurons, 0);
+        assert_eq!(
+            report.after.hidden_neurons, 1,
+            "core folds one relay: an input-fed one stays"
+        );
         assert!(report.growth_units_saved > 0.0);
         assert!(report.rejected.is_empty(), "{:?}", report.rejected);
         assert_eq!(
@@ -3343,7 +3346,7 @@ mod tests {
                 growth_units_saved,
                 ..
             } => {
-                assert_eq!((hidden_before, hidden_after), (2, 0));
+                assert_eq!((hidden_before, hidden_after), (2, 1));
                 assert!(growth_units_saved > 0.0);
             }
             other => panic!("first journal record must be the cleanup: {other:?}"),
@@ -3356,14 +3359,18 @@ mod tests {
         )
         .unwrap();
         let neurons = best["neurons"].as_array().unwrap();
-        assert_eq!(neurons.len(), 1, "{best}");
-        assert_eq!(neurons[0]["uuid"], "output-0");
-        assert_eq!(neurons[0]["tags"][0]["value"], "output-0");
+        assert_eq!(neurons.len(), 2, "{best}");
+        assert_eq!(neurons[0]["uuid"], "h1");
+        assert_eq!(neurons[0]["tags"][0]["value"], "h1");
+        assert_eq!(neurons[1]["uuid"], "output-0");
+        assert_eq!(neurons[1]["tags"][0]["value"], "output-0");
         assert_eq!(best["tags"][0]["value"], "run");
-        // input-0 → output-0 with the product weight: 2 × 3 × 1.
+        // Core folds h2 into h1 → output-0 (weight 3 × 1); h1 is fed by an
+        // observation input, which core never folds.
         let synapses = best["synapses"].as_array().unwrap();
-        assert_eq!(synapses.len(), 1, "{best}");
-        assert!((synapses[0]["weight"].as_f64().unwrap() - 6.0).abs() <= 1e-9);
+        assert_eq!(synapses.len(), 2, "{best}");
+        assert!((synapses[0]["weight"].as_f64().unwrap() - 2.0).abs() <= 1e-9);
+        assert!((synapses[1]["weight"].as_f64().unwrap() - 3.0).abs() <= 1e-9);
 
         assert_eq!(
             std::fs::read(&creature).unwrap(),
@@ -3428,7 +3435,7 @@ mod tests {
         let tmp = tempfile::tempdir().unwrap();
         let (creature, train) = tagged_identity_chain(tmp.path());
         let cfg = cleanup_config(creature, train, tmp.path().join("out"), true);
-        // 3 neurons score 0.65, the compacted 1 neuron scores 0.55.
+        // 3 neurons score 0.65, the compacted 2 neurons score 0.6.
         let run = establish_run(&cfg, &NeuronCountScorer { per_neuron: 0.05 }).unwrap();
 
         let report = run.exact_cleanup.expect("the pre-pass reports");
@@ -3439,7 +3446,11 @@ mod tests {
             "{:?}",
             report.rejected
         );
-        assert!((run.baseline.score - 0.65).abs() <= 1e-9, "{}", run.baseline.score);
+        assert!(
+            (run.baseline.score - 0.65).abs() <= 1e-9,
+            "{}",
+            run.baseline.score
+        );
         let filed: crate::canonical::CleanupReport = serde_json::from_str(
             &std::fs::read_to_string(cfg.output_dir.join(EXACT_CLEANUP_FILE)).unwrap(),
         )
@@ -3450,14 +3461,17 @@ mod tests {
         )
         .unwrap();
         assert_eq!(best["neurons"].as_array().unwrap().len(), 3);
-        let journal = std::fs::read_to_string(cfg.output_dir.join("experiments.jsonl"))
-            .unwrap_or_default();
+        let journal =
+            std::fs::read_to_string(cfg.output_dir.join("experiments.jsonl")).unwrap_or_default();
         assert!(!journal.contains("exactCleanup"), "{journal}");
         let recorded: crate::baseline::AuthoritativeBaseline = serde_json::from_str(
             &std::fs::read_to_string(cfg.output_dir.join("workspace/baseline.json")).unwrap(),
         )
         .unwrap();
-        assert_eq!(recorded.score, run.baseline.score, "the original's record stands");
+        assert_eq!(
+            recorded.score, run.baseline.score,
+            "the original's record stands"
+        );
     }
 
     #[test]
@@ -3467,7 +3481,11 @@ mod tests {
         let cfg = cleanup_config(creature, train, tmp.path().join("out"), true);
         let run = establish_run(&cfg, &NeuronCountScorer { per_neuron: -0.05 }).unwrap();
         assert!(run.exact_cleanup.expect("reports").changed);
-        assert!((run.baseline.score - 0.45).abs() <= 1e-9, "{}", run.baseline.score);
+        assert!(
+            (run.baseline.score - 0.4).abs() <= 1e-9,
+            "{}",
+            run.baseline.score
+        );
     }
 
     #[test]
@@ -3525,7 +3543,11 @@ mod tests {
             ..cfg.clone()
         };
         establish_run(&again, &on).unwrap();
-        assert_eq!(on.calls.get(), counted.calls.get(), "no change, no extra score");
+        assert_eq!(
+            on.calls.get(),
+            counted.calls.get(),
+            "no change, no extra score"
+        );
         assert_eq!(
             std::fs::read(cfg.output_dir.join("best.json")).unwrap(),
             source,
@@ -7520,6 +7542,8 @@ mod tests {
             1,
             1,
             vec![
+                // Core folds a relay only behind a listed IDENTITY source.
+                crate::fixtures::neuron("hidden", "h_src", 0.0, Some("IDENTITY")),
                 // Collapsible: an IDENTITY passthrough the pre-pass removes.
                 crate::fixtures::neuron("hidden", "h_pass", 0.0, Some("IDENTITY")),
                 // Not collapsible: only the scorer may decide about this one.
@@ -7527,9 +7551,11 @@ mod tests {
                 crate::fixtures::neuron("output", "output-0", 0.0, Some("IDENTITY")),
             ],
             vec![
-                crate::fixtures::synapse("input-0", "h_pass", 1.0),
+                crate::fixtures::synapse("input-0", "h_src", 1.0),
                 crate::fixtures::synapse("input-0", "h_live", 0.5),
-                crate::fixtures::synapse("h_pass", "output-0", 1.0),
+                crate::fixtures::synapse("h_src", "h_pass", 1.0),
+                crate::fixtures::synapse("h_src", "output-0", 0.3),
+                crate::fixtures::synapse("h_pass", "h_live", 1.0),
                 crate::fixtures::synapse("h_live", "output-0", 0.7),
             ],
         );
@@ -7545,9 +7571,9 @@ mod tests {
         let cfg = OckhamConfig {
             exact_cleanup: true,
             // One batch wide enough for every visit the pre-pass leaves: the
-            // surviving neuron and its three edges, all of them candidates the
-            // shared engine builds (#182).
-            candidates: 4,
+            // two surviving neurons and their five edges, all of them
+            // candidates the shared engine builds (#182).
+            candidates: 7,
             ..restart_cfg(
                 creature,
                 train.clone(),
@@ -7568,10 +7594,10 @@ mod tests {
 
         // Coverage counts what is left to screen, not what was proven away.
         let cov = coverage_json(&cfg.output_dir);
-        assert_eq!(cov.hidden, 1, "{cov:?}");
+        assert_eq!(cov.hidden, 2, "{cov:?}");
         assert_eq!(
-            cov.checked, 4,
-            "the surviving neuron and its edges: {cov:?}"
+            cov.checked, 7,
+            "the surviving neurons and their edges: {cov:?}"
         );
 
         // Screen records name the surviving structure only: a verdict about a
@@ -7582,7 +7608,7 @@ mod tests {
                 .iter()
                 .filter(|v| crate::sweep::parse_synapse_key(v).is_none())
                 .collect::<Vec<&String>>(),
-            vec!["h_live"],
+            vec!["h_live", "h_src"],
             "{uuids:?}"
         );
         assert!(

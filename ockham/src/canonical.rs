@@ -6,7 +6,7 @@
 //!
 //! This module is a thin adapter over NEAT-AI-core. Core's
 //! [`neat_core::compact_creature`] in `Safe` mode owns every rewrite rule (and
-//! its name, via [`CompactRule::name`]); Ockham keeps no rule engine of its
+//! its name, via [`neat_core::CompactRule::name`]); Ockham keeps no rule engine of its
 //! own. What Ockham decides is only:
 //!
 //! * the fixed-point loop: core folds one identity relay per call, so the
@@ -31,9 +31,7 @@
 use std::collections::{BTreeMap, HashMap, HashSet};
 use std::fmt;
 
-use neat_core::{
-    CompactMode, CompactOptions, CompactOutcome, CompactRule, CreatureExport, compact_creature,
-};
+use neat_core::{CompactMode, CompactOptions, CompactOutcome, CreatureExport, compact_creature};
 use serde::{Deserialize, Serialize};
 
 use crate::ablation::{StructureSnapshot, growth_units};
@@ -91,7 +89,7 @@ pub struct RemovedNeuron {
     pub uuid: String,
     /// `hidden` or `constant`.
     pub neuron_type: String,
-    /// Core's [`CompactRule::name`] for the step that removed it.
+    /// Core's [`neat_core::CompactRule::name`] for the step that removed it.
     pub rule: String,
 }
 
@@ -116,7 +114,7 @@ pub struct RemovedSynapse {
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub struct RuleTally {
-    /// Core's [`CompactRule::name`].
+    /// Core's [`neat_core::CompactRule::name`].
     pub rule: String,
     /// Rewrites applied.
     pub applications: usize,
@@ -408,6 +406,7 @@ fn removed_synapses(
 mod tests {
     use super::*;
     use crate::fixtures::{creature, neuron, synapse};
+    use neat_core::CompactRule;
 
     /// `input-0 →(2) h1 →(3) h2 →(1) output-0`, all IDENTITY.
     fn identity_chain() -> CreatureExport {
@@ -428,34 +427,79 @@ mod tests {
     }
 
     #[test]
-    fn an_identity_chain_collapses_to_one_direct_synapse() {
+    fn an_identity_chain_folds_the_relay_core_allows() {
         let incumbent = identity_chain();
         let done = canonicalise(&incumbent).unwrap();
         let r = &done.report;
         assert!(r.changed, "{}", r.summary());
-        assert_eq!((r.before.hidden_neurons, r.after.hidden_neurons), (2, 0));
-        assert!(r.passes >= 2, "one fold per call plus the final no-op");
+        // Core refuses to fold a relay fed straight by an observation input,
+        // so `h1` stays and only `h2` folds into `h1 → output-0`.
+        assert_eq!((r.before.hidden_neurons, r.after.hidden_neurons), (2, 1));
+        assert_eq!(
+            r.passes, 2,
+            "one fold, then the no-op that proves the fixed point"
+        );
         assert!(r.growth_units_saved > 0.0);
         assert!(r.rejected.is_empty(), "{:?}", r.rejected);
         assert!(r.collapse_skips.is_empty());
-        assert_eq!(done.creature.synapses.len(), 1);
-        let s = &done.creature.synapses[0];
-        assert_eq!((s.from_uuid.as_str(), s.to_uuid.as_str()), ("input-0", "output-0"));
-        assert!((s.weight - 6.0).abs() <= 1e-9);
-        let removed: Vec<&str> = r.removed_neurons.iter().map(|n| n.uuid.as_str()).collect();
-        assert!(removed.contains(&"h1") && removed.contains(&"h2"), "{removed:?}");
-        assert!(r.removed_neurons.iter().all(|n| n.neuron_type == "hidden"));
+        let edges: Vec<(&str, &str, f64)> = done
+            .creature
+            .synapses
+            .iter()
+            .map(|s| (s.from_uuid.as_str(), s.to_uuid.as_str(), s.weight))
+            .collect();
+        assert_eq!(edges, vec![("input-0", "h1", 2.0), ("h1", "output-0", 3.0)]);
+        assert_eq!(r.removed_neurons.len(), 1);
+        assert_eq!(r.removed_neurons[0].uuid, "h2");
+        assert_eq!(r.removed_neurons[0].neuron_type, "hidden");
         // Rule names are core's, not Ockham's.
-        assert!(
-            r.rules.iter().any(|t| t.rule == CompactRule::IdentityChainFold.name()),
-            "{:?}",
-            r.rules
-        );
-        let neurons: usize = r.rules.iter().map(|t| t.neurons_removed).sum();
-        assert_eq!(neurons, 2);
-        let saved: f64 = r.rules.iter().map(|t| t.growth_units_saved).sum();
-        assert!((saved - r.growth_units_saved).abs() <= 1e-9, "{saved}");
+        let name = CompactRule::IdentityChainFold.name();
+        assert_eq!(r.removed_neurons[0].rule, name);
+        assert_eq!(r.rules.len(), 1);
+        assert_eq!(r.rules[0].rule, name);
+        assert_eq!(r.rules[0].neurons_removed, 1);
+        assert_eq!(r.rules[0].synapses_removed, 1);
+        assert!((r.rules[0].growth_units_saved - r.growth_units_saved).abs() <= 1e-9);
+        // `h1 → h2` and `h2 → output-0` are gone, attributed to the fold.
+        let gone: Vec<(&str, &str, &str)> = r
+            .removed_synapses
+            .iter()
+            .map(|s| (s.from_uuid.as_str(), s.to_uuid.as_str(), s.rule.as_str()))
+            .collect();
+        assert_eq!(gone, vec![("h1", "h2", name), ("h2", "output-0", name)]);
         assert_eq!(incumbent.neurons.len(), 3, "incumbent untouched");
+    }
+
+    #[test]
+    fn a_relay_behind_a_listed_identity_source_folds_to_a_fixed_point() {
+        // `h1` (input-fed, kept) → `r1` → `r2` → output: the relays fold one
+        // per call, so the adapter must loop.
+        let incumbent = creature(
+            1,
+            1,
+            vec![
+                neuron("hidden", "h1", 0.0, Some("IDENTITY")),
+                neuron("hidden", "r1", 0.0, Some("IDENTITY")),
+                neuron("hidden", "r2", 0.0, Some("IDENTITY")),
+                neuron("output", "output-0", 0.0, Some("IDENTITY")),
+            ],
+            vec![
+                synapse("input-0", "h1", 2.0),
+                synapse("h1", "r1", 3.0),
+                synapse("r1", "r2", 5.0),
+                synapse("r2", "output-0", 1.0),
+            ],
+        );
+        let done = canonicalise(&incumbent).unwrap();
+        assert_eq!(done.report.after.hidden_neurons, 1);
+        assert!(done.report.passes >= 3, "{}", done.report.passes);
+        assert_eq!(done.report.removed_neurons.len(), 2);
+        let last = done.creature.synapses.last().unwrap();
+        assert_eq!(
+            (last.from_uuid.as_str(), last.to_uuid.as_str()),
+            ("h1", "output-0")
+        );
+        assert!((last.weight - 15.0).abs() <= 1e-9, "{}", last.weight);
     }
 
     #[test]
