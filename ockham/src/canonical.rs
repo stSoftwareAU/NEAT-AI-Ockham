@@ -527,7 +527,11 @@ mod tests {
         assert!(done.report.removed_neurons.is_empty());
         assert!(done.report.removed_synapses.is_empty());
         assert_eq!(done.report.growth_units_saved, 0.0);
-        assert!(done.report.rejected.is_empty(), "{:?}", done.report.rejected);
+        assert!(
+            done.report.rejected.is_empty(),
+            "{:?}",
+            done.report.rejected
+        );
         assert!(
             done.report.summary().contains("already canonical"),
             "{}",
