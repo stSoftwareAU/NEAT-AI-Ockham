@@ -143,7 +143,7 @@ fn main() {
         total_modelled_ms / 3_600_000.0
     );
     println!(
-        "the pre-pass spends no candidate or full score of its own: the run's \
-         authoritative baseline is the single scorer pass over the result"
+        "the run spends one extra full score, on the compacted creature, to confirm \
+         it does not regress before adopting it"
     );
 }

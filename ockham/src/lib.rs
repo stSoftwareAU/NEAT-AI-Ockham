@@ -93,7 +93,7 @@ pub use baseline::{AuthoritativeBaseline, establish_baseline};
 pub use blocked::{BlockedBreakdown, BlockedReason};
 pub use cancel::CancelToken;
 pub use canonical::{
-    Canonicalisation, CleanupError, CleanupReport, ExactRule, RuleTally, canonicalise,
+    Canonicalisation, CleanupError, CleanupReport, RuleTally, canonicalise,
 };
 pub use cascade::{CascadeEstimate, CascadeIndex, estimate_cut};
 pub use clock::{Clock, ManualClock, SystemClock};
