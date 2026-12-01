@@ -5,7 +5,7 @@
 //! anything, so this pass runs first and removes it. 🪒
 //!
 //! This module is a thin adapter over NEAT-AI-core. Core's
-//! [`neat_core::compact_creature`] in `Safe` mode owns every rewrite rule (and
+//! [`neat_core::compact_creature()`] in `Safe` mode owns every rewrite rule (and
 //! its name, via [`neat_core::CompactRule::name`]); Ockham keeps no rule engine of its
 //! own. What Ockham decides is only:
 //!
