@@ -46,7 +46,7 @@ flowchart LR
 
 ## Test Plan
 
-- `./quality.sh < /dev/null` passed with 931 tests and 0 failures ("All quality checks passed!") on the head before the `constant-merge` test was added. After that, `cargo test --lib ablation` passed (8 passed, 0 failed), and so did `cargo clippy --all-targets -- -D warnings` and `cargo fmt --check`.
+- `./quality.sh < /dev/null` passed on the final head: 932 tests passed, 0 failed ("All quality checks passed!"). `cargo clippy --all-targets -- -D warnings` and `cargo fmt --check` are clean.
 - New adapter tests in `ockham/src/ablation.rs`, all calling `core_cleanup` on real creatures:
   - `core_cleanup_strips_a_chain_that_reaches_no_output`: `no-outgoing` records with the correct types; the kept structure survives.
   - `core_cleanup_folds_a_hidden_neuron_left_with_nothing_to_sum`: a `no-incoming` record; the hidden count drops; compiled outputs are unchanged.
@@ -58,4 +58,5 @@ flowchart LR
   - `a_candidate_that_fails_validation_is_reported_not_emitted`: the old fixture (an `IF` short of its `positive` role) is now repaired by core. The fixture is now a synapse from a uuid no neuron carries. It keeps both existing asserts (`SubstitutionSkip::Invalid`, `BlockedReason::ValidationFailed`) and adds one that the error names `ghost`.
 - Every other existing collapse, merge, substitution and `ockham/tests/prunable_topology.rs` test passed unchanged. That includes the `merge:no-outgoing` and `substitute:no-outgoing` reason checks.
 - Docs updated to match: `docs/pruning-ownership.md`, `docs/blocked-reasons.md`, and the module docs of `ablation.rs` and `substitute.rs`. `cargo test --test pruning_ownership` passed (10 passed).
-- Not done: no collapse, merge or substitution benchmark was re-run, because no such bench exists in `ockham/examples/` for these paths; the exact-cleanup bench was run in #297. Remaining risk: on a creature core refuses (for example a dangling synapse), these three strategies now skip where the old cascade might have emitted a candidate.
+- `cargo run --release --example correlated_merge_bench` (`ockham/examples/correlated_merge_bench.rs`) ran to completion on the head. Of the 860 merge proposals, 9% were confirmed by the full judge, removing 40 neurons and 280 synapses. That matches the fixture's 40 exact twin pairs. Timings were indicative only, taken on a shared host running other jobs.
+- Not done: the bench was not run on the base branch, so there is no before/after comparison. No collapse or substitution bench exists in `ockham/examples/`; the exact-cleanup bench was run in #297. Remaining risk: where core refuses a creature (for example one with a dangling synapse), these three strategies now skip it. The old cascade might have emitted a candidate there.
