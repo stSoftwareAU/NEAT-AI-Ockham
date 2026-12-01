@@ -56,7 +56,7 @@ use neat_core::{CreatureExport, SynapseExport, parse_squash_name};
 use serde::Serialize;
 
 use crate::ablation::{
-    RemovedNeuron, StructureSnapshot, TransformClass, cleanup_cascade, remove_neuron,
+    RemovedNeuron, StructureSnapshot, TransformClass, core_cleanup, remove_neuron,
 };
 use crate::blocked::BlockedReason;
 use crate::fixtures::sort_synapses_canonically;
@@ -239,12 +239,12 @@ pub struct NeuronMerge {
     pub transform_class: TransformClass,
     /// Downstream bias updates, in application order.
     ///
-    /// The compensation's own `bias_z += w * offset` first, then any bias the
-    /// cleanup cascade folded when the merge stranded a constant neuron.
+    /// Only the compensation's own `bias_z += w * offset`: core's cleanup folds
+    /// into weights, not target biases, so it adds no entries here.
     pub bias_updates: Vec<(String, f64, f64)>,
     /// Survivor edges written or merged.
     pub absorbed: Vec<AbsorbedSynapse>,
-    /// Neurons removed (the requested one first, then the cascade).
+    /// Neurons removed (the requested one first, then core's cleanup).
     pub removed_neurons: Vec<RemovedNeuron>,
     /// Structure before the transform.
     pub before: StructureSnapshot,
@@ -368,17 +368,9 @@ pub fn merge_correlated(
         reason: "merged",
     }];
     remove_neuron(&mut working, removed_uuid);
-    // The cascade folds its own biases when it strands a constant neuron, and
-    // those edits are part of what this merge did to the creature: dropped here
-    // the record would under-report the transform it claims to describe.
-    let mut cascade_bias = Vec::new();
-    cleanup_cascade(&mut working, &mut cascade_bias, &mut removed_neurons)
-        .map_err(|e| MergeSkip::Invalid(e.to_string()))?;
-    bias_updates.extend(
-        cascade_bias
-            .into_iter()
-            .map(|c| (c.to_uuid, c.bias_before, c.bias_after)),
-    );
+    // Core's cleanup folds into weights, not target biases, so `bias_updates`
+    // carries only the compensation above; the neurons it removes are recorded.
+    removed_neurons.extend(core_cleanup(&mut working).map_err(MergeSkip::Invalid)?);
     sort_synapses_canonically(&mut working);
 
     let after = StructureSnapshot::of(&working);

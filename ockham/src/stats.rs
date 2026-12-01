@@ -713,7 +713,7 @@ pub enum SourceValueKind {
 }
 
 impl SourceValueKind {
-    /// The `kind` a [`crate::ablation::BiasCompensation`] records for this fold.
+    /// The `kind` label a bias compensation records for this fold.
     pub fn label(self) -> &'static str {
         match self {
             Self::Mean => "mean",

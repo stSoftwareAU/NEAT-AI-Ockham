@@ -1,4 +1,5 @@
-//! Structure snapshots and the exact cleanup cascade (Issue #4).
+//! Structure snapshots and the thin adapter over core's canonical cleanup
+//! (Issue #4, Issue #295).
 //!
 //! The mean-activation neuron and edge transforms this module used to own were
 //! retired in Issue #182: the canonical rewrite engine lives in NEAT-AI-core
@@ -7,28 +8,23 @@
 //!
 //! - [`growth_units`] and [`StructureSnapshot`], the unitless cost proxy every
 //!   candidate is measured by;
-//! - `cleanup_cascade`, the recursive exact cleanup behind the identity
-//!   collapse ([`crate::collapse`]), the correlated merge ([`crate::merge`])
-//!   and the canonicalisation pre-pass ([`crate::canonical`]). Two exact rules,
-//!   in priority order: a listed non-output neuron feeding nothing is removed,
-//!   and a hidden neuron with nothing to sum folds to its constant.
+//! - `core_cleanup`, the one adapter over `neat_core::cleanup_creature_with`
+//!   that the identity collapse ([`crate::collapse`]), the correlated merge
+//!   ([`crate::merge`]) and the constant substitution ([`crate::substitute`])
+//!   run after their own strategy rewrite. Ockham owns no cleanup rules: dead
+//!   structure, hidden neurons with nothing to sum, constant normalisation, `IF`
+//!   repair and canonical order are all core's, and a creature core refuses
+//!   fails closed with an error.
 //!
-//! The cleanup is exact — it never stands a statistic in for something the
-//! creature computes — and it fails closed on structure a bias cannot absorb:
-//! an aggregate target does not sum its inputs, and a typed synapse carries a
-//! role no bias stands in for. Being exact grants nothing: the full-corpus
-//! scorer still decides.
+//! Being exact grants nothing: the full-corpus scorer still decides.
 //!
 //! New rewrite semantics do not belong here. `docs/pruning-ownership.md` is the
 //! checked-in contract: a change to what a prune *does* structurally belongs in
 //! NEAT-AI-core.
 
-use std::collections::HashSet;
 use std::fmt;
 
-use neat_core::{
-    CreatureExport, NeuronExport, SquashType, SynapseExport, apply_squash, parse_squash_name,
-};
+use neat_core::{CleanupOptions, CreatureExport, IfRepair, cleanup_creature_with};
 use serde::Serialize;
 
 use crate::blocked::BlockedReason;
@@ -89,24 +85,6 @@ pub enum TransformClass {
     /// structural repair ran.
     #[default]
     Exact,
-}
-
-/// One downstream bias update.
-#[derive(Debug, Clone, PartialEq, Serialize)]
-#[serde(rename_all = "camelCase")]
-pub struct BiasCompensation {
-    /// Destination neuron UUID.
-    pub to_uuid: String,
-    /// Synapse weight used.
-    pub weight: f64,
-    /// Scalar multiplied by `weight` (`mean_i` or a folded constant).
-    pub source_value: f64,
-    /// Bias before the update.
-    pub bias_before: f64,
-    /// Bias after the update.
-    pub bias_after: f64,
-    /// `mean` for the requested ablation; `constant` for cleanup folds.
-    pub kind: &'static str,
 }
 
 /// A neuron removed during the atomic transform.
@@ -197,12 +175,13 @@ impl AblationSkip {
             // An aggregate squash is one of those shapes since Issue #200: core
             // converts a target left holding one inward edge, folds one left
             // holding none into its bias, and otherwise drops the term as an
-            // approximate transform the scorer judges. No sweep path reads this
-            // enum's code today — `ablate_mean` went to core in #182, and the
-            // cleanup cascade's failures reach a screen as the *calling*
-            // transform's skip — so what this mapping has to get right is that
-            // an aggregate is a finding about a transform, never a category:
-            // `aggregate-squash` is retired.
+            // approximate transform the scorer judges. Ockham has no producer
+            // of this enum left — `ablate_mean` went to core in #182 and the
+            // cleanup went to core's `cleanup_creature_with` in #295, whose
+            // failures reach a screen as the *calling* transform's skip — so
+            // what this mapping has to get right is that an aggregate is a
+            // finding about a transform, never a category: `aggregate-squash`
+            // is retired.
             Self::AggregateNeuron { .. }
             | Self::AggregateTarget { .. }
             | Self::UnknownSquash { .. }
@@ -267,135 +246,58 @@ impl fmt::Display for AblationSkip {
     }
 }
 
-pub(crate) fn cleanup_cascade(
-    working: &mut CreatureExport,
-    compensations: &mut Vec<BiasCompensation>,
-    removed: &mut Vec<RemovedNeuron>,
-) -> Result<(), AblationSkip> {
-    loop {
-        if let Some(uuid) = first_dead_non_output(working) {
-            let neuron_type = neuron_by_uuid(working, &uuid)
-                .map(|n| n.neuron_type.clone())
-                .unwrap_or_else(|| "hidden".into());
-            removed.push(RemovedNeuron {
-                uuid: uuid.clone(),
-                neuron_type,
-                reason: "no-outgoing",
-            });
-            remove_neuron(working, &uuid);
-            continue;
-        }
-        if let Some(uuid) = first_hidden_without_incoming(working) {
-            let neuron = neuron_by_uuid(working, &uuid)
-                .cloned()
-                .ok_or_else(|| AblationSkip::UnknownNeuron(uuid.clone()))?;
-            let squash = squash_of(&neuron)?;
-            if squash.is_aggregate() {
-                return Err(AblationSkip::AggregateNeuron {
-                    uuid: uuid.clone(),
-                    squash: neuron.squash.clone().unwrap_or_default(),
-                });
-            }
-            let constant = f64::from(apply_squash(squash, neuron.bias as f32));
-            if !constant.is_finite() {
-                return Err(AblationSkip::UnknownSquash {
-                    uuid: uuid.clone(),
-                    squash: neuron.squash.clone().unwrap_or_default(),
-                });
-            }
-            let outgoing = synapses_from(working, &uuid);
-            for syn in &outgoing {
-                require_ordinary(syn)?;
-                let target = neuron_by_uuid(working, &syn.to_uuid)
-                    .ok_or_else(|| AblationSkip::UnknownNeuron(syn.to_uuid.clone()))?;
-                reject_aggregate_neuron(target)?;
-            }
-            for syn in outgoing {
-                apply_bias_fold(working, &syn, constant, "constant", compensations)?;
-            }
-            removed.push(RemovedNeuron {
-                uuid: uuid.clone(),
-                neuron_type: "hidden".into(),
-                reason: "no-incoming",
-            });
-            remove_neuron(working, &uuid);
-            continue;
-        }
-        break;
+/// Run core's canonical cleanup over `working` and report what it did.
+///
+/// `splice_identity: false` keeps candidate selection Ockham's: the cleanup
+/// never collapses an `IDENTITY` neuron other than the strategy's own candidate.
+/// `IfRepair::Rewrite` is the policy both core pruning entry points use.
+///
+/// Fails loud: a creature core refuses, or a removed neuron this adapter cannot
+/// type, is an `Err` and leaves `working` unchanged. Records come back removed,
+/// then folded, then merged.
+pub(crate) fn core_cleanup(working: &mut CreatureExport) -> Result<Vec<RemovedNeuron>, String> {
+    let options = CleanupOptions {
+        if_repair: IfRepair::Rewrite,
+        splice_identity: false,
+    };
+    let outcome = cleanup_creature_with(working, options)
+        .map_err(|e| format!("core cleanup refused the creature: {e}"))?;
+    let mut records = Vec::with_capacity(
+        outcome.removed_neurons.len()
+            + outcome.folded_neurons.len()
+            + outcome.merged_constants.len(),
+    );
+    for uuid in &outcome.removed_neurons {
+        let neuron_type = working
+            .neurons
+            .iter()
+            .find(|n| &n.uuid == uuid)
+            .map(|n| n.neuron_type.clone())
+            .ok_or_else(|| {
+                format!("core cleanup removed `{uuid}`, which the creature does not list")
+            })?;
+        records.push(RemovedNeuron {
+            uuid: uuid.clone(),
+            neuron_type,
+            reason: "no-outgoing",
+        });
     }
-    Ok(())
-}
-
-/// UUIDs that are the source of at least one synapse.
-///
-/// One pass over the synapses, so the caller answers "has this neuron any
-/// outgoing?" for every neuron at once. Asking per neuron instead costs a scan
-/// of every synapse per neuron, and the cleanup loop asks on every iteration:
-/// on a 7,000-neuron GRQ forest that quadratic shape was the sweep's dominant
-/// cost, ~300ms per visited neuron (Issue #91).
-fn synapse_sources(working: &CreatureExport) -> HashSet<&str> {
-    working
-        .synapses
-        .iter()
-        .map(|s| s.from_uuid.as_str())
-        .collect()
-}
-
-/// UUIDs that are the destination of at least one synapse. See [`synapse_sources`].
-fn synapse_targets(working: &CreatureExport) -> HashSet<&str> {
-    working
-        .synapses
-        .iter()
-        .map(|s| s.to_uuid.as_str())
-        .collect()
-}
-
-/// The first non-output neuron feeding nothing, or `None`.
-///
-/// Shared with [`crate::substitute`]: a neuron with no outgoing synapse reaches
-/// no output, so removing it changes no output value — and NEAT-AI-core rejects
-/// one that stays (rules 16 and 18).
-pub(crate) fn first_dead_non_output(working: &CreatureExport) -> Option<String> {
-    let sources = synapse_sources(working);
-    working
-        .neurons
-        .iter()
-        .find(|n| n.neuron_type != "output" && !sources.contains(n.uuid.as_str()))
-        .map(|n| n.uuid.clone())
-}
-
-fn first_hidden_without_incoming(working: &CreatureExport) -> Option<String> {
-    let targets = synapse_targets(working);
-    working
-        .neurons
-        .iter()
-        .find(|n| n.neuron_type == "hidden" && !targets.contains(n.uuid.as_str()))
-        .map(|n| n.uuid.clone())
-}
-
-fn apply_bias_fold(
-    working: &mut CreatureExport,
-    syn: &SynapseExport,
-    source_value: f64,
-    kind: &'static str,
-    compensations: &mut Vec<BiasCompensation>,
-) -> Result<(), AblationSkip> {
-    let target = working
-        .neurons
-        .iter_mut()
-        .find(|n| n.uuid == syn.to_uuid)
-        .ok_or_else(|| AblationSkip::UnknownNeuron(syn.to_uuid.clone()))?;
-    let bias_before = target.bias;
-    target.bias += source_value * syn.weight;
-    compensations.push(BiasCompensation {
-        to_uuid: syn.to_uuid.clone(),
-        weight: syn.weight,
-        source_value,
-        bias_before,
-        bias_after: target.bias,
-        kind,
-    });
-    Ok(())
+    for uuid in &outcome.folded_neurons {
+        records.push(RemovedNeuron {
+            uuid: uuid.clone(),
+            neuron_type: "hidden".into(),
+            reason: "no-incoming",
+        });
+    }
+    for uuid in &outcome.merged_constants {
+        records.push(RemovedNeuron {
+            uuid: uuid.clone(),
+            neuron_type: "constant".into(),
+            reason: "constant-merge",
+        });
+    }
+    *working = outcome.creature;
+    Ok(records)
 }
 
 /// Remove `uuid` and every synapse incident to it.
@@ -406,56 +308,12 @@ pub(crate) fn remove_neuron(working: &mut CreatureExport, uuid: &str) {
         .retain(|s| s.from_uuid != uuid && s.to_uuid != uuid);
 }
 
-/// Every synapse leaving `uuid`.
-fn synapses_from(working: &CreatureExport, uuid: &str) -> Vec<SynapseExport> {
-    working
-        .synapses
-        .iter()
-        .filter(|s| s.from_uuid == uuid)
-        .cloned()
-        .collect()
-}
-
-fn neuron_by_uuid<'a>(working: &'a CreatureExport, uuid: &str) -> Option<&'a NeuronExport> {
-    working.neurons.iter().find(|n| n.uuid == uuid)
-}
-
-fn require_ordinary(syn: &SynapseExport) -> Result<(), AblationSkip> {
-    match &syn.synapse_type {
-        Some(ty) => Err(AblationSkip::TypedSynapse {
-            from_uuid: syn.from_uuid.clone(),
-            to_uuid: syn.to_uuid.clone(),
-            synapse_type: ty.clone(),
-        }),
-        None => Ok(()),
-    }
-}
-
-fn reject_aggregate_neuron(neuron: &NeuronExport) -> Result<(), AblationSkip> {
-    let squash = squash_of(neuron)?;
-    if squash.is_aggregate() {
-        Err(AblationSkip::AggregateTarget {
-            uuid: neuron.uuid.clone(),
-            squash: neuron.squash.clone().unwrap_or_else(|| "IDENTITY".into()),
-        })
-    } else {
-        Ok(())
-    }
-}
-
-fn squash_of(neuron: &NeuronExport) -> Result<SquashType, AblationSkip> {
-    let name = neuron.squash.as_deref().unwrap_or("IDENTITY");
-    parse_squash_name(name).map_err(|_| AblationSkip::UnknownSquash {
-        uuid: neuron.uuid.clone(),
-        squash: name.to_string(),
-    })
-}
-
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::fixtures::{creature, neuron, synapse, typed_synapse};
+    use crate::fixtures::{creature, neuron, synapse};
     use crate::incumbent::validate_creature;
+    use neat_core::compile_creature;
 
     /// The folded constants come back through an `f32` activation, so the
     /// tolerance is `f32`-sized rather than the `f64` one exact arithmetic
@@ -496,86 +354,118 @@ mod tests {
     }
 
     #[test]
-    fn the_cascade_strips_a_chain_that_reaches_no_output() {
+    fn core_cleanup_strips_a_chain_that_reaches_no_output() {
         // Dropping the leaf's only outgoing edge strands the leaf, and
         // stranding the leaf strands `h_up` behind it.
         let mut working = chain_plus_keep();
         working
             .synapses
             .retain(|s| !(s.from_uuid == "h_leaf" && s.to_uuid == "output-0"));
-        let mut compensations = Vec::new();
-        let mut removed = Vec::new();
-        cleanup_cascade(&mut working, &mut compensations, &mut removed).unwrap();
-        let gone: Vec<(&str, &str)> = removed
+        let removed = core_cleanup(&mut working).unwrap();
+        let mut gone: Vec<(&str, &str, &str)> = removed
             .iter()
-            .map(|n| (n.uuid.as_str(), n.reason))
+            .map(|n| (n.uuid.as_str(), n.neuron_type.as_str(), n.reason))
             .collect();
+        gone.sort();
         assert_eq!(
             gone,
-            vec![("h_leaf", "no-outgoing"), ("h_up", "no-outgoing")],
+            vec![
+                ("h_leaf", "hidden", "no-outgoing"),
+                ("h_up", "hidden", "no-outgoing")
+            ],
             "{gone:?}"
         );
-        assert_eq!(
-            working
-                .neurons
-                .iter()
-                .map(|n| n.uuid.as_str())
-                .collect::<Vec<_>>(),
-            vec!["h_keep", "output-0"]
+        let mut kept: Vec<&str> = working.neurons.iter().map(|n| n.uuid.as_str()).collect();
+        kept.sort();
+        assert!(
+            kept.contains(&"h_keep") && kept.contains(&"output-0"),
+            "{kept:?}"
         );
-        assert!(compensations.is_empty(), "nothing was worth folding");
+        assert!(
+            !kept.contains(&"h_up") && !kept.contains(&"h_leaf"),
+            "{kept:?}"
+        );
         validate_creature(&working).unwrap();
     }
 
     #[test]
-    fn the_cascade_folds_a_hidden_neuron_left_with_nothing_to_sum() {
+    fn core_cleanup_folds_a_hidden_neuron_left_with_nothing_to_sum() {
         // `h_up` has no incoming edge, so it activates to IDENTITY(0.1) on
         // every record and that constant belongs in what reads it.
         let mut working = chain_plus_keep();
         working.synapses.retain(|s| s.to_uuid != "h_up");
-        let mut compensations = Vec::new();
-        let mut removed = Vec::new();
-        cleanup_cascade(&mut working, &mut compensations, &mut removed).unwrap();
+        let before = working.clone();
+        let hidden_before = StructureSnapshot::of(&before).hidden_neurons;
+        let removed = core_cleanup(&mut working).unwrap();
         assert!(
-            removed
-                .iter()
-                .any(|n| n.uuid == "h_up" && n.reason == "no-incoming"),
+            removed.iter().any(|n| n.uuid == "h_up"
+                && n.reason == "no-incoming"
+                && n.neuron_type == "hidden"),
             "{removed:?}"
         );
-        let folded = compensations
-            .iter()
-            .find(|c| c.to_uuid == "h_leaf")
-            .expect("the constant lands in what read it");
-        assert_eq!(folded.kind, "constant");
-        assert!(close(folded.bias_after, 0.1), "{}", folded.bias_after);
+        assert!(StructureSnapshot::of(&working).hidden_neurons < hidden_before);
+        let mut a = compile_creature(&before).unwrap();
+        let mut b = compile_creature(&working).unwrap();
+        for x in [-1.5_f32, 0.0, 0.7, 3.0] {
+            let want = f64::from(a.activate(&[x], 1)[0]);
+            let got = f64::from(b.activate(&[x], 1)[0]);
+            assert!(close(want, got), "x={x}: {want} vs {got}");
+        }
         validate_creature(&working).unwrap();
     }
 
     #[test]
-    fn the_cascade_fails_closed_on_structure_a_bias_cannot_absorb() {
-        // `h_src` is left with nothing to sum, but what reads it is an `IF`
-        // arm: no bias stands in for a role, so the cleanup refuses rather
-        // than guessing.
-        let mut working = creature(
-            1,
-            1,
-            vec![
-                neuron("hidden", "h_src", 0.5, Some("IDENTITY")),
-                neuron("hidden", "h_if", 0.0, Some("IF")),
-                neuron("output", "output-0", 0.0, Some("IDENTITY")),
-            ],
-            vec![
-                synapse("input-0", "h_src", 1.0),
-                typed_synapse("h_src", "h_if", 1.0, "condition"),
-                typed_synapse("input-0", "h_if", 1.0, "positive"),
-                typed_synapse("input-0", "h_if", -1.0, "negative"),
-                synapse("h_if", "output-0", 1.0),
-            ],
+    fn core_cleanup_records_surplus_constants_core_merges() {
+        // Four constants (bias 1.0) feed the output with weights summing to
+        // 1.0; core caps support constants, so at least one must merge away.
+        let constants = ["c0", "c1", "c2", "c3"];
+        let mut neurons = vec![neuron("output", "output-0", 0.0, Some("IDENTITY"))];
+        let mut synapses = vec![synapse("input-0", "output-0", 1.0)];
+        for (c, w) in constants.iter().zip([0.1, 0.2, 0.3, 0.4]) {
+            neurons.push(neuron("constant", c, 1.0, None));
+            synapses.push(synapse(c, "output-0", w));
+        }
+        let mut working = creature(1, 1, neurons, synapses);
+        let removed = core_cleanup(&mut working).unwrap();
+        let merged: Vec<&RemovedNeuron> = removed
+            .iter()
+            .filter(|n| n.reason == "constant-merge")
+            .collect();
+        assert!(!merged.is_empty(), "{removed:?}");
+        for record in &merged {
+            assert_eq!(record.neuron_type, "constant", "{record:?}");
+            assert!(
+                !working.neurons.iter().any(|n| n.uuid == record.uuid),
+                "{} still present",
+                record.uuid
+            );
+        }
+        let constants_left = working
+            .neurons
+            .iter()
+            .filter(|n| n.neuron_type == "constant")
+            .count();
+        assert!(constants_left <= 3, "{constants_left} constants left");
+        let mut b = compile_creature(&working).unwrap();
+        for x in [-1.5_f32, 0.0, 0.7, 3.0] {
+            let want = f64::from(x) + 1.0;
+            let got = f64::from(b.activate(&[x], 1)[0]);
+            assert!((got - want).abs() < 1e-5, "x={x}: {got} vs {want}");
+        }
+        validate_creature(&working).unwrap();
+    }
+
+    #[test]
+    fn core_cleanup_fails_loud_on_a_creature_core_refuses() {
+        let mut working = chain_plus_keep();
+        working.synapses.push(synapse("h_keep", "ghost", 1.0));
+        let before = working.clone();
+        let err = core_cleanup(&mut working).unwrap_err();
+        assert!(err.contains("ghost"), "{err}");
+        assert_eq!(
+            working, before,
+            "a refused cleanup leaves the creature as it was"
         );
-        working.synapses.retain(|s| s.to_uuid != "h_src");
-        let err = cleanup_cascade(&mut working, &mut Vec::new(), &mut Vec::new()).unwrap_err();
-        assert!(matches!(err, AblationSkip::TypedSynapse { .. }), "{err}");
-        assert_eq!(err.blocked_reason(), BlockedReason::Other);
     }
 
     #[test]

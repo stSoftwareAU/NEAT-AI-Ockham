@@ -121,14 +121,13 @@ now answers every aggregate case:
   and labels the candidate `TransformClass::Approximate`, so the full-corpus
   scorer judges the approximation instead of the razor pre-judging it.
 
-Ockham keeps the refusals that mention an aggregate — across three transforms:
-the ablation's `AggregateNeuron`, `AggregateTarget` and `UnknownSquash`, the
-exact collapse's `AggregateTarget`, and the merge's `AggregateTarget` — but none
-of them ends a visit. The collapse and the merge are **alternate rungs**: a
+Ockham keeps the refusals that mention an aggregate — the exact collapse's
+`AggregateTarget` and the merge's `AggregateTarget`, each a pre-check in its own
+transform — but none of them ends a visit. The collapse and the merge are **alternate rungs**: a
 better candidate when they are available, and when they refuse the ladder falls
 through to the core prune, which takes the visit. `AblationSkip` is the skip type
-of the rewrite Issue #182 retired (`ablate_mean`) and of the cleanup cascade the
-other transforms still run through, so no sweep path reads its code today; its
+of the rewrite Issue #182 retired (`ablate_mean`) and of the cleanup cascade
+Issue #295 moved to core, so nothing in Ockham produces it today; its
 mapping is kept correct so a future reader of that enum is not told an aggregate
 is a category. Either way the refusal is a finding about one transform, filed
 under `other` with the skip's own message in the detail, and `aggregate-squash`
@@ -175,22 +174,39 @@ flowchart LR
         H -->|condition| I[IF]
         I --> O[output]
     end
-    subgraph after
+    subgraph substituted
         C["h (constant = mean)"] -->|condition| I2[IF]
         I2 --> O2[output]
     end
+    subgraph cleaned ["after core cleanup"]
+        I3["IF resolved to IDENTITY<br/>over the branch the mean selects"] --> O3[output]
+    end
 ```
+
+The middle stage is Ockham's rewrite; the last is what core's cleanup
+(Issue #295) makes of it. Where the constant feeds an `IF` condition, the
+constant goes with the `IF`. Where it feeds summing or aggregate targets, it
+stays, normalised to bias 1 (core keeps its own bias where that rescale would
+round a term reaching an `IF` condition or a discontinuous squash), unless the
+cap of three support constants merges it
+into an existing one.
 
 - the hidden neuron becomes a `constant` neuron emitting its measured mean;
 - its **incoming** synapses go, and whatever upstream structure that leaves
   feeding nothing cascades away with it — that is the pruning;
-- its **outgoing** synapses stay untouched, weights and roles included, so the
-  aggregate target still reads a value on the same edge, `MEAN` still averages
-  the same arity and an `IF` still has one edge of each role (NEAT-AI-core
-  rule 12).
+- its **outgoing** synapses still carry the constant to every target, and
+  NEAT-AI-core's canonical cleanup (Issue #295) then normalises the constant to
+  bias 1 and moves the mean into those weights, so `mean × weight` reaches each
+  target unchanged. Aggregate targets such as `MEAN` keep the same arity where
+  the edge remains.
+
+Where the constant is an `IF`'s **condition**, the creature now decides it, so
+core rewrites that `IF` exactly into an `IDENTITY` over the branch the mean
+selects (a positive mean keeps the positive branch); the constant and the
+condition edge go with the other branch.
 
 The claim being made is the razor's usual one — *this neuron's output is close
-enough to its mean* — and nothing downstream is rewritten. It is not, however,
+enough to its mean* — and core's downstream rewrites are exact given it. It is not, however,
 a *weaker* claim than the bias fold: folding a mean into a summing target is
 linear, whereas pinning a `MEAN`, `MINIMUM` or `IF` **condition** input to its
 mean can change which branch the target takes. That is why this is a proposal
@@ -206,9 +222,12 @@ scorer like any other, and only the scorer accepts a cut.
 
 A substituted candidate is scored under a third kind, `constant`, beside
 `identity` and `ablation`, in `screens/<host>.jsonl` and in the journal. An
-accepted one removes a hidden neuron and the structure that fed it, and leaves a
-`constant` neuron in its place — so `cut:` counts it as a cut (the hidden neuron
-is gone) while `neurons.len()` falls by one less than the cut count. The growth
+accepted one removes a hidden neuron and the structure that fed it, so `cut:`
+counts it as a cut (the hidden neuron is gone). It does not always leave a
+`constant` neuron in its place: core's cleanup may normalise the constant to
+bias 1, merge it into an existing support constant, or remove it with an `IF`
+it resolved. So `neurons.len()` does not fall by a fixed
+amount relative to the cut count. The growth
 proxy Ockham reports, `hidden + synapses / 10`, moves the same way the scorer's
 own cost of growth does, and the scorer is what accepts the trade.
 
