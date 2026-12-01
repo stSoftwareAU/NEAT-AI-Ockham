@@ -9,24 +9,28 @@
 //!
 //! This module tests them. The substitution keeps the **edge** and replaces the
 //! **source**: the hidden neuron becomes a `constant` neuron emitting its
-//! measured mean, its incoming synapses go, and its outgoing synapses — roles
-//! untouched — still carry the constant to every target. Core's cleanup then
+//! measured mean, its incoming synapses go, and its outgoing synapses still
+//! carry the constant to every target. Core's cleanup (Issue #295) then
 //! normalises the constant to bias 1 and moves the mean into its outward
-//! weights, so the contribution `mean × weight` reaches each target unchanged.
+//! weights, so the contribution `mean × weight` reaches each target unchanged
+//! (the weights themselves are not untouched).
 //!
 //! ```text
 //! before:  x → h(TANH) --condition--> IF → output
 //! after:        c=mean(h) --condition--> IF → output      (x's branch cascades away)
+//! then:    core resolves the IF to the branch the mean selects (IDENTITY)
 //! ```
 //!
 //! Two things follow, and they are why this is safe where the bias fold is not:
 //!
-//! - the aggregate target still reads a value on the same synapse, so `MEAN`
-//!   still averages the same number of inputs and an `IF` still has one edge of
-//!   each role (NEAT-AI-core rule 12);
-//! - nothing downstream is rewritten, so the approximation is exactly the one
-//!   the razor already makes — *this neuron's output is close enough to its
-//!   mean* — and no worse.
+//! - an aggregate target such as `MEAN` still reads a value on the same synapse
+//!   where the edge remains, so it keeps the same arity;
+//! - where the constant is an `IF`'s **condition**, the creature now decides it,
+//!   so core rewrites that `IF` exactly into an `IDENTITY` over the branch the
+//!   mean selects (mean > 0 keeps the positive branch); the constant and the
+//!   condition edge go with the other branch. That resolution is exact, so the
+//!   approximation is still just the razor's — *this neuron's output is close
+//!   enough to its mean* — and no worse.
 //!
 //! It is still only a **proposal**. The candidate faces `creature.validate()`,
 //! the sampled screen and the authoritative full scorer like any other, and the

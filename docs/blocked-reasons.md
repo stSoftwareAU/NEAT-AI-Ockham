@@ -183,13 +183,19 @@ flowchart LR
 - the hidden neuron becomes a `constant` neuron emitting its measured mean;
 - its **incoming** synapses go, and whatever upstream structure that leaves
   feeding nothing cascades away with it — that is the pruning;
-- its **outgoing** synapses stay untouched, weights and roles included, so the
-  aggregate target still reads a value on the same edge, `MEAN` still averages
-  the same arity and an `IF` still has one edge of each role (NEAT-AI-core
-  rule 12).
+- its **outgoing** synapses still carry the constant to every target, and
+  NEAT-AI-core's canonical cleanup (Issue #295) then normalises the constant to
+  bias 1 and moves the mean into those weights, so `mean × weight` reaches each
+  target unchanged. Aggregate targets such as `MEAN` keep the same arity where
+  the edge remains.
+
+Where the constant is an `IF`'s **condition**, the creature now decides it, so
+core rewrites that `IF` exactly into an `IDENTITY` over the branch the mean
+selects (a positive mean keeps the positive branch); the constant and the
+condition edge go with the other branch.
 
 The claim being made is the razor's usual one — *this neuron's output is close
-enough to its mean* — and nothing downstream is rewritten. It is not, however,
+enough to its mean* — and core's downstream rewrites are exact given it. It is not, however,
 a *weaker* claim than the bias fold: folding a mean into a summing target is
 linear, whereas pinning a `MEAN`, `MINIMUM` or `IF` **condition** input to its
 mean can change which branch the target takes. That is why this is a proposal

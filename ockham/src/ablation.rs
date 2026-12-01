@@ -415,6 +415,47 @@ mod tests {
     }
 
     #[test]
+    fn core_cleanup_records_surplus_constants_core_merges() {
+        // Four constants (bias 1.0) feed the output with weights summing to
+        // 1.0; core caps support constants, so at least one must merge away.
+        let constants = ["c0", "c1", "c2", "c3"];
+        let mut neurons = vec![neuron("output", "output-0", 0.0, Some("IDENTITY"))];
+        let mut synapses = vec![synapse("input-0", "output-0", 1.0)];
+        for (c, w) in constants.iter().zip([0.1, 0.2, 0.3, 0.4]) {
+            neurons.push(neuron("constant", c, 1.0, None));
+            synapses.push(synapse(c, "output-0", w));
+        }
+        let mut working = creature(1, 1, neurons, synapses);
+        let removed = core_cleanup(&mut working).unwrap();
+        let merged: Vec<&RemovedNeuron> = removed
+            .iter()
+            .filter(|n| n.reason == "constant-merge")
+            .collect();
+        assert!(!merged.is_empty(), "{removed:?}");
+        for record in &merged {
+            assert_eq!(record.neuron_type, "constant", "{record:?}");
+            assert!(
+                !working.neurons.iter().any(|n| n.uuid == record.uuid),
+                "{} still present",
+                record.uuid
+            );
+        }
+        let constants_left = working
+            .neurons
+            .iter()
+            .filter(|n| n.neuron_type == "constant")
+            .count();
+        assert!(constants_left <= 3, "{constants_left} constants left");
+        let mut b = compile_creature(&working).unwrap();
+        for x in [-1.5_f32, 0.0, 0.7, 3.0] {
+            let want = f64::from(x) + 1.0;
+            let got = f64::from(b.activate(&[x], 1)[0]);
+            assert!((got - want).abs() < 1e-5, "x={x}: {got} vs {want}");
+        }
+        validate_creature(&working).unwrap();
+    }
+
+    #[test]
     fn core_cleanup_fails_loud_on_a_creature_core_refuses() {
         let mut working = chain_plus_keep();
         working.synapses.push(synapse("h_keep", "ghost", 1.0));
