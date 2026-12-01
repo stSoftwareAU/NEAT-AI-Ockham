@@ -21,6 +21,7 @@ The duplicated cascade cleanup used by IDENTITY collapse, correlated merge and c
 
 - `feedback_loop: true` is passed to core. This is the conservative setting: backward synapses are kept and the COMPLEMENT bypass stays guarded. It is an assumption, because the issue does not say which training flag Ockham's scorer implies.
 - Adoption needs three things: the result validates, its growth units do not rise, and its full score is `>=` the original's. A tie adopts the compacted creature. Any failure calls `CleanupReport::retain_original`, which sets `changed: false`, records the reason in `rejected` and writes no journal record. Scoring the original failing still fails the run, as before.
+- The adapter takes each removed neuron's type from the supplied creature, not from the creature handed to the current core call. Core can retype a hidden neuron to `constant` in one call (zero-weight prune and cleanup) and fold it in the next; reading the type from the supplied creature means it is still counted as a hidden neuron, so the per-rule `growthUnitsSaved` adds up to the report total and `removedNeurons[].neuronType` stays `hidden`.
 - The JSON field names are unchanged, but `rule` values are now core's `CompactRule::name()` strings (camelCase, e.g. `identityChainFold`). `collapseSkips` is kept for schema stability but is always empty. A removed synapse whose removal core does not attribute carries `unattributed`. `ExactRule` was removed from the public re-exports and the `rule` fields are now `String`.
 - The pre-pass costs one extra full score, and only when compaction changed something: the original and the compacted creature are each scored once. The baseline of whichever creature is kept is reused, so `establish_baseline` never runs a third time.
 
@@ -61,12 +62,13 @@ Bench (`cargo run --release --example exact_cleanup_bench`; timings are indicati
 
 ## Test Plan
 
-- `./quality.sh < /dev/null` on the final head: passed ("All quality checks passed!"; 918 tests passed, 0 failed).
+- `./quality.sh < /dev/null` on the head before the review-fix commit: passed ("All quality checks passed!"; 918 tests passed, 0 failed). After the review fix, `cargo test --lib canonical` passed (10 passed, 0 failed); the worker re-runs the full quality gate on the final head.
 - New adapter tests in `ockham/src/canonical.rs`:
   - `an_identity_chain_folds_the_relay_core_allows`
   - `a_relay_behind_a_listed_identity_source_folds_to_a_fixed_point`: needs more than one core call, so it shows the fixed-point loop is needed.
-  - `an_already_canonical_creature_is_unchanged`
-  - `an_invalid_incumbent_is_refused`
+  - `an_already_canonical_creature_is_unchanged`: also asserts `rejected` is empty and `summary()` contains "already canonical", as the base test did.
+  - `an_invalid_incumbent_is_refused`: also asserts the error text contains "before cleanup", as the base test did.
+  - `a_hidden_neuron_retyped_to_constant_before_folding_is_reported_as_hidden`: fixture `input-0 →(0.0) h_const(TANH) →(2.0) output-0` plus `input-0 →(1.0) output-0`. Asserts the removed neuron is typed `hidden`, the per-rule `growth_units_saved` sums to the report total, and per-rule `neurons_removed` sums to `removed_neurons.len()`. Red-checked: with the type map built from the per-call creature it fails (`left: "constant"`, `right: "hidden"`).
   - `retain_original_resets_the_report_and_records_why`
   - `the_report_is_deterministic`
   - `the_report_round_trips_through_json_with_camel_case_fields`

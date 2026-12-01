@@ -288,6 +288,14 @@ pub fn canonicalise(incumbent: &CreatureExport) -> Result<Canonicalisation, Clea
         mode: CompactMode::Safe,
         feedback_loop: true,
     };
+    // Types come from the supplied creature, not from `working`: core may
+    // retype a hidden neuron (e.g. to `constant`) in one call and remove it in
+    // the next, and it must still be counted and reported as hidden.
+    let types: HashMap<&str, &str> = incumbent
+        .neurons
+        .iter()
+        .map(|n| (n.uuid.as_str(), n.neuron_type.as_str()))
+        .collect();
     let mut working = incumbent.clone();
     // Rule of the step that removed each neuron, for synapse attribution.
     let mut removed_by: HashMap<String, String> = HashMap::new();
@@ -307,11 +315,6 @@ pub fn canonicalise(incumbent: &CreatureExport) -> Result<Canonicalisation, Clea
         if done.outcome == CompactOutcome::NoOp {
             break;
         }
-        let types: HashMap<&str, &str> = working
-            .neurons
-            .iter()
-            .map(|n| (n.uuid.as_str(), n.neuron_type.as_str()))
-            .collect();
         for step in &done.steps {
             let name = step.rule.name();
             let hidden = step
@@ -524,6 +527,12 @@ mod tests {
         assert!(done.report.removed_neurons.is_empty());
         assert!(done.report.removed_synapses.is_empty());
         assert_eq!(done.report.growth_units_saved, 0.0);
+        assert!(done.report.rejected.is_empty(), "{:?}", done.report.rejected);
+        assert!(
+            done.report.summary().contains("already canonical"),
+            "{}",
+            done.report.summary()
+        );
         assert_eq!(done.creature, incumbent);
     }
 
@@ -531,10 +540,45 @@ mod tests {
     fn an_invalid_incumbent_is_refused() {
         let mut bad = identity_chain();
         bad.synapses.push(synapse("input-0", "nowhere", 1.0));
-        assert!(matches!(
-            canonicalise(&bad),
-            Err(CleanupError::InvalidIncumbent(_))
-        ));
+        let err = canonicalise(&bad).unwrap_err();
+        assert!(matches!(err, CleanupError::InvalidIncumbent(_)), "{err:?}");
+        assert!(err.to_string().contains("before cleanup"), "{err}");
+    }
+
+    #[test]
+    fn a_hidden_neuron_retyped_to_constant_before_folding_is_reported_as_hidden() {
+        // `h_const`'s only inbound synapse has weight 0.0, so core retypes it
+        // to `constant` in one call and folds it away in a later one. The
+        // report must still count and type it as the hidden neuron it was.
+        let incumbent = creature(
+            1,
+            1,
+            vec![
+                neuron("hidden", "h_const", 0.0, Some("TANH")),
+                neuron("output", "output-0", 0.0, Some("IDENTITY")),
+            ],
+            vec![
+                synapse("input-0", "h_const", 0.0),
+                synapse("h_const", "output-0", 2.0),
+                synapse("input-0", "output-0", 1.0),
+            ],
+        );
+        let done = canonicalise(&incumbent).unwrap();
+        let r = &done.report;
+        assert!(r.changed, "{}", r.summary());
+        assert_eq!((r.before.hidden_neurons, r.after.hidden_neurons), (1, 0));
+        assert_eq!(r.removed_neurons.len(), 1, "{:?}", r.removed_neurons);
+        assert_eq!(r.removed_neurons[0].uuid, "h_const");
+        assert_eq!(r.removed_neurons[0].neuron_type, "hidden");
+        let per_rule_growth: f64 = r.rules.iter().map(|t| t.growth_units_saved).sum();
+        assert!(
+            (per_rule_growth - r.growth_units_saved).abs() <= 1e-9,
+            "per-rule {per_rule_growth} vs total {}: {:?}",
+            r.growth_units_saved,
+            r.rules
+        );
+        let per_rule_neurons: usize = r.rules.iter().map(|t| t.neurons_removed).sum();
+        assert_eq!(per_rule_neurons, r.removed_neurons.len());
     }
 
     #[test]
