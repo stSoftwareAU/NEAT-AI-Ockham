@@ -357,20 +357,31 @@ fn exact_cleanup_pre_pass(
     if report.changed {
         let candidate = Incumbent::from_creature(done.creature, "ockham-canonical")
             .map_err(|e| e.to_string())?;
-        let compacted = score(&candidate)?;
-        if compacted.score < original.score {
-            let reason = format!(
-                "compacted creature scored {} below the original {}; keeping the original",
-                compacted.score, original.score
-            );
-            log::warn(&format!("exact cleanup: {reason}"));
-            report.retain_original(reason);
-            // The compacted score wrote `baseline.json` last; restore the original's.
+        // The compacted score wrote `baseline.json` last (or failed part-way),
+        // so a kept original needs its own record restored.
+        let restore_original = || -> Result<(), String> {
             let json = serde_json::to_string_pretty(&original).map_err(|e| e.to_string())?;
             std::fs::write(workspace.join("baseline.json"), json)
-                .map_err(|e| format!("baseline.json: {e}"))?;
-        } else {
-            adopted = Some((candidate, compacted));
+                .map_err(|e| format!("baseline.json: {e}"))
+        };
+        match score(&candidate) {
+            Err(e) => {
+                let reason =
+                    format!("scoring the compacted creature failed: {e}; keeping the original");
+                log::warn(&format!("exact cleanup: {reason}"));
+                report.retain_original(reason);
+                restore_original()?;
+            }
+            Ok(compacted) if compacted.score < original.score => {
+                let reason = format!(
+                    "compacted creature scored {} below the original {}; keeping the original",
+                    compacted.score, original.score
+                );
+                log::warn(&format!("exact cleanup: {reason}"));
+                report.retain_original(reason);
+                restore_original()?;
+            }
+            Ok(compacted) => adopted = Some((candidate, compacted)),
         }
     }
 
@@ -3253,6 +3264,38 @@ mod tests {
         (creature, train)
     }
 
+    /// Like [`tagged_identity_chain`], but `input-0 → h1 → r1 → r2 → output-0`
+    /// so core makes at least two rewrites.
+    fn tagged_relay_chain(tmp: &std::path::Path) -> (std::path::PathBuf, std::path::PathBuf) {
+        use crate::fixtures::{neuron, synapse};
+        let c = crate::fixtures::creature(
+            1,
+            1,
+            vec![
+                neuron("hidden", "h1", 0.0, Some("IDENTITY")),
+                neuron("hidden", "r1", 0.0, Some("IDENTITY")),
+                neuron("hidden", "r2", 0.0, Some("IDENTITY")),
+                neuron("output", "output-0", 0.0, Some("IDENTITY")),
+            ],
+            vec![
+                synapse("input-0", "h1", 2.0),
+                synapse("h1", "r1", 3.0),
+                synapse("r1", "r2", 1.0),
+                synapse("r2", "output-0", 1.0),
+            ],
+        );
+        let creature = tmp.join("creature.json");
+        std::fs::write(&creature, neat_core::creature_to_json_pretty(&c).unwrap()).unwrap();
+        let train = tmp.join("train");
+        std::fs::create_dir(&train).unwrap();
+        write_bin_file(
+            &train.join("0.bin"),
+            &[(vec![1.0f32], vec![1.0f32]), (vec![2.0], vec![2.0])],
+        )
+        .unwrap();
+        (creature, train)
+    }
+
     /// A scorer that counts how many times the run asked it to score.
     struct CountingScorer {
         inner: ScriptedScorer,
@@ -3382,12 +3425,15 @@ mod tests {
     #[test]
     fn the_exact_pre_pass_costs_one_comparison_score_not_one_per_rewrite() {
         let tmp = tempfile::tempdir().unwrap();
-        let (creature, train) = tagged_identity_chain(tmp.path());
+        let (creature, train) = tagged_relay_chain(tmp.path());
 
         let with = CountingScorer::new(0.9, 0.1);
         let on = cleanup_config(creature.clone(), train.clone(), tmp.path().join("on"), true);
         let run = establish_run(&on, &with).unwrap();
-        assert!(run.exact_cleanup.expect("reports").changed);
+        let report = run.exact_cleanup.expect("reports");
+        assert!(report.changed);
+        let applications: usize = report.rules.iter().map(|t| t.applications).sum();
+        assert!(applications >= 2, "positive control: {:?}", report.rules);
 
         let without = CountingScorer::new(0.9, 0.1);
         let off = cleanup_config(creature, train, tmp.path().join("off"), false);
@@ -3397,7 +3443,7 @@ mod tests {
         assert_eq!(
             with.calls.get(),
             without.calls.get() + 1,
-            "two rewrites cost one extra full score of the compacted creature, no more"
+            "the original and the compacted creature are each scored once"
         );
     }
 
@@ -3472,6 +3518,66 @@ mod tests {
             recorded.score, run.baseline.score,
             "the original's record stands"
         );
+    }
+
+    /// Fails to score any creature with fewer neurons than `original`.
+    struct FailsOnCompacted {
+        original: usize,
+    }
+
+    impl crate::scorer::DirectoryScorer for FailsOnCompacted {
+        fn score_directory(
+            &self,
+            creature_dir: &std::path::Path,
+            training_dir: &std::path::Path,
+            mode: crate::scorer::ScorerMode,
+        ) -> Result<
+            std::collections::BTreeMap<String, crate::scorer::ScoreResult>,
+            crate::scorer::ScorerError,
+        > {
+            let text = std::fs::read_to_string(creature_dir.join("baseline.json")).unwrap();
+            let value: serde_json::Value = serde_json::from_str(&text).unwrap();
+            if value["neurons"].as_array().unwrap().len() < self.original {
+                return Err(crate::scorer::ScorerError::Failed {
+                    status: "exit 1".into(),
+                    stderr: "scripted failure on the compacted creature".into(),
+                });
+            }
+            let mut inner = ScriptedScorer::ok(0.5, 0.1);
+            inner.record_count = 0;
+            inner.score_directory(creature_dir, training_dir, mode)
+        }
+
+        fn identity(&self) -> String {
+            "fails-on-compacted".into()
+        }
+    }
+
+    #[test]
+    fn a_compacted_creature_that_fails_to_score_keeps_the_original() {
+        let tmp = tempfile::tempdir().unwrap();
+        let (creature, train) = tagged_identity_chain(tmp.path());
+        let cfg = cleanup_config(creature, train, tmp.path().join("out"), true);
+        let run = establish_run(&cfg, &FailsOnCompacted { original: 3 }).unwrap();
+
+        let report = run.exact_cleanup.expect("the pre-pass reports");
+        assert!(!report.changed);
+        assert!(
+            report
+                .rejected
+                .iter()
+                .any(|r| r.contains("scoring the compacted creature failed")),
+            "{:?}",
+            report.rejected
+        );
+        let best: serde_json::Value = serde_json::from_str(
+            &std::fs::read_to_string(cfg.output_dir.join("best.json")).unwrap(),
+        )
+        .unwrap();
+        assert_eq!(best["neurons"].as_array().unwrap().len(), 3);
+        let journal =
+            std::fs::read_to_string(cfg.output_dir.join("experiments.jsonl")).unwrap_or_default();
+        assert!(!journal.contains("exactCleanup"), "{journal}");
     }
 
     #[test]

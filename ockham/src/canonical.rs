@@ -46,8 +46,6 @@ const UNATTRIBUTED: &str = "unattributed";
 pub enum CleanupError {
     /// The supplied creature failed `creature.validate()` before any rewrite.
     InvalidIncumbent(String),
-    /// The canonicalised creature failed `creature.validate()`.
-    Invalid(String),
     /// The compaction loop did not reach a fixed point within the structural bound.
     ///
     /// Every applied step removes structure, so this cannot happen unless a
@@ -69,7 +67,6 @@ impl fmt::Display for CleanupError {
                     "incumbent failed creature.validate() before cleanup: {m}"
                 )
             }
-            Self::Invalid(m) => write!(f, "canonicalised creature failed validation: {m}"),
             Self::NoFixedPoint { passes } => write!(
                 f,
                 "exact cleanup did not reach a fixed point after {passes} pass(es)"
@@ -294,7 +291,9 @@ pub fn canonicalise(incumbent: &CreatureExport) -> Result<Canonicalisation, Clea
     let mut working = incumbent.clone();
     // Rule of the step that removed each neuron, for synapse attribution.
     let mut removed_by: HashMap<String, String> = HashMap::new();
-    // Every step removes structure, so the loop cannot outlast what it started with.
+    // Most steps remove structure, but core's simplifyLargeWeights rescales
+    // without removing any, so this is only a generous bound; exceeding it
+    // fails loud via `NoFixedPoint`.
     let bound = working.neurons.len() + working.synapses.len() + 2;
     loop {
         if report.passes >= bound {
@@ -323,9 +322,14 @@ pub fn canonicalise(incumbent: &CreatureExport) -> Result<Canonicalisation, Clea
             let synapses = step.synapses_before as i64 - step.synapses_after as i64;
             report.tally(name, step.removed_neurons.len(), hidden, synapses);
             for uuid in &step.removed_neurons {
+                let neuron_type = types.get(uuid.as_str()).ok_or_else(|| {
+                    CleanupError::Compact(format!(
+                        "rule {name} removed neuron `{uuid}`, which is not in the creature it was given"
+                    ))
+                })?;
                 report.removed_neurons.push(RemovedNeuron {
                     uuid: uuid.clone(),
-                    neuron_type: types.get(uuid.as_str()).unwrap_or(&"").to_string(),
+                    neuron_type: neuron_type.to_string(),
                     rule: name.to_string(),
                 });
                 removed_by.insert(uuid.clone(), name.to_string());
@@ -371,7 +375,7 @@ pub fn canonicalise(incumbent: &CreatureExport) -> Result<Canonicalisation, Clea
     })
 }
 
-/// Synapses of `before` absent from `after`, in input order, by `(from, to)`.
+/// Synapses of `before` absent from `after`, in input order, by `(from, to, type)`.
 ///
 /// Attributed to the rule that removed one of the endpoints, else
 /// [`UNATTRIBUTED`].
@@ -380,15 +384,18 @@ fn removed_synapses(
     after: &CreatureExport,
     removed_by: &HashMap<String, String>,
 ) -> Vec<RemovedSynapse> {
-    let kept: HashSet<(&str, &str)> = after
-        .synapses
-        .iter()
-        .map(|s| (s.from_uuid.as_str(), s.to_uuid.as_str()))
-        .collect();
+    let key = |s: &'_ neat_core::SynapseExport| {
+        (
+            s.from_uuid.clone(),
+            s.to_uuid.clone(),
+            s.synapse_type.clone(),
+        )
+    };
+    let kept: HashSet<_> = after.synapses.iter().map(key).collect();
     before
         .synapses
         .iter()
-        .filter(|s| !kept.contains(&(s.from_uuid.as_str(), s.to_uuid.as_str())))
+        .filter(|s| !kept.contains(&key(s)))
         .map(|s| RemovedSynapse {
             from_uuid: s.from_uuid.clone(),
             to_uuid: s.to_uuid.clone(),

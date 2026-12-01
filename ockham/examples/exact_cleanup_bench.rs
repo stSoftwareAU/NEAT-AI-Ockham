@@ -45,8 +45,10 @@ fn scorer_ms(creatures: f64, rate: f64) -> f64 {
 
 /// A creature carrying `live` working hidden neurons plus provable dead wood.
 ///
-/// * `passthrough` hidden `IDENTITY` neurons on the path input → output, each
-///   collapsible exactly;
+/// * `passthrough` hidden `IDENTITY` neurons on the path input → output. Each
+///   is fed directly by an observation input, so core's identity-chain fold
+///   keeps it (it never folds an input-fed relay); they are a control, not
+///   expected removals;
 /// * `zero` branches whose only outgoing synapse carries weight exactly `0.0`,
 ///   each stranding its own neuron the moment that synapse goes.
 ///
@@ -143,7 +145,8 @@ fn main() {
         total_modelled_ms / 3_600_000.0
     );
     println!(
-        "the run spends one extra full score, on the compacted creature, to confirm \
-         it does not regress before adopting it"
+        "when compaction changes something, the original and the compacted creature are \
+         each scored once (one full score more than a run without the pass); when nothing \
+         changes it costs nothing extra"
     );
 }
