@@ -174,11 +174,22 @@ flowchart LR
         H -->|condition| I[IF]
         I --> O[output]
     end
-    subgraph after
+    subgraph substituted
         C["h (constant = mean)"] -->|condition| I2[IF]
         I2 --> O2[output]
     end
+    subgraph cleaned ["after core cleanup"]
+        I3["IF resolved to IDENTITY<br/>over the branch the mean selects"] --> O3[output]
+    end
 ```
+
+The middle stage is Ockham's rewrite; the last is what core's cleanup
+(Issue #295) makes of it. Where the constant feeds an `IF` condition, the
+constant goes with the `IF`. Where it feeds summing or aggregate targets, it
+stays, normalised to bias 1 (core keeps its own bias where that rescale would
+round a term reaching an `IF` condition or a discontinuous squash), unless the
+cap of three support constants merges it
+into an existing one.
 
 - the hidden neuron becomes a `constant` neuron emitting its measured mean;
 - its **incoming** synapses go, and whatever upstream structure that leaves
@@ -211,9 +222,12 @@ scorer like any other, and only the scorer accepts a cut.
 
 A substituted candidate is scored under a third kind, `constant`, beside
 `identity` and `ablation`, in `screens/<host>.jsonl` and in the journal. An
-accepted one removes a hidden neuron and the structure that fed it, and leaves a
-`constant` neuron in its place — so `cut:` counts it as a cut (the hidden neuron
-is gone) while `neurons.len()` falls by one less than the cut count. The growth
+accepted one removes a hidden neuron and the structure that fed it, so `cut:`
+counts it as a cut (the hidden neuron is gone). It does not always leave a
+`constant` neuron in its place: core's cleanup may normalise the constant to
+bias 1, merge it into an existing support constant, or remove it with an `IF`
+it resolved. So `neurons.len()` does not fall by a fixed
+amount relative to the cut count. The growth
 proxy Ockham reports, `hidden + synapses / 10`, moves the same way the scorer's
 own cost of growth does, and the scorer is what accepts the trade.
 

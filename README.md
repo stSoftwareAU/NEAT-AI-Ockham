@@ -942,9 +942,12 @@ current proposal mechanism does not know how to test this neuron safely, and the
 code says which mechanism is missing.
 
 A substituted candidate is a third scored kind, `constant`, in `screens/` and in
-the journal. It leaves a `constant` neuron where the hidden one was, so `cut:`
-counts it — the hidden neuron is gone and the structure that fed it with it —
-while the creature keeps one node emitting a fixed value. As always, the
+the journal. The hidden neuron becomes a `constant` and the structure that fed
+it goes, so `cut:` counts it. Core's cleanup (Issue #295) then decides what is
+left of that constant: it may stay, normalised to bias 1 with its value moved
+into its weights; it may be merged into an existing support constant; or it may
+be removed along with an `IF` condition it resolved. A `constant`-kind
+candidate therefore does not always keep a node emitting a fixed value. As always, the
 full-corpus scorer decides whether that trade was worth making.
 
 Coverage is still a statement about the creature in front of us, not a score
