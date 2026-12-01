@@ -719,7 +719,6 @@ mod tests {
         assert_eq!(incumbent.neurons.len(), 3, "incumbent untouched");
     }
 
-
     #[test]
     fn a_chain_with_no_path_to_an_output_is_removed_recursively() {
         // `h2 → output-0` carries weight zero, so the whole `h1 → h2` chain
@@ -748,7 +747,6 @@ mod tests {
         assert_same_outputs(&incumbent, &done.creature, &grid(1));
     }
 
-
     #[test]
     fn a_hidden_neuron_with_no_incoming_is_constant_folded_exactly() {
         // `input-0 → h_const` carries weight zero, so `h_const` becomes the
@@ -771,7 +769,6 @@ mod tests {
         assert!(!has_neuron(&done.creature, "h_const"));
         assert_same_outputs(&incumbent, &done.creature, &grid(1));
     }
-
 
     #[test]
     fn exactly_zero_weight_synapses_are_removed() {
@@ -801,7 +798,6 @@ mod tests {
         assert_same_outputs(&incumbent, &done.creature, &grid(2));
     }
 
-
     #[test]
     fn a_tiny_non_zero_weight_is_kept() {
         let incumbent = creature(
@@ -827,7 +823,6 @@ mod tests {
             "a near-zero weight is not a zero weight; only the scorer may cut it"
         );
     }
-
 
     #[test]
     fn a_zero_weight_into_an_aggregate_target_is_kept() {
@@ -855,7 +850,6 @@ mod tests {
         assert_same_outputs(&incumbent, &done.creature, &grid(2));
     }
 
-
     #[test]
     fn a_zero_weight_typed_synapse_is_kept() {
         let incumbent = creature(
@@ -876,7 +870,6 @@ mod tests {
         assert_eq!(done.creature.synapses.len(), incumbent.synapses.len());
         assert_same_outputs(&incumbent, &done.creature, &grid(2));
     }
-
 
     #[test]
     fn two_zero_weight_feeds_of_one_output_never_both_go() {
@@ -901,7 +894,6 @@ mod tests {
         );
         assert_same_outputs(&incumbent, &done.creature, &grid(2));
     }
-
 
     #[test]
     fn the_last_incoming_synapse_of_an_output_is_kept() {
@@ -942,7 +934,6 @@ mod tests {
             report.removed_neurons.len()
         );
     }
-
 
     /// Verify the report describes incumbent removals, not core's temporary
     /// canonical constants, and still accounts for the complete net savings.
