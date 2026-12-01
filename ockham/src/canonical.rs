@@ -1,113 +1,61 @@
-//! Exact zero-risk structural canonicalisation pre-pass (Issue #110).
+//! Exact zero-risk structural canonicalisation pre-pass (Issue #110, #295).
 //!
 //! Statistical screening spends scorer budget to *discover* whether a neuron
 //! matters. Some structure can be proven not to matter without spending
-//! anything, so this pass runs first and removes it — if we can prove the wood
-//! is dead, we do not buy an experiment to find out. 🪒
+//! anything, so this pass runs first and removes it. 🪒
 //!
-//! Every rule here is **algebraically exact**: the canonicalised creature
-//! computes the same function as the incumbent, term for term, rather than an
-//! approximation of it. What it does not promise is bit-identical `f32`
-//! arithmetic — folding `bias_z += bias_y * b` and composing weights re-order
-//! floating-point operations, so outputs agree to rounding, not to the last
-//! bit. Nothing in this module reads an activation statistic, a sampled score,
-//! or a threshold — an approximate cut belongs in [`crate::ablation`], where
-//! the scorer decides.
+//! This module is a thin adapter over NEAT-AI-core. Core's
+//! [`neat_core::compact_creature()`] in `Safe` mode owns every rewrite rule (and
+//! its name, via [`neat_core::CompactRule::name`]); Ockham keeps no rule engine of its
+//! own. What Ockham decides is only:
 //!
-//! # The rules and their invariants
+//! * the fixed-point loop: core folds one identity relay per call, so the
+//!   adapter calls it until it reports [`CompactOutcome::NoOp`], bounded by the
+//!   structure it started with;
+//! * the report: per-rule tallies, removed neurons and synapses, growth units;
+//! * the adoption guards: a result that fails validation or *grows* the
+//!   structure is discarded (see [`CleanupReport::retain_original`]), and the
+//!   caller discards one whose score regresses (`run.rs`).
 //!
-//! | Rule | Transformation | Why it is exact |
-//! |---|---|---|
-//! | `dead-structure` | drop a non-output neuron with no outgoing synapse | its value reaches no output, so no output can depend on it |
-//! | `constant-fold` | fold a hidden neuron with no incoming synapse into its targets' biases | its activation is the constant `squash(bias)`, and `bias_z += c * w` reproduces the term it contributed |
-//! | `zero-weight-synapse` | drop an ordinary synapse of weight exactly `0.0` | it contributes `0.0 * x = 0.0` to a weighted sum for every finite `x` |
-//! | `identity-collapse` | eliminate a hidden `IDENTITY` neuron into its downstream biases and weights | `y = bias_y + Σ x_k a_k` substituted into `z`, see [`crate::collapse`] |
-//!
-//! Duplicate/parallel synapse consolidation needs no rule of its own:
-//! NEAT-AI-core `validate_no_duplicate_synapses` already refuses a creature
-//! carrying two ordinary synapses over one `(from, to)` pair, and the one
-//! transform here that can create such a pair — `identity-collapse` — merges
-//! them by adding weights as it writes them ([`crate::collapse`]'s
-//! `add_or_merge`). Where duplicates *are* legal (an `IF` target, which reads
-//! its synapses by role) merging them is not algebraically equivalent, so this
-//! pass leaves them alone.
-//!
-//! # Safety
-//!
-//! The rules skip rather than guess: typed synapses and aggregate-squash
-//! targets (`MIN`, `MAX`, `IF`, `HYPOT`, `MEAN`) are never rewritten, because
-//! an aggregate reduces its whole synapse range at once and dropping a member
-//! changes the reduction. Every rewrite is validated through
-//! [`validate_creature`] before it is kept; a rewrite that fails is rolled back
-//! and recorded in the report rather than dropped silently.
+//! Nothing here reads an activation statistic, a sampled score, or a threshold;
+//! an approximate cut belongs in [`crate::ablation`], where the scorer decides.
+//! Core's rewrites are algebraically exact, but they re-order `f32` arithmetic,
+//! so outputs agree to rounding rather than bit for bit, which is why the run
+//! still compares scores before adopting the result.
 //!
 //! # Determinism
 //!
-//! Rules fire in a fixed order and visit their targets in creature declaration
-//! order, so the same incumbent always canonicalises to the same creature and
-//! the same report. Every applied rewrite strictly lowers
-//! [`crate::ablation::growth_units`], which is what bounds the loop: the pass
-//! runs to a fixed point, and a run that somehow exceeds the structural bound
-//! fails loudly rather than looping.
+//! Core is deterministic and the adapter visits steps in order, so the same
+//! incumbent always yields the same creature and the same report.
 
 use std::collections::{BTreeMap, HashMap, HashSet};
 use std::fmt;
 
-use neat_core::{CreatureExport, parse_squash_name};
+use neat_core::{CompactMode, CompactOptions, CompactOutcome, CreatureExport, compact_creature};
 use serde::{Deserialize, Serialize};
 
-use crate::ablation::{StructureSnapshot, cleanup_cascade, growth_units};
-use crate::collapse::{CollapseOptions, CollapseSkip, collapse_identity};
+use crate::ablation::{StructureSnapshot, growth_units};
 use crate::fixtures::sort_synapses_canonically;
 use crate::incumbent::validate_creature;
 
-/// One exact rewrite rule.
-#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Serialize, Deserialize)]
-#[serde(rename_all = "kebab-case")]
-pub enum ExactRule {
-    /// Non-output neuron with no outgoing synapse: no path to any output.
-    DeadStructure,
-    /// Hidden neuron with no incoming synapse: folded to `squash(bias)`.
-    ConstantFold,
-    /// Ordinary synapse whose weight is exactly `0.0`.
-    ZeroWeightSynapse,
-    /// Hidden `IDENTITY` neuron eliminated into its downstream neurons.
-    IdentityCollapse,
-}
-
-impl ExactRule {
-    /// Stable kebab-case rule name used in logs, journals and reports.
-    pub fn name(self) -> &'static str {
-        match self {
-            Self::DeadStructure => "dead-structure",
-            Self::ConstantFold => "constant-fold",
-            Self::ZeroWeightSynapse => "zero-weight-synapse",
-            Self::IdentityCollapse => "identity-collapse",
-        }
-    }
-}
-
-impl fmt::Display for ExactRule {
-    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
-        f.write_str(self.name())
-    }
-}
+/// Rule name recorded for a removed synapse core does not attribute.
+const UNATTRIBUTED: &str = "unattributed";
 
 /// Why the pre-pass could not produce a canonicalised creature.
 #[derive(Debug, Clone, PartialEq)]
 pub enum CleanupError {
     /// The supplied creature failed `creature.validate()` before any rewrite.
     InvalidIncumbent(String),
-    /// The canonicalised creature failed `creature.validate()`.
-    Invalid(String),
-    /// The rule loop did not reach a fixed point within the structural bound.
+    /// The compaction loop did not reach a fixed point within the structural bound.
     ///
-    /// Every applied rewrite lowers growth units, so this cannot happen unless
-    /// a rule is wrong; it is reported rather than looped on.
+    /// Every applied step removes structure, so this cannot happen unless a
+    /// core rule is wrong; it is reported rather than looped on.
     NoFixedPoint {
         /// Passes completed before the bound was hit.
         passes: usize,
     },
+    /// NEAT-AI-core refused the compaction; carries its message.
+    Compact(String),
 }
 
 impl fmt::Display for CleanupError {
@@ -119,11 +67,11 @@ impl fmt::Display for CleanupError {
                     "incumbent failed creature.validate() before cleanup: {m}"
                 )
             }
-            Self::Invalid(m) => write!(f, "canonicalised creature failed validation: {m}"),
             Self::NoFixedPoint { passes } => write!(
                 f,
                 "exact cleanup did not reach a fixed point after {passes} pass(es)"
             ),
+            Self::Compact(m) => write!(f, "core compaction failed: {m}"),
         }
     }
 }
@@ -138,8 +86,8 @@ pub struct RemovedNeuron {
     pub uuid: String,
     /// `hidden` or `constant`.
     pub neuron_type: String,
-    /// Rule that removed it.
-    pub rule: ExactRule,
+    /// Core's [`neat_core::CompactRule::name`] for the step that removed it.
+    pub rule: String,
 }
 
 /// A synapse the pre-pass removed.
@@ -152,23 +100,26 @@ pub struct RemovedSynapse {
     pub to_uuid: String,
     /// Weight it carried.
     pub weight: f64,
-    /// Rule that removed it.
-    pub rule: ExactRule,
+    /// Rule of the step that removed one of its endpoints, else `unattributed`.
+    ///
+    /// Core reports synapse counts per step, not which synapses went, so this
+    /// is inferred from the input/output diff rather than reported by core.
+    pub rule: String,
 }
 
 /// What one rule achieved over the whole pass.
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub struct RuleTally {
-    /// The rule.
-    pub rule: ExactRule,
+    /// Core's [`neat_core::CompactRule::name`].
+    pub rule: String,
     /// Rewrites applied.
     pub applications: usize,
     /// Neurons removed by it.
     pub neurons_removed: usize,
-    /// Synapses removed by it. Signed: an `identity-collapse` can rewire a
-    /// fan-in × fan-out neuron into more synapses than it removed while its
-    /// growth units still fall.
+    /// Synapses removed by it. Signed: a fold can rewire a fan-in × fan-out
+    /// neuron into more synapses than it removed while its growth units still
+    /// fall.
     pub synapses_removed: i64,
     /// Growth units it saved.
     pub growth_units_saved: f64,
@@ -180,7 +131,7 @@ pub struct RuleTally {
 pub struct CleanupReport {
     /// True when the creature changed.
     pub changed: bool,
-    /// Rule-loop passes, the last of which fired nothing.
+    /// Core compaction calls, the last of which changed nothing.
     pub passes: usize,
     /// Structure before.
     pub before: StructureSnapshot,
@@ -188,22 +139,19 @@ pub struct CleanupReport {
     pub after: StructureSnapshot,
     /// `before.growth_units - after.growth_units`.
     pub growth_units_saved: f64,
-    /// Per-rule totals, in rule order; rules that never fired are omitted.
+    /// Per-rule totals keyed by core's rule name, in first-application order.
     pub rules: Vec<RuleTally>,
     /// Every removed neuron, in removal order.
     pub removed_neurons: Vec<RemovedNeuron>,
-    /// Every removed synapse, in removal order.
+    /// Every removed synapse, in input order.
     pub removed_synapses: Vec<RemovedSynapse>,
-    /// IDENTITY collapses that were offered and declined, by reason code.
-    ///
-    /// `cost-increase` is the ordinary case — collapsing a wide neuron costs
-    /// more structure than it saves. The rest name a topology the pass refused
-    /// to guess at.
+    /// Retained for report-schema stability. Core reports no declined
+    /// rewrites, so this is always empty.
     pub collapse_skips: BTreeMap<String, usize>,
-    /// Rewrites rolled back because the result failed validation.
+    /// Reasons the compacted creature was discarded in favour of the original.
     ///
-    /// Empty on every well-formed creature. A non-empty list is a finding, not
-    /// a silence: the pass kept the pre-rewrite creature and said so.
+    /// Empty when the result was kept. A non-empty list is a finding, not a
+    /// silence: the original was retained and the report says why.
     pub rejected: Vec<String>,
 }
 
@@ -243,36 +191,46 @@ impl CleanupReport {
         self.before.synapses as i64 - self.after.synapses as i64
     }
 
-    /// Fold one rule's contribution into the per-rule totals.
+    /// Record that the original creature was kept, and why.
     ///
-    /// Growth units are computed from the attributed items rather than from a
-    /// before/after difference, because [`crate::ablation::growth_units`] is
-    /// linear in `(hidden, synapses)`: attributing each removed neuron and
-    /// synapse to the rule that removed it therefore makes the per-rule
-    /// figures sum exactly to the pass total.
+    /// Resets the report to "nothing changed" so it matches what was adopted,
+    /// and keeps `reason` in [`Self::rejected`].
+    pub fn retain_original(&mut self, reason: String) {
+        self.changed = false;
+        self.after = self.before.clone();
+        self.growth_units_saved = 0.0;
+        self.rules.clear();
+        self.removed_neurons.clear();
+        self.removed_synapses.clear();
+        self.rejected.push(reason);
+    }
+
+    /// Fold one step's contribution into the per-rule totals.
+    ///
+    /// Growth units come from [`rule_growth_units`], which is linear in
+    /// `(hidden, synapses)`, so the per-rule figures sum to the pass total.
     fn tally(
         &mut self,
-        rule: ExactRule,
-        applications: usize,
+        rule: &str,
         neurons_removed: usize,
         hidden_removed: usize,
         synapses_removed: i64,
     ) {
+        let saved = rule_growth_units(hidden_removed, synapses_removed);
         if let Some(t) = self.rules.iter_mut().find(|t| t.rule == rule) {
-            t.applications += applications;
+            t.applications += 1;
             t.neurons_removed += neurons_removed;
             t.synapses_removed += synapses_removed;
-            t.growth_units_saved += rule_growth_units(hidden_removed, synapses_removed);
+            t.growth_units_saved += saved;
             return;
         }
         self.rules.push(RuleTally {
-            rule,
-            applications,
+            rule: rule.to_string(),
+            applications: 1,
             neurons_removed,
             synapses_removed,
-            growth_units_saved: rule_growth_units(hidden_removed, synapses_removed),
+            growth_units_saved: saved,
         });
-        self.rules.sort_by_key(|t| t.rule);
     }
 }
 
@@ -297,21 +255,20 @@ pub struct Canonicalisation {
     pub report: CleanupReport,
 }
 
-/// Run every exact rewrite rule over `incumbent` to a fixed point.
+/// Compact `incumbent` with core's `Safe` pass, repeated to a fixed point.
 ///
-/// Returns the canonicalised creature — behaviourally identical to the
-/// incumbent for every finite input — and a deterministic report of what was
-/// removed. `incumbent` itself is never modified.
+/// Returns the canonicalised creature and a deterministic report of what was
+/// removed. `incumbent` itself is never modified. When the result fails
+/// validation or would grow the structure, the original is returned unchanged
+/// and the reason is recorded in [`CleanupReport::rejected`].
 ///
 /// # Errors
 ///
-/// Fails when the supplied creature is already invalid, when the canonicalised
-/// creature fails validation, or when the rule loop does not settle within the
-/// structural bound.
+/// Fails when the supplied creature is already invalid, when core refuses the
+/// compaction, or when the loop does not settle within the structural bound.
 pub fn canonicalise(incumbent: &CreatureExport) -> Result<Canonicalisation, CleanupError> {
     validate_creature(incumbent).map_err(|e| CleanupError::InvalidIncumbent(e.to_string()))?;
-    let mut working = incumbent.clone();
-    let before = StructureSnapshot::of(&working);
+    let before = StructureSnapshot::of(incumbent);
     let mut report = CleanupReport {
         changed: false,
         passes: 0,
@@ -325,369 +282,136 @@ pub fn canonicalise(incumbent: &CreatureExport) -> Result<Canonicalisation, Clea
         rejected: Vec::new(),
     };
 
-    // Every applied rewrite removes at least one neuron or one synapse, so the
-    // loop cannot run longer than the structure it started with.
+    // `feedback_loop: true` is the conservative choice: it keeps backward
+    // synapses and guards the COMPLEMENT bypass.
+    let options = CompactOptions {
+        mode: CompactMode::Safe,
+        feedback_loop: true,
+    };
+    // Types come from the supplied creature, not from `working`: core may
+    // retype a hidden neuron (e.g. to `constant`) in one call and remove it in
+    // the next, and it must still be counted and reported as hidden.
+    let types: HashMap<&str, &str> = incumbent
+        .neurons
+        .iter()
+        .map(|n| (n.uuid.as_str(), n.neuron_type.as_str()))
+        .collect();
+    let mut working = incumbent.clone();
+    // Rule of the step that removed each neuron, for synapse attribution.
+    let mut removed_by: HashMap<String, String> = HashMap::new();
+    // Most steps remove structure, but core's simplifyLargeWeights rescales
+    // without removing any, so this is only a generous bound; exceeding it
+    // fails loud via `NoFixedPoint`.
     let bound = working.neurons.len() + working.synapses.len() + 2;
     loop {
-        if report.passes > bound {
+        if report.passes >= bound {
             return Err(CleanupError::NoFixedPoint {
                 passes: report.passes,
             });
         }
         report.passes += 1;
-        if drop_zero_weight_synapses(&mut working, &mut report) {
-            continue;
+        let done = compact_creature(&working, &options)
+            .map_err(|e| CleanupError::Compact(e.to_string()))?;
+        if done.outcome == CompactOutcome::NoOp {
+            break;
         }
-        if collapse_identities(&mut working, &mut report) {
-            continue;
+        for step in &done.steps {
+            let name = step.rule.name();
+            let synapses = step.synapses_before as i64 - step.synapses_after as i64;
+            let mut hidden = 0;
+            let mut removed = 0;
+            for uuid in &step.removed_neurons {
+                // Core can create and remove intermediate constants within a
+                // single call. They were never part of the incumbent, so they
+                // must not be counted as removals from it.
+                let Some(&neuron_type) = types.get(uuid.as_str()) else {
+                    continue;
+                };
+                if removed_by.contains_key(uuid) {
+                    continue;
+                }
+                hidden += usize::from(neuron_type == "hidden");
+                removed += 1;
+                report.removed_neurons.push(RemovedNeuron {
+                    uuid: uuid.clone(),
+                    neuron_type: neuron_type.to_string(),
+                    rule: name.to_string(),
+                });
+                removed_by.insert(uuid.clone(), name.to_string());
+            }
+            report.tally(name, removed, hidden, synapses);
         }
-        break;
+        working = done.creature;
     }
 
-    report.changed = !report.removed_neurons.is_empty()
-        || !report.removed_synapses.is_empty()
-        || !report.rules.is_empty();
-    if report.changed {
-        // The structure changed, so the parent's memetic identity would be a
-        // lie — the same reason `collapse` drops it.
-        working.memetic = None;
-        sort_synapses_canonically(&mut working);
-        validate_creature(&working).map_err(|e| CleanupError::Invalid(e.to_string()))?;
+    report.changed = !report.rules.is_empty();
+    if !report.changed {
+        return Ok(Canonicalisation {
+            creature: incumbent.clone(),
+            report,
+        });
+    }
+    // The structure changed, so the parent's memetic identity would be a lie.
+    working.memetic = None;
+    sort_synapses_canonically(&mut working);
+    if let Err(e) = validate_creature(&working) {
+        report.retain_original(format!("compacted creature failed validation: {e}"));
+        return Ok(Canonicalisation {
+            creature: incumbent.clone(),
+            report,
+        });
     }
     report.after = StructureSnapshot::of(&working);
     report.growth_units_saved = report.before.growth_units - report.after.growth_units;
+    if report.after.growth_units > report.before.growth_units {
+        let reason = format!(
+            "compacted creature grew the structure ({:.1} → {:.1} growth units)",
+            report.before.growth_units, report.after.growth_units
+        );
+        report.retain_original(reason);
+        return Ok(Canonicalisation {
+            creature: incumbent.clone(),
+            report,
+        });
+    }
+    report.removed_synapses = removed_synapses(incumbent, &working, &removed_by);
     Ok(Canonicalisation {
         creature: working,
         report,
     })
 }
 
-/// Drop ordinary synapses whose weight is exactly `0.0`, then clean up.
+/// Synapses of `before` absent from `after`, in input order, by `(from, to, type)`.
 ///
-/// Exactly zero, never "near zero": `0.0 * x` is `0.0` for every finite `x`, so
-/// the term vanishes from the weighted sum. A weight of `1e-18` is small, not
-/// zero, and belongs to the scorer-verified proposal path.
-///
-/// Skipped, never guessed: typed synapses, aggregate-squash targets (an
-/// aggregate reduces its whole synapse range, so dropping a member changes the
-/// reduction), and the last incoming synapse of an output neuron.
-///
-/// The drop and the [`cleanup_cascade`] it exposes are one atomic step. A
-/// creature mid-drop can be transiently invalid — NEAT-AI-core refuses a hidden
-/// neuron with no inward or no outward connection — so validation happens after
-/// the cascade has folded what the drop stranded. A batch that fails is retried
-/// one synapse at a time, so one refused drop cannot cost the rest.
-fn drop_zero_weight_synapses(working: &mut CreatureExport, report: &mut CleanupReport) -> bool {
-    let keys = zero_weight_keys(working);
-    if keys.is_empty() {
-        return false;
-    }
-    // The batch attempt records nothing: a refusal here is only a finding if
-    // the per-synapse retry below refuses too, and a note for a drop that then
-    // succeeded would be a failure marker over a healthy run.
-    if let Some(step) = try_drop(working, &keys, &mut Vec::new()) {
-        commit_drop(working, step, report);
-        return true;
-    }
-    // The batch was refused as a whole; every drop still gets its own hearing.
-    let mut applied = false;
-    for key in keys {
-        let mut refusal = Vec::new();
-        if let Some(step) = try_drop(working, std::slice::from_ref(&key), &mut refusal) {
-            commit_drop(working, step, report);
-            applied = true;
-        } else {
-            // Deduplicated: the same undroppable synapse is re-offered on every
-            // pass, and one finding must not become a page of them.
-            for note in refusal {
-                if !report.rejected.contains(&note) {
-                    report.rejected.push(note);
-                }
-            }
-        }
-    }
-    applied
-}
-
-/// `(from, to)` of every ordinary synapse the zero-weight rule may drop.
-fn zero_weight_keys(working: &CreatureExport) -> Vec<(String, String)> {
-    let aggregate: HashSet<&str> = working
-        .neurons
-        .iter()
-        .filter(|n| {
-            parse_squash_name(n.squash.as_deref().unwrap_or("IDENTITY"))
-                .is_ok_and(|s| s.is_aggregate())
-        })
-        .map(|n| n.uuid.as_str())
-        .collect();
-    let outputs: HashSet<&str> = working
-        .neurons
-        .iter()
-        .filter(|n| n.neuron_type == "output")
-        .map(|n| n.uuid.as_str())
-        .collect();
-    // Counted down as the batch is selected, not read off the creature: two
-    // zero-weight synapses into the same output are each "not the last one"
-    // against the untouched count, and dropping both would leave that output
-    // with no feed at all.
-    let mut remaining: HashMap<&str, usize> = HashMap::new();
-    for syn in &working.synapses {
-        *remaining.entry(syn.to_uuid.as_str()).or_default() += 1;
-    }
-    let mut keys = Vec::new();
-    for syn in &working.synapses {
-        if syn.weight != 0.0
-            || syn.synapse_type.is_some()
-            || aggregate.contains(syn.to_uuid.as_str())
-        {
-            continue;
-        }
-        let left = remaining.get(syn.to_uuid.as_str()).copied().unwrap_or(0);
-        // An output left with no feed at all is structure this pass has no
-        // exact rewrite for; the scorer-verified path may still cut it.
-        if outputs.contains(syn.to_uuid.as_str()) && left <= 1 {
-            continue;
-        }
-        remaining.insert(syn.to_uuid.as_str(), left.saturating_sub(1));
-        keys.push((syn.from_uuid.clone(), syn.to_uuid.clone()));
-    }
-    keys
-}
-
-/// One accepted zero-weight step: the creature it produced and what it removed.
-struct DropStep {
-    creature: CreatureExport,
-    dropped: Vec<neat_core::SynapseExport>,
-    cascade: Vec<crate::ablation::RemovedNeuron>,
-}
-
-/// Build the creature that drops `keys`, cleans up after them, and validates.
-///
-/// `None` — with the reason pushed to `refusals` — when the cascade refuses the
-/// topology or the result fails validation. The caller keeps the creature it
-/// had, and decides whether that refusal is a finding worth reporting.
-fn try_drop(
-    working: &CreatureExport,
-    keys: &[(String, String)],
-    refusals: &mut Vec<String>,
-) -> Option<DropStep> {
-    let wanted: HashSet<(&str, &str)> =
-        keys.iter().map(|(f, t)| (f.as_str(), t.as_str())).collect();
-    let is_dropped = |syn: &neat_core::SynapseExport| {
-        syn.synapse_type.is_none()
-            && wanted.contains(&(syn.from_uuid.as_str(), syn.to_uuid.as_str()))
-    };
-    let dropped: Vec<_> = working
-        .synapses
-        .iter()
-        .filter(|syn| is_dropped(syn))
-        .cloned()
-        .collect();
-    if dropped.is_empty() {
-        return None;
-    }
-    let mut candidate = working.clone();
-    candidate.synapses.retain(|syn| !is_dropped(syn));
-    let mut cascade = Vec::new();
-    if let Err(skip) = cleanup_cascade(&mut candidate, &mut Vec::new(), &mut cascade) {
-        refusals.push(format!(
-            "zero-weight removal of {} synapse(s) not applied: {skip}",
-            dropped.len()
-        ));
-        return None;
-    }
-    if let Err(e) = validate_creature(&candidate) {
-        refusals.push(format!(
-            "zero-weight removal of {} synapse(s) rolled back: {e}",
-            dropped.len()
-        ));
-        return None;
-    }
-    Some(DropStep {
-        creature: candidate,
-        dropped,
-        cascade,
-    })
-}
-
-/// Record an accepted [`DropStep`] and adopt its creature.
-fn commit_drop(working: &mut CreatureExport, step: DropStep, report: &mut CleanupReport) {
-    let rule_of: HashMap<&str, ExactRule> = step
-        .cascade
-        .iter()
-        .map(|r| (r.uuid.as_str(), rule_for_reason(r.reason)))
-        .collect();
-    let dropped_keys: HashSet<(&str, &str)> = step
-        .dropped
-        .iter()
-        .map(|s| (s.from_uuid.as_str(), s.to_uuid.as_str()))
-        .collect();
-
-    // Attributed per item, so the per-rule figures sum to the pass totals.
-    let mut totals: BTreeMap<ExactRule, (usize, usize, usize, i64)> = BTreeMap::new();
-    totals.entry(ExactRule::ZeroWeightSynapse).or_default().0 += step.dropped.len();
-    for r in &step.cascade {
-        let rule = rule_for_reason(r.reason);
-        let entry = totals.entry(rule).or_default();
-        entry.0 += 1;
-        entry.1 += 1;
-        if r.neuron_type == "hidden" {
-            entry.2 += 1;
-        }
-        report.removed_neurons.push(RemovedNeuron {
-            uuid: r.uuid.clone(),
-            neuron_type: r.neuron_type.clone(),
-            rule,
-        });
-    }
-    for syn in removed_synapses(working, &step.creature) {
-        let key = (syn.from_uuid.as_str(), syn.to_uuid.as_str());
-        let rule = if syn.synapse_type.is_none() && dropped_keys.contains(&key) {
-            ExactRule::ZeroWeightSynapse
-        } else {
-            rule_of
-                .get(syn.from_uuid.as_str())
-                .or_else(|| rule_of.get(syn.to_uuid.as_str()))
-                .copied()
-                .unwrap_or(ExactRule::DeadStructure)
-        };
-        totals.entry(rule).or_default().3 += 1;
-        report.removed_synapses.push(RemovedSynapse {
-            from_uuid: syn.from_uuid,
-            to_uuid: syn.to_uuid,
-            weight: syn.weight,
-            rule,
-        });
-    }
-    for (rule, (applications, neurons, hidden, synapses)) in totals {
-        report.tally(rule, applications, neurons, hidden, synapses);
-    }
-    *working = step.creature;
-}
-
-/// The rule a [`crate::ablation::RemovedNeuron`] reason belongs to.
-fn rule_for_reason(reason: &str) -> ExactRule {
-    match reason {
-        "no-incoming" => ExactRule::ConstantFold,
-        _ => ExactRule::DeadStructure,
-    }
-}
-
-/// Collapse every hidden `IDENTITY` neuron whose removal lowers growth units.
-///
-/// Reuses [`collapse_identity`] outright rather than re-deriving the algebra:
-/// the transform, its skips and its cost gate are the ones the accepted-cut
-/// path already uses. Visits neurons in declaration order.
-fn collapse_identities(working: &mut CreatureExport, report: &mut CleanupReport) -> bool {
-    let candidates: Vec<String> = working
-        .neurons
-        .iter()
-        .filter(|n| {
-            n.neuron_type == "hidden"
-                && parse_squash_name(n.squash.as_deref().unwrap_or("IDENTITY"))
-                    .is_ok_and(|s| s == neat_core::SquashType::Identity)
-        })
-        .map(|n| n.uuid.clone())
-        .collect();
-    let mut applied = false;
-    for uuid in candidates {
-        if !working.neurons.iter().any(|n| n.uuid == uuid) {
-            continue;
-        }
-        let before = StructureSnapshot::of(working);
-        match collapse_identity(working, &uuid, CollapseOptions::default()) {
-            Ok(collapse) => {
-                let after = StructureSnapshot::of(&collapse.creature);
-                let gone = removed_neuron_uuids(working, &collapse.creature);
-                let hidden = gone.iter().filter(|(_, t)| t == "hidden").count();
-                report.tally(
-                    ExactRule::IdentityCollapse,
-                    1,
-                    gone.len(),
-                    hidden,
-                    before.synapses as i64 - after.synapses as i64,
-                );
-                for (uuid, neuron_type) in gone {
-                    report.removed_neurons.push(RemovedNeuron {
-                        uuid,
-                        neuron_type,
-                        rule: ExactRule::IdentityCollapse,
-                    });
-                }
-                for syn in removed_synapses(working, &collapse.creature) {
-                    report.removed_synapses.push(RemovedSynapse {
-                        from_uuid: syn.from_uuid,
-                        to_uuid: syn.to_uuid,
-                        weight: syn.weight,
-                        rule: ExactRule::IdentityCollapse,
-                    });
-                }
-                *working = collapse.creature;
-                applied = true;
-            }
-            Err(skip) => {
-                *report
-                    .collapse_skips
-                    .entry(skip_code(&skip).to_string())
-                    .or_default() += 1;
-            }
-        }
-    }
-    applied
-}
-
-/// Stable reason code for a declined collapse.
-fn skip_code(skip: &CollapseSkip) -> &'static str {
-    match skip {
-        CollapseSkip::UnknownNeuron(_) => "unknown-neuron",
-        CollapseSkip::NotHidden { .. } => "not-hidden",
-        CollapseSkip::NotIdentity { .. } => "not-identity",
-        CollapseSkip::TypedSynapse { .. } => "typed-synapse",
-        CollapseSkip::AggregateTarget { .. } => "aggregate-target",
-        CollapseSkip::SelfLoop { .. } => "self-loop",
-        CollapseSkip::CostIncrease { .. } => "cost-increase",
-        CollapseSkip::Invalid(_) => "invalid",
-    }
-}
-
-/// `(uuid, type)` of neurons present in `before` and absent from `after`.
-fn removed_neuron_uuids(before: &CreatureExport, after: &CreatureExport) -> Vec<(String, String)> {
-    let kept: HashSet<&str> = after.neurons.iter().map(|n| n.uuid.as_str()).collect();
-    before
-        .neurons
-        .iter()
-        .filter(|n| !kept.contains(n.uuid.as_str()))
-        .map(|n| (n.uuid.clone(), n.neuron_type.clone()))
-        .collect()
-}
-
-/// Synapses present in `before` and absent from `after`, in `before` order.
+/// Attributed to the rule that removed one of the endpoints, else
+/// [`UNATTRIBUTED`].
 fn removed_synapses(
     before: &CreatureExport,
     after: &CreatureExport,
-) -> Vec<neat_core::SynapseExport> {
-    let kept: HashSet<(&str, &str, Option<&str>)> = after
-        .synapses
-        .iter()
-        .map(|s| {
-            (
-                s.from_uuid.as_str(),
-                s.to_uuid.as_str(),
-                s.synapse_type.as_deref(),
-            )
-        })
-        .collect();
+    removed_by: &HashMap<String, String>,
+) -> Vec<RemovedSynapse> {
+    let key = |s: &'_ neat_core::SynapseExport| {
+        (
+            s.from_uuid.clone(),
+            s.to_uuid.clone(),
+            s.synapse_type.clone(),
+        )
+    };
+    let kept: HashSet<_> = after.synapses.iter().map(key).collect();
     before
         .synapses
         .iter()
-        .filter(|s| {
-            !kept.contains(&(
-                s.from_uuid.as_str(),
-                s.to_uuid.as_str(),
-                s.synapse_type.as_deref(),
-            ))
+        .filter(|s| !kept.contains(&key(s)))
+        .map(|s| RemovedSynapse {
+            from_uuid: s.from_uuid.clone(),
+            to_uuid: s.to_uuid.clone(),
+            weight: s.weight,
+            rule: removed_by
+                .get(&s.from_uuid)
+                .or_else(|| removed_by.get(&s.to_uuid))
+                .cloned()
+                .unwrap_or_else(|| UNATTRIBUTED.to_string()),
         })
-        .cloned()
         .collect()
 }
 
@@ -695,7 +419,222 @@ fn removed_synapses(
 mod tests {
     use super::*;
     use crate::fixtures::{creature, neuron, synapse, typed_synapse};
-    use neat_core::compile_creature;
+    use neat_core::{CompactRule, compile_creature};
+
+    /// `input-0 →(2) h1 →(3) h2 →(1) output-0`, all IDENTITY.
+    fn identity_chain() -> CreatureExport {
+        creature(
+            1,
+            1,
+            vec![
+                neuron("hidden", "h1", 0.0, Some("IDENTITY")),
+                neuron("hidden", "h2", 0.0, Some("IDENTITY")),
+                neuron("output", "output-0", 0.0, Some("IDENTITY")),
+            ],
+            vec![
+                synapse("input-0", "h1", 2.0),
+                synapse("h1", "h2", 3.0),
+                synapse("h2", "output-0", 1.0),
+            ],
+        )
+    }
+
+    #[test]
+    fn an_identity_chain_folds_the_relay_core_allows() {
+        let incumbent = identity_chain();
+        let done = canonicalise(&incumbent).unwrap();
+        let r = &done.report;
+        assert!(r.changed, "{}", r.summary());
+        // Core refuses to fold a relay fed straight by an observation input,
+        // so `h1` stays and only `h2` folds into `h1 → output-0`.
+        assert_eq!((r.before.hidden_neurons, r.after.hidden_neurons), (2, 1));
+        assert_eq!(
+            r.passes, 2,
+            "one fold, then the no-op that proves the fixed point"
+        );
+        assert!(r.growth_units_saved > 0.0);
+        assert!(r.rejected.is_empty(), "{:?}", r.rejected);
+        assert!(r.collapse_skips.is_empty());
+        let edges: Vec<(&str, &str, f64)> = done
+            .creature
+            .synapses
+            .iter()
+            .map(|s| (s.from_uuid.as_str(), s.to_uuid.as_str(), s.weight))
+            .collect();
+        assert_eq!(edges, vec![("input-0", "h1", 2.0), ("h1", "output-0", 3.0)]);
+        assert_eq!(r.removed_neurons.len(), 1);
+        assert_eq!(r.removed_neurons[0].uuid, "h2");
+        assert_eq!(r.removed_neurons[0].neuron_type, "hidden");
+        // Rule names are core's, not Ockham's.
+        let name = CompactRule::IdentityChainFold.name();
+        assert_eq!(r.removed_neurons[0].rule, name);
+        assert_eq!(r.rules.len(), 1);
+        assert_eq!(r.rules[0].rule, name);
+        assert_eq!(r.rules[0].neurons_removed, 1);
+        assert_eq!(r.rules[0].synapses_removed, 1);
+        assert!((r.rules[0].growth_units_saved - r.growth_units_saved).abs() <= 1e-9);
+        // `h1 → h2` and `h2 → output-0` are gone, attributed to the fold.
+        let gone: Vec<(&str, &str, &str)> = r
+            .removed_synapses
+            .iter()
+            .map(|s| (s.from_uuid.as_str(), s.to_uuid.as_str(), s.rule.as_str()))
+            .collect();
+        assert_eq!(gone, vec![("h1", "h2", name), ("h2", "output-0", name)]);
+        assert_eq!(incumbent.neurons.len(), 3, "incumbent untouched");
+    }
+
+    #[test]
+    fn a_relay_behind_a_listed_identity_source_folds_to_a_fixed_point() {
+        // `h1` (input-fed, kept) → `r1` → `r2` → output: the relays fold one
+        // per call, so the adapter must loop.
+        let incumbent = creature(
+            1,
+            1,
+            vec![
+                neuron("hidden", "h1", 0.0, Some("IDENTITY")),
+                neuron("hidden", "r1", 0.0, Some("IDENTITY")),
+                neuron("hidden", "r2", 0.0, Some("IDENTITY")),
+                neuron("output", "output-0", 0.0, Some("IDENTITY")),
+            ],
+            vec![
+                synapse("input-0", "h1", 2.0),
+                synapse("h1", "r1", 3.0),
+                synapse("r1", "r2", 5.0),
+                synapse("r2", "output-0", 1.0),
+            ],
+        );
+        let done = canonicalise(&incumbent).unwrap();
+        assert_eq!(done.report.after.hidden_neurons, 1);
+        assert!(done.report.passes >= 3, "{}", done.report.passes);
+        assert_eq!(done.report.removed_neurons.len(), 2);
+        let last = done.creature.synapses.last().unwrap();
+        assert_eq!(
+            (last.from_uuid.as_str(), last.to_uuid.as_str()),
+            ("h1", "output-0")
+        );
+        assert!((last.weight - 15.0).abs() <= 1e-9, "{}", last.weight);
+        neat_core::validate_no_duplicate_synapses(&done.creature).unwrap();
+        assert_same_outputs(&incumbent, &done.creature, &grid(1));
+    }
+
+    #[test]
+    fn an_already_canonical_creature_is_unchanged() {
+        let incumbent = creature(
+            1,
+            1,
+            vec![neuron("output", "output-0", 0.0, Some("IDENTITY"))],
+            vec![synapse("input-0", "output-0", 1.5)],
+        );
+        let done = canonicalise(&incumbent).unwrap();
+        assert!(!done.report.changed);
+        assert_eq!(done.report.passes, 1);
+        assert!(done.report.rules.is_empty());
+        assert!(done.report.removed_neurons.is_empty());
+        assert!(done.report.removed_synapses.is_empty());
+        assert_eq!(done.report.growth_units_saved, 0.0);
+        assert!(
+            done.report.rejected.is_empty(),
+            "{:?}",
+            done.report.rejected
+        );
+        assert!(
+            done.report.summary().contains("already canonical"),
+            "{}",
+            done.report.summary()
+        );
+        assert_eq!(done.creature, incumbent);
+    }
+
+    #[test]
+    fn an_invalid_incumbent_is_refused() {
+        let mut bad = identity_chain();
+        bad.synapses.push(synapse("input-0", "nowhere", 1.0));
+        let err = canonicalise(&bad).unwrap_err();
+        assert!(matches!(err, CleanupError::InvalidIncumbent(_)), "{err:?}");
+        assert!(err.to_string().contains("before cleanup"), "{err}");
+    }
+
+    #[test]
+    fn a_hidden_neuron_retyped_to_constant_before_folding_is_reported_as_hidden() {
+        // `h_const`'s only inbound synapse has weight 0.0, so core retypes it
+        // to `constant` in one call and folds it away in a later one. The
+        // report must still count and type it as the hidden neuron it was.
+        let incumbent = creature(
+            1,
+            1,
+            vec![
+                neuron("hidden", "h_const", 0.0, Some("TANH")),
+                neuron("output", "output-0", 0.0, Some("IDENTITY")),
+            ],
+            vec![
+                synapse("input-0", "h_const", 0.0),
+                synapse("h_const", "output-0", 2.0),
+                synapse("input-0", "output-0", 1.0),
+            ],
+        );
+        let done = canonicalise(&incumbent).unwrap();
+        let r = &done.report;
+        assert!(r.changed, "{}", r.summary());
+        assert_eq!((r.before.hidden_neurons, r.after.hidden_neurons), (1, 0));
+        assert_eq!(r.removed_neurons.len(), 1, "{:?}", r.removed_neurons);
+        assert_eq!(r.removed_neurons[0].uuid, "h_const");
+        assert_eq!(r.removed_neurons[0].neuron_type, "hidden");
+        let per_rule_growth: f64 = r.rules.iter().map(|t| t.growth_units_saved).sum();
+        assert!(
+            (per_rule_growth - r.growth_units_saved).abs() <= 1e-9,
+            "per-rule {per_rule_growth} vs total {}: {:?}",
+            r.growth_units_saved,
+            r.rules
+        );
+        let per_rule_neurons: usize = r.rules.iter().map(|t| t.neurons_removed).sum();
+        assert_eq!(per_rule_neurons, r.removed_neurons.len());
+    }
+
+    #[test]
+    fn retain_original_resets_the_report_and_records_why() {
+        let mut report = canonicalise(&identity_chain()).unwrap().report;
+        assert!(report.changed);
+        report.retain_original("score fell".into());
+        assert!(!report.changed);
+        assert_eq!(report.after, report.before);
+        assert_eq!(report.growth_units_saved, 0.0);
+        assert!(report.rules.is_empty());
+        assert!(report.removed_neurons.is_empty());
+        assert!(report.removed_synapses.is_empty());
+        assert_eq!(report.rejected, vec!["score fell".to_string()]);
+        assert_eq!(report.hidden_removed(), 0);
+        assert_eq!(report.synapses_removed(), 0);
+    }
+
+    #[test]
+    fn the_report_is_deterministic() {
+        let a = canonicalise(&identity_chain()).unwrap();
+        let b = canonicalise(&identity_chain()).unwrap();
+        assert_eq!(a.report, b.report);
+        assert_eq!(a.creature, b.creature);
+    }
+
+    #[test]
+    fn the_report_round_trips_through_json_with_camel_case_fields() {
+        let report = canonicalise(&identity_chain()).unwrap().report;
+        let json = serde_json::to_value(&report).unwrap();
+        for key in [
+            "changed",
+            "passes",
+            "before",
+            "after",
+            "growthUnitsSaved",
+            "rules",
+            "removedNeurons",
+            "removedSynapses",
+            "collapseSkips",
+            "rejected",
+        ] {
+            assert!(json.get(key).is_some(), "missing {key}");
+        }
+        let back: CleanupReport = serde_json::from_value(json).unwrap();
+        assert_eq!(back, report);
+    }
 
     /// Outputs of `creature` over `inputs`, one activation per record.
     fn outputs(creature: &CreatureExport, inputs: &[Vec<f32>]) -> Vec<Vec<f32>> {
@@ -728,8 +667,8 @@ mod tests {
         creature.neurons.iter().any(|n| n.uuid == uuid)
     }
 
-    fn fired(report: &CleanupReport, rule: ExactRule) -> bool {
-        report.rules.iter().any(|t| t.rule == rule)
+    fn fired(report: &CleanupReport, rule: CompactRule) -> bool {
+        report.rules.iter().any(|t| t.rule == rule.name())
     }
 
     /// `h_dead`'s only outgoing synapse carries weight exactly zero, so
@@ -761,7 +700,7 @@ mod tests {
         let incumbent = creature_with_dead_branch();
         let done = canonicalise(&incumbent).unwrap();
         assert!(done.report.changed);
-        assert!(fired(&done.report, ExactRule::DeadStructure));
+        assert!(fired(&done.report, CompactRule::Cleanup));
         assert!(!has_neuron(&done.creature, "h_dead"));
         assert!(has_neuron(&done.creature, "h_live"));
         assert_eq!(done.report.hidden_removed(), 1);
@@ -770,7 +709,7 @@ mod tests {
             done.report
                 .removed_neurons
                 .iter()
-                .any(|n| n.uuid == "h_dead" && n.rule == ExactRule::DeadStructure)
+                .any(|n| n.uuid == "h_dead" && n.rule == CompactRule::Cleanup.name())
         );
         assert!(
             done.report
@@ -828,18 +767,8 @@ mod tests {
             ],
         );
         let done = canonicalise(&incumbent).unwrap();
-        assert!(fired(&done.report, ExactRule::ConstantFold));
+        assert!(fired(&done.report, CompactRule::ConstantFold));
         assert!(!has_neuron(&done.creature, "h_const"));
-        let bias = done
-            .creature
-            .neurons
-            .iter()
-            .find(|n| n.uuid == "output-0")
-            .unwrap()
-            .bias;
-        let folded =
-            0.25 + f64::from(neat_core::apply_squash(neat_core::SquashType::Tanh, 0.5)) * 2.0;
-        assert!((bias - folded).abs() <= 1e-12, "{bias} vs {folded}");
         assert_same_outputs(&incumbent, &done.creature, &grid(1));
     }
 
@@ -859,7 +788,7 @@ mod tests {
             ],
         );
         let done = canonicalise(&incumbent).unwrap();
-        assert!(fired(&done.report, ExactRule::ZeroWeightSynapse));
+        assert!(fired(&done.report, CompactRule::ZeroWeightPrune));
         assert!(
             !done
                 .creature
@@ -945,185 +874,6 @@ mod tests {
     }
 
     #[test]
-    fn a_hidden_identity_neuron_is_collapsed_exactly() {
-        let incumbent = creature(
-            1,
-            1,
-            vec![
-                neuron("hidden", "h1", 0.5, Some("IDENTITY")),
-                neuron("output", "output-0", 0.25, Some("TANH")),
-            ],
-            vec![
-                synapse("input-0", "h1", 2.0),
-                synapse("h1", "output-0", 3.0),
-            ],
-        );
-        let done = canonicalise(&incumbent).unwrap();
-        assert!(fired(&done.report, ExactRule::IdentityCollapse));
-        assert!(!has_neuron(&done.creature, "h1"));
-        assert_same_outputs(&incumbent, &done.creature, &grid(1));
-    }
-
-    #[test]
-    fn a_cost_increasing_identity_collapse_is_declined_and_counted() {
-        let mut neurons = vec![neuron("hidden", "h1", 0.0, Some("IDENTITY"))];
-        let mut synapses = Vec::new();
-        for i in 0..5 {
-            neurons.push(neuron(
-                "output",
-                &format!("output-{i}"),
-                0.0,
-                Some("IDENTITY"),
-            ));
-            synapses.push(synapse(&format!("input-{i}"), "h1", 1.0));
-            synapses.push(synapse("h1", &format!("output-{i}"), 1.0));
-        }
-        let incumbent = creature(5, 5, neurons, synapses);
-        let done = canonicalise(&incumbent).unwrap();
-        assert!(!done.report.changed);
-        assert_eq!(done.report.collapse_skips.get("cost-increase"), Some(&1));
-    }
-
-    #[test]
-    fn rules_compose_recursively_to_a_fixed_point() {
-        // Zero weight kills h_zero's only feed; folding it exposes h_chain,
-        // whose IDENTITY collapses into the output.
-        let incumbent = creature(
-            2,
-            1,
-            vec![
-                neuron("hidden", "h_zero", 0.0, Some("TANH")),
-                neuron("hidden", "h_chain", 0.0, Some("IDENTITY")),
-                neuron("output", "output-0", 0.0, Some("TANH")),
-            ],
-            vec![
-                synapse("input-0", "h_zero", 0.0),
-                synapse("input-1", "h_chain", 1.5),
-                synapse("h_zero", "output-0", 0.4),
-                synapse("h_chain", "output-0", 2.0),
-            ],
-        );
-        let done = canonicalise(&incumbent).unwrap();
-        assert!(done.report.changed, "{}", done.report.summary());
-        assert!(
-            done.creature
-                .neurons
-                .iter()
-                .all(|n| n.neuron_type != "hidden")
-        );
-        assert_same_outputs(&incumbent, &done.creature, &grid(2));
-
-        // Fixed point: canonicalising the result again changes nothing.
-        let again = canonicalise(&done.creature).unwrap();
-        assert!(!again.report.changed, "{}", again.report.summary());
-        assert_eq!(
-            neat_core::creature_to_json(&again.creature).unwrap(),
-            neat_core::creature_to_json(&done.creature).unwrap()
-        );
-    }
-
-    #[test]
-    fn canonicalisation_is_deterministic() {
-        let incumbent = creature_with_dead_branch();
-        let a = canonicalise(&incumbent).unwrap();
-        let b = canonicalise(&incumbent).unwrap();
-        assert_eq!(
-            neat_core::creature_to_json(&a.creature).unwrap(),
-            neat_core::creature_to_json(&b.creature).unwrap()
-        );
-        assert_eq!(
-            serde_json::to_string(&a.report).unwrap(),
-            serde_json::to_string(&b.report).unwrap()
-        );
-    }
-
-    #[test]
-    fn an_already_canonical_creature_is_returned_unchanged() {
-        let incumbent = creature(
-            1,
-            1,
-            vec![
-                neuron("hidden", "h1", 0.1, Some("TANH")),
-                neuron("output", "output-0", 0.0, Some("IDENTITY")),
-            ],
-            vec![
-                synapse("input-0", "h1", 0.5),
-                synapse("h1", "output-0", 1.0),
-            ],
-        );
-        let done = canonicalise(&incumbent).unwrap();
-        assert!(!done.report.changed);
-        assert_eq!(done.report.growth_units_saved, 0.0);
-        assert!(done.report.removed_neurons.is_empty());
-        assert!(done.report.rejected.is_empty());
-        assert_eq!(
-            neat_core::creature_to_json(&done.creature).unwrap(),
-            neat_core::creature_to_json(&incumbent).unwrap()
-        );
-        assert!(done.report.summary().contains("already canonical"));
-    }
-
-    #[test]
-    fn the_canonicalised_creature_carries_no_duplicate_synapses() {
-        // The IDENTITY collapse writes `input-0 → output-0` where one already
-        // exists; `add_or_merge` consolidates them by adding weights.
-        let incumbent = creature(
-            1,
-            1,
-            vec![
-                neuron("hidden", "h1", 0.0, Some("IDENTITY")),
-                neuron("output", "output-0", 0.0, Some("IDENTITY")),
-            ],
-            vec![
-                synapse("input-0", "h1", 1.0),
-                synapse("input-0", "output-0", 0.5),
-                synapse("h1", "output-0", 1.0),
-            ],
-        );
-        let done = canonicalise(&incumbent).unwrap();
-        assert_eq!(done.creature.synapses.len(), 1);
-        assert!((done.creature.synapses[0].weight - 1.5).abs() <= 1e-12);
-        neat_core::validate_no_duplicate_synapses(&done.creature).unwrap();
-        assert_same_outputs(&incumbent, &done.creature, &grid(1));
-    }
-
-    #[test]
-    fn an_invalid_incumbent_fails_loudly() {
-        let mut incumbent = creature_with_dead_branch();
-        incumbent.forward_only = false;
-        let err = canonicalise(&incumbent).unwrap_err();
-        assert!(matches!(err, CleanupError::InvalidIncumbent(_)), "{err}");
-        assert!(err.to_string().contains("before cleanup"));
-    }
-
-    #[test]
-    fn the_report_totals_agree_with_the_snapshots() {
-        let incumbent = creature_with_dead_branch();
-        let done = canonicalise(&incumbent).unwrap();
-        let report = &done.report;
-        assert_eq!(report.after, StructureSnapshot::of(&done.creature));
-        assert!(
-            (report.growth_units_saved - (report.before.growth_units - report.after.growth_units))
-                .abs()
-                <= 1e-12
-        );
-        let by_rule: f64 = report.rules.iter().map(|t| t.growth_units_saved).sum();
-        assert!(
-            (by_rule - report.growth_units_saved).abs() <= 1e-9,
-            "per-rule {by_rule} vs total {}",
-            report.growth_units_saved
-        );
-        assert_eq!(
-            report
-                .rules
-                .iter()
-                .map(|t| t.neurons_removed)
-                .sum::<usize>(),
-            report.removed_neurons.len()
-        );
-    }
-
-    #[test]
     fn two_zero_weight_feeds_of_one_output_never_both_go() {
         // Against the untouched incoming count neither synapse is "the last
         // one", so a batch that does not count down as it selects would strand
@@ -1158,5 +908,103 @@ mod tests {
         let done = canonicalise(&incumbent).unwrap();
         assert!(!done.report.changed);
         assert_eq!(done.creature.synapses.len(), 1);
+    }
+
+    #[test]
+    fn the_report_totals_agree_with_the_snapshots() {
+        let incumbent = creature_with_dead_branch();
+        let done = canonicalise(&incumbent).unwrap();
+        let report = &done.report;
+        assert_eq!(report.after, StructureSnapshot::of(&done.creature));
+        assert!(
+            (report.growth_units_saved - (report.before.growth_units - report.after.growth_units))
+                .abs()
+                <= 1e-12
+        );
+        let by_rule: f64 = report.rules.iter().map(|t| t.growth_units_saved).sum();
+        assert!(
+            (by_rule - report.growth_units_saved).abs() <= 1e-9,
+            "per-rule {by_rule} vs total {}",
+            report.growth_units_saved
+        );
+        assert_eq!(
+            report
+                .rules
+                .iter()
+                .map(|t| t.neurons_removed)
+                .sum::<usize>(),
+            report.removed_neurons.len()
+        );
+    }
+
+    /// Verify the report describes incumbent removals, not core's temporary
+    /// canonical constants, and still accounts for the complete net savings.
+    fn assert_incumbent_removal_totals(incumbent: &CreatureExport, done: &Canonicalisation) {
+        let r = &done.report;
+        assert!(r.changed, "{}", r.summary());
+        assert_eq!(r.after, StructureSnapshot::of(&done.creature));
+        assert!(r.rejected.is_empty(), "{:?}", r.rejected);
+        assert!(!has_neuron(&done.creature, "c1"));
+        assert!(!has_neuron(&done.creature, "m"));
+        assert_eq!(r.removed_neurons.len(), 2);
+        assert!(
+            r.removed_neurons
+                .iter()
+                .all(|n| has_neuron(incumbent, &n.uuid))
+        );
+        assert_eq!(
+            r.rules.iter().map(|t| t.neurons_removed).sum::<usize>(),
+            r.removed_neurons.len()
+        );
+        assert_eq!(
+            r.rules.iter().map(|t| t.synapses_removed).sum::<i64>(),
+            r.synapses_removed()
+        );
+        let saved: f64 = r.rules.iter().map(|t| t.growth_units_saved).sum();
+        assert!((saved - r.growth_units_saved).abs() <= 1e-9);
+        assert_same_outputs(incumbent, &done.creature, &grid(2));
+    }
+
+    #[test]
+    fn core_created_constant_removed_in_same_pass_is_not_an_incumbent_removal() {
+        let incumbent = creature(
+            2,
+            1,
+            vec![
+                neuron("constant", "c1", 0.5, None),
+                neuron("hidden", "m", 0.0, Some("MAXIMUM")),
+                neuron("output", "output-0", 0.0, Some("IDENTITY")),
+            ],
+            vec![
+                synapse("c1", "m", 2.0),
+                synapse("input-0", "m", 1.0),
+                synapse("m", "output-0", 0.0),
+                synapse("input-1", "output-0", 1.0),
+            ],
+        );
+        let done = canonicalise(&incumbent).unwrap();
+        assert_incumbent_removal_totals(&incumbent, &done);
+    }
+
+    #[test]
+    fn core_created_if_role_constant_removed_in_same_pass_is_not_an_incumbent_removal() {
+        let incumbent = creature(
+            2,
+            1,
+            vec![
+                neuron("constant", "c1", 0.5, None),
+                neuron("hidden", "m", 0.0, Some("IF")),
+                neuron("output", "output-0", 0.0, Some("IDENTITY")),
+            ],
+            vec![
+                typed_synapse("input-0", "m", 1.0, "condition"),
+                typed_synapse("c1", "m", 2.0, "positive"),
+                typed_synapse("input-1", "m", 1.0, "negative"),
+                synapse("m", "output-0", 0.0),
+                synapse("input-1", "output-0", 1.0),
+            ],
+        );
+        let done = canonicalise(&incumbent).unwrap();
+        assert_incumbent_removal_totals(&incumbent, &done);
     }
 }

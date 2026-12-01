@@ -127,11 +127,11 @@ struct Cli {
     /// Group proposals offered per sweep batch. Only with `--group-cuts`.
     #[arg(long, default_value_t = DEFAULT_NEIGHBOURHOOD_PROPOSALS)]
     group_proposals: usize,
-    /// Skip the exact structural cleanup pre-pass. The pre-pass removes only
-    /// structure proven redundant — dead wood exposed by exactly-zero weights,
-    /// constant folds and cost-reducing IDENTITY collapses — before the first
-    /// sampled screen, and spends no scorer budget doing it. Skip it to measure
-    /// what it buys.
+    /// Skip the exact structural cleanup pre-pass. The pre-pass runs core's
+    /// Safe-mode compaction before the first sampled screen and keeps the result
+    /// only if it validates, does not raise growth units and does not lower the
+    /// full-corpus score. It costs one extra full score, only when compaction
+    /// changed something. Skip it to measure what it buys.
     #[arg(long)]
     no_exact_cleanup: bool,
     /// Records sampled for hidden-neuron activation statistics; 0 scans the whole corpus.

@@ -123,10 +123,11 @@ pub struct OckhamConfig {
     pub group_proposals: usize,
     /// Run the exact structural cleanup pre-pass before screening (issue #110).
     ///
-    /// On by default: every rule in [`crate::canonical`] is provably
-    /// behaviour-preserving, so the structure it removes costs no scorer
-    /// budget to justify. The switch exists so a control run can measure what
-    /// the pre-pass buys.
+    /// On by default: [`crate::canonical`] adapts core's Safe-mode
+    /// `compact_creature`, and the result is adopted only if it validates, does
+    /// not raise growth units and does not lower the full-corpus score. It costs
+    /// one extra full score, only when compaction changed something. The switch
+    /// exists so a control run can measure what the pre-pass buys.
     pub exact_cleanup: bool,
     /// `|Pearson r|` at which correlated-neuron merging proposes a pair (#109).
     ///

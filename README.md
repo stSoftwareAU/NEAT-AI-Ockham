@@ -466,83 +466,94 @@ Every completed structural candidate must pass NEAT-AI-core
 
 ### The exact cleanup pre-pass
 
-Those rewrites are also run **before** the first statistical screen, as a
+Exact compaction also runs **before** the first statistical screen, as a
 canonicalisation pass over the incumbent (`--no-exact-cleanup` turns it off).
 If we can prove the wood is dead, we do not buy an experiment to find out. 🪒
 
+Ockham has no exact rewrite rules of its own. the pinned neat-core release
+provides `compact_creature`, whose `compact_creature` in Safe mode is the one canonical compaction
+engine (NEAT-AI-core#779). `canonicalise` in `ockham/src/canonical.rs` is an
+adapter: it calls `compact_creature` with `feedback_loop = true` (the
+conservative setting, which keeps backward synapses) repeatedly until core
+reports a no-op — core folds one `IDENTITY` relay per call — and maps core's
+recorded steps into the `exact-cleanup.json` report.
+
 ```mermaid
 flowchart LR
-    A[incumbent] --> B{exact rules}
-    B -->|zero-weight synapse| C[cleanup cascade]
-    B -->|IDENTITY collapse| C
-    C -->|changed| B
-    C -->|fixed point| D[canonicalised creature]
-    D --> E[authoritative baseline<br/>one scorer pass]
-    E --> F[sampled screen · full scorer]
+    A[incumbent] --> B[core compact_creature<br/>Safe mode]
+    B -->|changed| B
+    B -->|no-op| C[compacted creature]
+    C --> D{adoption guards}
+    D -->|adopted| E[authoritative baseline<br/>second full score]
+    D -->|rejected| F[original retained]
+    E --> G[sampled screen · full scorer]
+    F --> G
 ```
 
-The rules, and why each is exact:
+Rule names in the report and journal are core's camelCase names, for example
+`identityChainFold`, `constantFold`, `zeroWeightPrune`, `cleanup`,
+`complementBypass`, `constantIfCollapse`, `constantMerge`,
+`parallelBridgeMerge` and `simplifyLargeWeights`. A removed synapse whose
+removal core cannot attribute carries the rule `unattributed`. `collapseSkips`
+is kept for schema stability but is always empty, because core reports no
+declined rewrites.
 
-| Rule | Transformation | Invariant |
-|---|---|---|
-| `zero-weight-synapse` | drop an ordinary synapse of weight exactly `0.0` | it contributes `0.0 * x = 0.0` to a weighted sum for every finite `x` |
-| `dead-structure` | drop a non-output neuron with no outgoing synapse | its value reaches no output |
-| `constant-fold` | fold a hidden neuron with no incoming synapse into its targets' biases | its activation is the constant `squash(bias)` |
-| `identity-collapse` | eliminate a hidden `IDENTITY` neuron | the substitution above, cost-gated on growth units |
+The compacted creature is kept only if all three guards hold:
 
-Exactly zero, never "near zero": a weight of `1e-18` is small, not absent, and
-cutting it stays the scorer's decision. Typed synapses and aggregate-squash
-targets (`MIN`, `MAX`, `IF`, `HYPOT`, `MEAN`) are skipped, never guessed — an
-aggregate reduces its whole synapse range, so dropping a member changes the
-reduction. Skipped here means *left for the scorer*, not blocked: this pass only
-makes rewrites that are exact by construction, and the same structure is an
-ordinary pruning candidate core converts, folds or approximates (Issues #196, #197
-and #200). Duplicate consolidation needs no rule of its own: NEAT-AI-core
-refuses duplicate ordinary synapses, and the one transform that can create a
-parallel edge merges it by adding weights as it writes it.
+1. it passes `creature.validate()`;
+2. its growth units do not rise;
+3. its full-corpus score is scored successfully and is not lower than the
+   original's.
 
-The pass runs to a deterministic fixed point (rules in a fixed order, targets in
-declaration order, every applied rewrite strictly lowering growth units), and
-the canonicalised creature must pass `creature.validate()`. A rewrite that fails
-validation is rolled back and named in `rejected` — never dropped silently. A
-collapse that was offered and declined is counted by reason in `collapseSkips`
-(`cost-increase` is the ordinary one: collapsing a wide neuron costs more
-structure than it saves; the rest — `typed-synapse`, `aggregate-target`,
-`self-loop`, `not-identity`, `not-hidden`, `unknown-neuron`, `invalid` — name a
-topology the pass refused to guess at).
+Any drop, even one that comes only from floating-point rounding, retains the
+original, and so does a failure to score the compacted creature. The report then says `changed: false`, records why in `rejected`, and
+nothing is journalled.
 
-"Exact" here means *algebraically* exact: the canonicalised creature computes
-the same function term for term. It does not promise bit-identical `f32`
+"Exact" here means *algebraically* exact: the compacted creature computes the
+same function term for term. It does not promise bit-identical `f32`
 arithmetic — folding a bias and composing weights re-order floating-point
-operations, so outputs agree to rounding rather than to the last bit.
+operations, so outputs agree to rounding rather than to the last bit, which is
+why the score guard exists.
 
-**It buys no scorer time of its own.** The authoritative baseline is established
-*after* the pass, so that single full-corpus score is the sanity check over the
-canonicalised creature; no exact rewrite consumes a candidate or a full score.
-What it removed is reported in `exact-cleanup.json`, as the first
+**Its scorer cost is one full score more than a run without the pass, and only
+when compaction changed something.** The original and the compacted creature are
+each scored once; when the compacted creature is adopted, its score is the
+authoritative baseline. There is no scorer call per rewrite, and nothing extra
+when compaction changed nothing. What it removed is reported in `exact-cleanup.json`, as the first
 `exactCleanup` record in `experiments.jsonl`, and in `ockham report` as
 `exactCleanupHiddenRemoved` / `exactCleanupGrowthUnitsSaved`.
 
+Ockham's strategy-specific proposals stay in Ockham: `IDENTITY` collapse
+candidates in the sweep, cascade estimates for ordering, correlated merge and
+constant substitution.
+
 Measured by `cargo run --release --example exact_cleanup_bench` — the pre-pass
-is real and timed, the scorer is modelled at 2,000,000 records and 20,000
-records/ms:
+is real and timed (core `compact_creature` through `canonicalise`), the scorer
+is modelled at 2,000,000 records and 20,000 records/ms. Each fixture holds live
+neurons, `ident` input-fed `IDENTITY` relays (which core keeps, so they are a
+control and are not removed) and `zero` branches ending in a weight-`0.0`
+synapse (which core removes together with the stranded neuron). The modelled
+saving counts one sampled screen plus one full score per neuron removed:
 
 ```text
    live   ident    zero |   hidden↓    growth↓  pass ms |  screen+full        saved
-     50      25      25 |        50       59.9     13.7 |         5250         383×
-    200     100     100 |       200      239.9    144.7 |        21000         145×
-   1000     250     250 |       500      599.9   2311.5 |        52500          23×
-   2000     500     500 |      1000     1199.9   9468.2 |       105000          11×
+     50      25      25 |        25       30.0      4.3 |         2625         609×
+    200     100     100 |       100      120.0     20.0 |        10500         526×
+   1000     250     250 |       250      300.0    131.4 |        26250         200×
+   2000     500     500 |       500      600.0    341.2 |        52500         154×
 ```
 
-One representative run: the `pass ms` column is host-dependent, the
-`screen+full` column is the model, and the ratio is only as good as the model's
-assumptions.
+One representative release-build run: the `pass ms` column is host-dependent,
+the `screen+full` column is the model, and the ratio is only as good as the
+model's assumptions. The table omits the pass's own scorer cost, which is one
+full score more than a run without it (the original and the compacted creature
+are each scored once), and only when compaction changed something.
 
-Seconds of local work replace minutes of scorer work, and the saving is
-structure the sweep never has to propose. The pass costs roughly one creature
-clone and one validation per `IDENTITY` candidate, so it grows with the
-creature: budget for a few seconds on a large forest, once per run.
+Local work in the order of a few hundred milliseconds replaces minutes of
+modelled scorer work, and the saving is structure the sweep never has to
+propose. The pass repeats core's compaction until it reports a no-op, so it
+grows with the creature: budget for a fraction of a second on a large forest,
+once per run.
 
 ## Correlated-neuron merging
 
@@ -1762,7 +1773,8 @@ Exact `IDENTITY` collapse and the removal of functionally redundant units is
 **data-free parameter pruning** (Srinivas & Babu, 2015), which merges neurons
 computing the same function and rewires their outgoing weights. That is the same
 algebraic move as [exact cleanup](#exact-cleanup), restricted there to the cases
-Ockham can prove rather than estimate.
+Ockham can prove rather than estimate (the pre-pass itself is delegated to
+core's `compact_creature`).
 
 [Correlated-neuron merging](#correlated-neuron-merging) is the *measured* half
 of the same idea: Srinivas & Babu identify duplicates from the weights alone,
@@ -1868,7 +1880,7 @@ Common options:
 | `--group-cuts` | off | Also propose bounded structural neighbourhoods — chains and low-fan-out branches cut as one candidate; see [Structural neighbourhood group cuts](#structural-neighbourhood-group-cuts). Experimental, opt-in, and no bypass: a group faces the same screen and the same full-corpus scorer. |
 | `--group-max-size` | `4` | Hidden neurons in one group proposal, `2`–`8`. A size outside that range is refused rather than clamped. |
 | `--group-proposals` | `8` | Group proposals offered per sweep batch, best-ranked first. |
-| `--no-exact-cleanup` | off (the pre-pass runs) | Skip the exact structural cleanup pre-pass; see [The exact cleanup pre-pass](#the-exact-cleanup-pre-pass). The pre-pass removes only structure it can prove redundant, before the first sampled screen and without a scorer call of its own — skip it to measure what it buys. |
+| `--no-exact-cleanup` | off (the pre-pass runs) | Skip the exact structural cleanup pre-pass; see [The exact cleanup pre-pass](#the-exact-cleanup-pre-pass). The pre-pass removes only structure it can prove redundant, before the first sampled screen and at the cost of one full score more than a run without it (the original and the compacted creature are each scored once), and only when compaction changed something — skip it to measure what it buys. |
 | `--max-experiments` | none | Optional experiment cap in addition to timeout. |
 | `--scorer` | `rust_scorer` | NEAT-AI-scorer binary. |
 | `--scorer-arg` | none | Extra scorer argument; repeatable. |
@@ -2570,7 +2582,7 @@ Useful measures include:
 - structure the exact pre-pass removed before the first statistical screen
   (`exactCleanupHiddenRemoved`, `exactCleanupSynapsesRemoved`,
   `exactCleanupGrowthUnitsSaved`, `exactCleanupMs`) — all `0` under
-  `--no-exact-cleanup`, and all bought with no scorer call of their own;
+  `--no-exact-cleanup`, and at the cost of one full score more than a run without the pass (the original and the compacted creature are each scored once), and only when compaction changed something;
 - neurons and synapses removed;
 - sampled-screen false positives;
 - individual versus bundled winners;
@@ -2774,7 +2786,7 @@ NEAT-AI-Ockham/
 │       ├── ablation.rs        # growth units, structure snapshots + exact cleanup
 │       ├── prune.rs           # NEAT-AI-core prune requests + their reports
 │       ├── collapse.rs        # exact IDENTITY neuron collapse
-│       ├── canonical.rs       # exact zero-risk cleanup pre-pass
+│       ├── canonical.rs       # adapter over core compact_creature (exact cleanup pre-pass)
 │       ├── substitute.rs      # mean-valued constant substitution
 │       ├── signature.rs       # behavioural signatures + correlated-pair discovery
 │       ├── merge.rs           # correlated-neuron merging

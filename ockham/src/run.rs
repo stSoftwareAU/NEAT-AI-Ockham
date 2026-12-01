@@ -138,31 +138,37 @@ pub fn establish_run_with_clock(
         creature_meta.neuron_tags.len()
     ));
 
-    // Exact cleanup before any scorer budget is spent (Issue #110). Every rule
-    // is provably behaviour-preserving, so the structure it removes needs no
-    // experiment to justify — and the baseline below doubles as the single
-    // scorer sanity check over the canonicalised creature.
-    let exact_cleanup = if config.exact_cleanup {
-        Some(exact_cleanup_pre_pass(
+    // Exact cleanup before any screening (Issue #110). Core's compaction is
+    // algebraically exact, but it re-orders f32 arithmetic, so the result is
+    // adopted only if its full score does not regress. The baseline is scored
+    // here (the original, plus the candidate when the pass changed something)
+    // and reused below rather than established a third time.
+    let (exact_cleanup, baseline) = if config.exact_cleanup {
+        let (report, baseline) = exact_cleanup_pre_pass(
             config,
+            clock,
             &mut incumbent,
             &mut creature_meta,
-        )?)
+            &corpus,
+            scorer,
+            &workspace,
+        )?;
+        (Some(report), baseline)
     } else {
         log::detail("exact cleanup pre-pass disabled (--no-exact-cleanup)");
-        None
+        let baseline = establish_baseline(
+            clock,
+            &incumbent,
+            &config.training_data,
+            &corpus,
+            scorer,
+            &config.scorer_args,
+            &workspace,
+        )?;
+        (None, baseline)
     };
     let canonicalised = exact_cleanup.as_ref().is_some_and(|r| r.changed);
 
-    let baseline = establish_baseline(
-        clock,
-        &incumbent,
-        &config.training_data,
-        &corpus,
-        scorer,
-        &config.scorer_args,
-        &workspace,
-    )?;
     log::ok(&format!(
         "authoritative baseline score={} error={} (larger score is better)",
         baseline.score, baseline.error
@@ -289,28 +295,37 @@ pub fn establish_run_with_clock(
 /// File name of the cleanup report written beside `best.json` (Issue #110).
 pub const EXACT_CLEANUP_FILE: &str = "exact-cleanup.json";
 
-/// Canonicalise the incumbent with exact rewrites before any screening.
+/// Canonicalise the incumbent with core's exact compaction before any screening.
 ///
-/// Runs [`crate::canonical::canonicalise`] to a fixed point, adopts the result
-/// as the incumbent, and reports what it removed to the log, the journal and
-/// `exact-cleanup.json`. Nothing here consumes a candidate or full score: the
-/// authoritative baseline is established afterwards over the canonicalised
-/// creature, which is the one scorer sanity check the pass gets.
+/// Runs [`crate::canonical::canonicalise`] to a fixed point. When it changed
+/// something, the original and the compacted creature are each given one full
+/// score, and the compacted creature is adopted only if its score is not lower
+/// (larger is better; any drop, even one caused by f32 rounding, counts as a
+/// regression). Otherwise the original is kept and the report says why. When
+/// nothing changed, the original gets its one baseline score as before.
+///
+/// Returns the report and the baseline of the creature that was kept, so the
+/// caller never scores it again. The report is filed to `exact-cleanup.json`
+/// after the decision, so it matches what was adopted.
 ///
 /// Provenance is carried, not dropped: per-neuron tags for surviving neurons
 /// are kept and tags for removed neurons go with them
 /// ([`CreatureMeta::retain_neurons`]), the byte-for-byte workspace copy of the
-/// source creature is untouched, and the canonicalised creature is what
-/// `best.json` opens on.
+/// source creature is untouched, and the adopted creature is what `best.json`
+/// opens on.
 fn exact_cleanup_pre_pass(
     config: &OckhamConfig,
+    clock: &dyn Clock,
     incumbent: &mut Incumbent,
     meta: &mut CreatureMeta,
-) -> Result<crate::canonical::CleanupReport, String> {
+    corpus: &crate::corpus::CorpusInfo,
+    scorer: &dyn DirectoryScorer,
+    workspace: &std::path::Path,
+) -> Result<(crate::canonical::CleanupReport, AuthoritativeBaseline), String> {
     let started = Instant::now();
     let done = crate::canonical::canonicalise(&incumbent.creature).map_err(|e| e.to_string())?;
     let ms = started.elapsed().as_millis() as u64;
-    let report = done.report;
+    let mut report = done.report;
     log::info(&format!("{} in {ms}ms", report.summary()));
     for tally in &report.rules {
         log::detail(&format!(
@@ -325,18 +340,62 @@ fn exact_cleanup_pre_pass(
     for note in &report.rejected {
         log::warn(&format!("exact cleanup: {note}"));
     }
+
+    let score = |who: &Incumbent| {
+        establish_baseline(
+            clock,
+            who,
+            &config.training_data,
+            corpus,
+            scorer,
+            &config.scorer_args,
+            workspace,
+        )
+    };
+    let original = score(incumbent)?;
+    let mut adopted = None;
+    if report.changed {
+        let candidate = Incumbent::from_creature(done.creature, "ockham-canonical")
+            .map_err(|e| e.to_string())?;
+        // The compacted score wrote `baseline.json` last (or failed part-way),
+        // so a kept original needs its own record restored.
+        let restore_original = || -> Result<(), String> {
+            let json = serde_json::to_string_pretty(&original).map_err(|e| e.to_string())?;
+            std::fs::write(workspace.join("baseline.json"), json)
+                .map_err(|e| format!("baseline.json: {e}"))
+        };
+        match score(&candidate) {
+            Err(e) => {
+                let reason =
+                    format!("scoring the compacted creature failed: {e}; keeping the original");
+                log::warn(&format!("exact cleanup: {reason}"));
+                report.retain_original(reason);
+                restore_original()?;
+            }
+            Ok(compacted) if compacted.score < original.score => {
+                let reason = format!(
+                    "compacted creature scored {} below the original {}; keeping the original",
+                    compacted.score, original.score
+                );
+                log::warn(&format!("exact cleanup: {reason}"));
+                report.retain_original(reason);
+                restore_original()?;
+            }
+            Ok(compacted) => adopted = Some((candidate, compacted)),
+        }
+    }
+
     std::fs::create_dir_all(&config.output_dir)
         .map_err(|e| format!("{}: {e}", config.output_dir.display()))?;
     let json = serde_json::to_string_pretty(&report).map_err(|e| e.to_string())?;
     std::fs::write(config.output_dir.join(EXACT_CLEANUP_FILE), json)
         .map_err(|e| format!("{EXACT_CLEANUP_FILE}: {e}"))?;
-    if !report.changed {
-        return Ok(report);
-    }
+    let Some((candidate, compacted)) = adopted else {
+        return Ok((report, original));
+    };
 
-    meta.retain_neurons(&done.creature);
-    *incumbent =
-        Incumbent::from_creature(done.creature, "ockham-canonical").map_err(|e| e.to_string())?;
+    meta.retain_neurons(&candidate.creature);
+    *incumbent = candidate;
     journal::append(
         &config.output_dir.join("experiments.jsonl"),
         &Event::ExactCleanup {
@@ -349,12 +408,12 @@ fn exact_cleanup_pre_pass(
             rules: report
                 .rules
                 .iter()
-                .map(|t| (t.rule.name().to_string(), t.applications))
+                .map(|t| (t.rule.clone(), t.applications))
                 .collect(),
             ms,
         },
     )?;
-    Ok(report)
+    Ok((report, compacted))
 }
 
 struct LoopOut {
@@ -3205,6 +3264,38 @@ mod tests {
         (creature, train)
     }
 
+    /// Like [`tagged_identity_chain`], but `input-0 → h1 → r1 → r2 → output-0`
+    /// so core makes at least two rewrites.
+    fn tagged_relay_chain(tmp: &std::path::Path) -> (std::path::PathBuf, std::path::PathBuf) {
+        use crate::fixtures::{neuron, synapse};
+        let c = crate::fixtures::creature(
+            1,
+            1,
+            vec![
+                neuron("hidden", "h1", 0.0, Some("IDENTITY")),
+                neuron("hidden", "r1", 0.0, Some("IDENTITY")),
+                neuron("hidden", "r2", 0.0, Some("IDENTITY")),
+                neuron("output", "output-0", 0.0, Some("IDENTITY")),
+            ],
+            vec![
+                synapse("input-0", "h1", 2.0),
+                synapse("h1", "r1", 3.0),
+                synapse("r1", "r2", 1.0),
+                synapse("r2", "output-0", 1.0),
+            ],
+        );
+        let creature = tmp.join("creature.json");
+        std::fs::write(&creature, neat_core::creature_to_json_pretty(&c).unwrap()).unwrap();
+        let train = tmp.join("train");
+        std::fs::create_dir(&train).unwrap();
+        write_bin_file(
+            &train.join("0.bin"),
+            &[(vec![1.0f32], vec![1.0f32]), (vec![2.0], vec![2.0])],
+        )
+        .unwrap();
+        (creature, train)
+    }
+
     /// A scorer that counts how many times the run asked it to score.
     struct CountingScorer {
         inner: ScriptedScorer,
@@ -3268,7 +3359,10 @@ mod tests {
         let report = run.exact_cleanup.expect("the pre-pass reports");
         assert!(report.changed, "{}", report.summary());
         assert_eq!(report.before.hidden_neurons, 2);
-        assert_eq!(report.after.hidden_neurons, 0);
+        assert_eq!(
+            report.after.hidden_neurons, 1,
+            "core folds one relay: an input-fed one stays"
+        );
         assert!(report.growth_units_saved > 0.0);
         assert!(report.rejected.is_empty(), "{:?}", report.rejected);
         assert_eq!(
@@ -3295,7 +3389,7 @@ mod tests {
                 growth_units_saved,
                 ..
             } => {
-                assert_eq!((hidden_before, hidden_after), (2, 0));
+                assert_eq!((hidden_before, hidden_after), (2, 1));
                 assert!(growth_units_saved > 0.0);
             }
             other => panic!("first journal record must be the cleanup: {other:?}"),
@@ -3308,14 +3402,18 @@ mod tests {
         )
         .unwrap();
         let neurons = best["neurons"].as_array().unwrap();
-        assert_eq!(neurons.len(), 1, "{best}");
-        assert_eq!(neurons[0]["uuid"], "output-0");
-        assert_eq!(neurons[0]["tags"][0]["value"], "output-0");
+        assert_eq!(neurons.len(), 2, "{best}");
+        assert_eq!(neurons[0]["uuid"], "h1");
+        assert_eq!(neurons[0]["tags"][0]["value"], "h1");
+        assert_eq!(neurons[1]["uuid"], "output-0");
+        assert_eq!(neurons[1]["tags"][0]["value"], "output-0");
         assert_eq!(best["tags"][0]["value"], "run");
-        // input-0 → output-0 with the product weight: 2 × 3 × 1.
+        // Core folds h2 into h1 → output-0 (weight 3 × 1); h1 is fed by an
+        // observation input, which core never folds.
         let synapses = best["synapses"].as_array().unwrap();
-        assert_eq!(synapses.len(), 1, "{best}");
-        assert!((synapses[0]["weight"].as_f64().unwrap() - 6.0).abs() <= 1e-9);
+        assert_eq!(synapses.len(), 2, "{best}");
+        assert!((synapses[0]["weight"].as_f64().unwrap() - 2.0).abs() <= 1e-9);
+        assert!((synapses[1]["weight"].as_f64().unwrap() - 3.0).abs() <= 1e-9);
 
         assert_eq!(
             std::fs::read(&creature).unwrap(),
@@ -3325,14 +3423,17 @@ mod tests {
     }
 
     #[test]
-    fn the_exact_pre_pass_spends_no_scorer_call_per_rewrite() {
+    fn the_exact_pre_pass_costs_one_comparison_score_not_one_per_rewrite() {
         let tmp = tempfile::tempdir().unwrap();
-        let (creature, train) = tagged_identity_chain(tmp.path());
+        let (creature, train) = tagged_relay_chain(tmp.path());
 
         let with = CountingScorer::new(0.9, 0.1);
         let on = cleanup_config(creature.clone(), train.clone(), tmp.path().join("on"), true);
         let run = establish_run(&on, &with).unwrap();
-        assert!(run.exact_cleanup.expect("reports").changed);
+        let report = run.exact_cleanup.expect("reports");
+        assert!(report.changed);
+        let applications: usize = report.rules.iter().map(|t| t.applications).sum();
+        assert!(applications >= 2, "positive control: {:?}", report.rules);
 
         let without = CountingScorer::new(0.9, 0.1);
         let off = cleanup_config(creature, train, tmp.path().join("off"), false);
@@ -3341,8 +3442,155 @@ mod tests {
 
         assert_eq!(
             with.calls.get(),
-            without.calls.get(),
-            "two exact rewrites must cost no scorer call of their own"
+            without.calls.get() + 1,
+            "the original and the compacted creature are each scored once"
+        );
+    }
+
+    /// Scores a creature by its neuron count, so a compacted creature can be
+    /// made to score lower (or higher) than the original.
+    struct NeuronCountScorer {
+        per_neuron: f64,
+    }
+
+    impl crate::scorer::DirectoryScorer for NeuronCountScorer {
+        fn score_directory(
+            &self,
+            creature_dir: &std::path::Path,
+            _training_dir: &std::path::Path,
+            _mode: crate::scorer::ScorerMode,
+        ) -> Result<
+            std::collections::BTreeMap<String, crate::scorer::ScoreResult>,
+            crate::scorer::ScorerError,
+        > {
+            let text = std::fs::read_to_string(creature_dir.join("baseline.json")).unwrap();
+            let value: serde_json::Value = serde_json::from_str(&text).unwrap();
+            let neurons = value["neurons"].as_array().unwrap().len() as f64;
+            let mut inner = ScriptedScorer::ok(0.5 + self.per_neuron * neurons, 0.1);
+            inner.record_count = 0;
+            inner.score_directory(creature_dir, _training_dir, _mode)
+        }
+
+        fn identity(&self) -> String {
+            "neuron-count".into()
+        }
+    }
+
+    #[test]
+    fn a_compacted_creature_that_scores_lower_is_not_adopted() {
+        let tmp = tempfile::tempdir().unwrap();
+        let (creature, train) = tagged_identity_chain(tmp.path());
+        let cfg = cleanup_config(creature, train, tmp.path().join("out"), true);
+        // 3 neurons score 0.65, the compacted 2 neurons score 0.6.
+        let run = establish_run(&cfg, &NeuronCountScorer { per_neuron: 0.05 }).unwrap();
+
+        let report = run.exact_cleanup.expect("the pre-pass reports");
+        assert!(!report.changed);
+        assert_eq!(report.growth_units_saved, 0.0);
+        assert!(
+            report.rejected.iter().any(|r| r.contains("below")),
+            "{:?}",
+            report.rejected
+        );
+        assert!(
+            (run.baseline.score - 0.65).abs() <= 1e-9,
+            "{}",
+            run.baseline.score
+        );
+        let filed: crate::canonical::CleanupReport = serde_json::from_str(
+            &std::fs::read_to_string(cfg.output_dir.join(EXACT_CLEANUP_FILE)).unwrap(),
+        )
+        .unwrap();
+        assert_eq!(filed, report);
+        let best: serde_json::Value = serde_json::from_str(
+            &std::fs::read_to_string(cfg.output_dir.join("best.json")).unwrap(),
+        )
+        .unwrap();
+        assert_eq!(best["neurons"].as_array().unwrap().len(), 3);
+        let journal =
+            std::fs::read_to_string(cfg.output_dir.join("experiments.jsonl")).unwrap_or_default();
+        assert!(!journal.contains("exactCleanup"), "{journal}");
+        let recorded: crate::baseline::AuthoritativeBaseline = serde_json::from_str(
+            &std::fs::read_to_string(cfg.output_dir.join("workspace/baseline.json")).unwrap(),
+        )
+        .unwrap();
+        assert_eq!(
+            recorded.score, run.baseline.score,
+            "the original's record stands"
+        );
+    }
+
+    /// Fails to score any creature with fewer neurons than `original`.
+    struct FailsOnCompacted {
+        original: usize,
+    }
+
+    impl crate::scorer::DirectoryScorer for FailsOnCompacted {
+        fn score_directory(
+            &self,
+            creature_dir: &std::path::Path,
+            training_dir: &std::path::Path,
+            mode: crate::scorer::ScorerMode,
+        ) -> Result<
+            std::collections::BTreeMap<String, crate::scorer::ScoreResult>,
+            crate::scorer::ScorerError,
+        > {
+            let text = std::fs::read_to_string(creature_dir.join("baseline.json")).unwrap();
+            let value: serde_json::Value = serde_json::from_str(&text).unwrap();
+            if value["neurons"].as_array().unwrap().len() < self.original {
+                return Err(crate::scorer::ScorerError::Failed {
+                    status: "exit 1".into(),
+                    stderr: "scripted failure on the compacted creature".into(),
+                });
+            }
+            let mut inner = ScriptedScorer::ok(0.5, 0.1);
+            inner.record_count = 0;
+            inner.score_directory(creature_dir, training_dir, mode)
+        }
+
+        fn identity(&self) -> String {
+            "fails-on-compacted".into()
+        }
+    }
+
+    #[test]
+    fn a_compacted_creature_that_fails_to_score_keeps_the_original() {
+        let tmp = tempfile::tempdir().unwrap();
+        let (creature, train) = tagged_identity_chain(tmp.path());
+        let cfg = cleanup_config(creature, train, tmp.path().join("out"), true);
+        let run = establish_run(&cfg, &FailsOnCompacted { original: 3 }).unwrap();
+
+        let report = run.exact_cleanup.expect("the pre-pass reports");
+        assert!(!report.changed);
+        assert!(
+            report
+                .rejected
+                .iter()
+                .any(|r| r.contains("scoring the compacted creature failed")),
+            "{:?}",
+            report.rejected
+        );
+        let best: serde_json::Value = serde_json::from_str(
+            &std::fs::read_to_string(cfg.output_dir.join("best.json")).unwrap(),
+        )
+        .unwrap();
+        assert_eq!(best["neurons"].as_array().unwrap().len(), 3);
+        let journal =
+            std::fs::read_to_string(cfg.output_dir.join("experiments.jsonl")).unwrap_or_default();
+        assert!(!journal.contains("exactCleanup"), "{journal}");
+    }
+
+    #[test]
+    fn a_compacted_creature_that_scores_higher_is_adopted() {
+        let tmp = tempfile::tempdir().unwrap();
+        let (creature, train) = tagged_identity_chain(tmp.path());
+        let cfg = cleanup_config(creature, train, tmp.path().join("out"), true);
+        let run = establish_run(&cfg, &NeuronCountScorer { per_neuron: -0.05 }).unwrap();
+        assert!(run.exact_cleanup.expect("reports").changed);
+        assert!(
+            (run.baseline.score - 0.4).abs() <= 1e-9,
+            "{}",
+            run.baseline.score
         );
     }
 
@@ -3383,6 +3631,28 @@ mod tests {
         assert!(
             !journal.contains("exactCleanup"),
             "a pass that removed nothing journals nothing: {journal}"
+        );
+        let counted = CountingScorer::new(0.9, 0.1);
+        let cfg = OckhamConfig {
+            max_experiments: Some(0),
+            ..cfg
+        };
+        let off = OckhamConfig {
+            exact_cleanup: false,
+            output_dir: tmp.path().join("off"),
+            ..cfg.clone()
+        };
+        establish_run(&off, &counted).unwrap();
+        let on = CountingScorer::new(0.9, 0.1);
+        let again = OckhamConfig {
+            output_dir: tmp.path().join("again"),
+            ..cfg.clone()
+        };
+        establish_run(&again, &on).unwrap();
+        assert_eq!(
+            on.calls.get(),
+            counted.calls.get(),
+            "no change, no extra score"
         );
         assert_eq!(
             std::fs::read(cfg.output_dir.join("best.json")).unwrap(),
@@ -7378,6 +7648,8 @@ mod tests {
             1,
             1,
             vec![
+                // Core folds a relay only behind a listed IDENTITY source.
+                crate::fixtures::neuron("hidden", "h_src", 0.0, Some("IDENTITY")),
                 // Collapsible: an IDENTITY passthrough the pre-pass removes.
                 crate::fixtures::neuron("hidden", "h_pass", 0.0, Some("IDENTITY")),
                 // Not collapsible: only the scorer may decide about this one.
@@ -7385,9 +7657,11 @@ mod tests {
                 crate::fixtures::neuron("output", "output-0", 0.0, Some("IDENTITY")),
             ],
             vec![
-                crate::fixtures::synapse("input-0", "h_pass", 1.0),
+                crate::fixtures::synapse("input-0", "h_src", 1.0),
                 crate::fixtures::synapse("input-0", "h_live", 0.5),
-                crate::fixtures::synapse("h_pass", "output-0", 1.0),
+                crate::fixtures::synapse("h_src", "h_pass", 1.0),
+                crate::fixtures::synapse("h_src", "output-0", 0.3),
+                crate::fixtures::synapse("h_pass", "h_live", 1.0),
                 crate::fixtures::synapse("h_live", "output-0", 0.7),
             ],
         );
@@ -7403,9 +7677,9 @@ mod tests {
         let cfg = OckhamConfig {
             exact_cleanup: true,
             // One batch wide enough for every visit the pre-pass leaves: the
-            // surviving neuron and its three edges, all of them candidates the
-            // shared engine builds (#182).
-            candidates: 4,
+            // two surviving neurons and their five edges, all of them
+            // candidates the shared engine builds (#182).
+            candidates: 7,
             ..restart_cfg(
                 creature,
                 train.clone(),
@@ -7426,10 +7700,10 @@ mod tests {
 
         // Coverage counts what is left to screen, not what was proven away.
         let cov = coverage_json(&cfg.output_dir);
-        assert_eq!(cov.hidden, 1, "{cov:?}");
+        assert_eq!(cov.hidden, 2, "{cov:?}");
         assert_eq!(
-            cov.checked, 4,
-            "the surviving neuron and its edges: {cov:?}"
+            cov.checked, 7,
+            "the surviving neurons and their edges: {cov:?}"
         );
 
         // Screen records name the surviving structure only: a verdict about a
@@ -7440,7 +7714,7 @@ mod tests {
                 .iter()
                 .filter(|v| crate::sweep::parse_synapse_key(v).is_none())
                 .collect::<Vec<&String>>(),
-            vec!["h_live"],
+            vec!["h_live", "h_src"],
             "{uuids:?}"
         );
         assert!(
