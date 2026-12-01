@@ -513,6 +513,8 @@ mod tests {
             ("h1", "output-0")
         );
         assert!((last.weight - 15.0).abs() <= 1e-9, "{}", last.weight);
+        neat_core::validate_no_duplicate_synapses(&done.creature).unwrap();
+        assert_same_outputs(&incumbent, &done.creature, &grid(1));
     }
 
     #[test]

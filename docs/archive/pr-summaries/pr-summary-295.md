@@ -62,17 +62,26 @@ Bench (`cargo run --release --example exact_cleanup_bench`; timings are indicati
 
 ## Test Plan
 
-- `./quality.sh < /dev/null` on the head before the review-fix commit: passed ("All quality checks passed!"; 918 tests passed, 0 failed). After the review fix, `cargo test --lib canonical` passed (10 passed, 0 failed); the worker re-runs the full quality gate on the final head.
-- New adapter tests in `ockham/src/canonical.rs`:
+- `./quality.sh < /dev/null` on the final head: passed ("All quality checks passed!"; `cargo test --lib` 777 passed, 0 failed; `cargo test --lib canonical` 22 passed, 0 failed).
+- Adapter tests in `ockham/src/canonical.rs` that are new:
   - `an_identity_chain_folds_the_relay_core_allows`
-  - `a_relay_behind_a_listed_identity_source_folds_to_a_fixed_point`: needs more than one core call, so it shows the fixed-point loop is needed.
+  - `a_relay_behind_a_listed_identity_source_folds_to_a_fixed_point`: needs more than one core call, so it shows the fixed-point loop is needed. It also asserts no duplicate synapses and identical outputs.
   - `an_already_canonical_creature_is_unchanged`: also asserts `rejected` is empty and `summary()` contains "already canonical", as the base test did.
   - `an_invalid_incumbent_is_refused`: also asserts the error text contains "before cleanup", as the base test did.
   - `a_hidden_neuron_retyped_to_constant_before_folding_is_reported_as_hidden`: fixture `input-0 →(0.0) h_const(TANH) →(2.0) output-0` plus `input-0 →(1.0) output-0`. Asserts the removed neuron is typed `hidden`, the per-rule `growth_units_saved` sums to the report total, and per-rule `neurons_removed` sums to `removed_neurons.len()`. Red-checked: with the type map built from the per-call creature it fails (`left: "constant"`, `right: "hidden"`).
+  - `core_created_constant_removed_in_same_pass_is_not_an_incumbent_removal` and `core_created_if_role_constant_removed_in_same_pass_is_not_an_incumbent_removal`: a non-canonical `constant` read by a `MAXIMUM` aggregate, or through an `IF` role, on a branch whose only outbound synapse has weight 0.0. Core's Safe pass mints a `constant-N` neuron and removes it again in the same call. The pass must succeed, report only neurons that were in the incumbent, and keep neuron, synapse and growth totals consistent. Without this the adapter returned an error and `establish_run` failed.
   - `retain_original_resets_the_report_and_records_why`
   - `the_report_is_deterministic`
   - `the_report_round_trips_through_json_with_camel_case_fields`
-- Ockham's own rule tests in `canonical.rs` (zero-weight, typed-synapse, aggregate-target and last-output-inbound cases, and output-equivalence checks) were deleted with the rules they pinned. Core's own test suite now covers those rule semantics. In Ockham, the score guard is what catches a behaviour change.
+  - `the_report_totals_agree_with_the_snapshots`
+- Base tests restored through the public `canonicalise` entry point, with only the `ExactRule` assertions replaced by core's rule names or by `changed`/structure checks: `dead_branch_is_removed_and_outputs_are_identical`, `a_chain_with_no_path_to_an_output_is_removed_recursively`, `a_hidden_neuron_with_no_incoming_is_constant_folded_exactly`, `exactly_zero_weight_synapses_are_removed`, `a_tiny_non_zero_weight_is_kept`, `a_zero_weight_into_an_aggregate_target_is_kept`, `a_zero_weight_typed_synapse_is_kept`, `two_zero_weight_feeds_of_one_output_never_both_go` and `the_last_incoming_synapse_of_an_output_is_kept`. They assert output equivalence on a grid, so an approximate core mode would fail them.
+- Base tests removed or replaced (TDD rule 3):
+  - `a_hidden_identity_neuron_is_collapsed_exactly`: Ockham's own `identity-collapse` folded an input-fed IDENTITY relay. That behaviour is obsolete, because core never folds a relay fed directly by an observation input (tracked in NEAT-AI-core#864). Remaining behaviour: a relay core allows still folds. Covered by `canonical::tests::an_identity_chain_folds_the_relay_core_allows`.
+  - `a_cost_increasing_identity_collapse_is_declined_and_counted`: the `cost-increase` skip counter belonged to Ockham's rule and `collapseSkips` is now always empty. Remaining behaviour: an IDENTITY relay that would not reduce cost stays, and the creature is reported unchanged. This is not asserted by a dedicated Ockham test, because core owns the cost decision and the run-level score guard `run::tests::a_compacted_creature_that_scores_lower_is_not_adopted` is the Ockham-side protection.
+  - `rules_compose_recursively_to_a_fixed_point`: the base composed Ockham's rules in one pass. Remaining behaviour: repeated core calls reach a fixed point. Covered by `canonical::tests::a_relay_behind_a_listed_identity_source_folds_to_a_fixed_point`, and the dead-chain case by `canonical::tests::a_chain_with_no_path_to_an_output_is_removed_recursively`.
+  - `canonicalisation_is_deterministic`: renamed `canonical::tests::the_report_is_deterministic`.
+  - `the_canonicalised_creature_carries_no_duplicate_synapses`: the base fixture depended on Ockham's IDENTITY collapse merging an input-fed relay into an existing synapse, which core does not do. Remaining behaviour: the compacted creature has no duplicate synapses and unchanged outputs. Covered by the added assertions in `canonical::tests::a_relay_behind_a_listed_identity_source_folds_to_a_fixed_point`.
+  - `an_already_canonical_creature_is_returned_unchanged` and `an_invalid_incumbent_fails_loudly`: renamed `an_already_canonical_creature_is_unchanged` and `an_invalid_incumbent_is_refused`, with the base assertions kept.
 - New tests for the score guard in `ockham/src/run.rs`:
   - `a_compacted_creature_that_scores_lower_is_not_adopted`: a lower score keeps the original, `changed: false`, the reason is in `rejected`, `best.json` keeps 3 neurons and no journal record is written.
   - `a_compacted_creature_that_scores_higher_is_adopted`: the allowed control.
