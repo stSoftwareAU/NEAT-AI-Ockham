@@ -317,19 +317,21 @@ pub fn canonicalise(incumbent: &CreatureExport) -> Result<Canonicalisation, Clea
         }
         for step in &done.steps {
             let name = step.rule.name();
-            let hidden = step
-                .removed_neurons
-                .iter()
-                .filter(|u| types.get(u.as_str()) == Some(&"hidden"))
-                .count();
             let synapses = step.synapses_before as i64 - step.synapses_after as i64;
-            report.tally(name, step.removed_neurons.len(), hidden, synapses);
+            let mut hidden = 0;
+            let mut removed = 0;
             for uuid in &step.removed_neurons {
-                let neuron_type = types.get(uuid.as_str()).ok_or_else(|| {
-                    CleanupError::Compact(format!(
-                        "rule {name} removed neuron `{uuid}`, which is not in the creature it was given"
-                    ))
-                })?;
+                // Core can create and remove intermediate constants within a
+                // single call. They were never part of the incumbent, so they
+                // must not be counted as removals from it.
+                let Some(&neuron_type) = types.get(uuid.as_str()) else {
+                    continue;
+                };
+                if removed_by.contains_key(uuid) {
+                    continue;
+                }
+                hidden += usize::from(neuron_type == "hidden");
+                removed += 1;
                 report.removed_neurons.push(RemovedNeuron {
                     uuid: uuid.clone(),
                     neuron_type: neuron_type.to_string(),
@@ -337,6 +339,7 @@ pub fn canonicalise(incumbent: &CreatureExport) -> Result<Canonicalisation, Clea
                 });
                 removed_by.insert(uuid.clone(), name.to_string());
             }
+            report.tally(name, removed, hidden, synapses);
         }
         working = done.creature;
     }
@@ -415,8 +418,8 @@ fn removed_synapses(
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::fixtures::{creature, neuron, synapse};
-    use neat_core::CompactRule;
+    use crate::fixtures::{creature, neuron, synapse, typed_synapse};
+    use neat_core::{CompactRule, compile_creature};
 
     /// `input-0 →(2) h1 →(3) h2 →(1) output-0`, all IDENTITY.
     fn identity_chain() -> CreatureExport {
@@ -629,5 +632,386 @@ mod tests {
         }
         let back: CleanupReport = serde_json::from_value(json).unwrap();
         assert_eq!(back, report);
+    }
+
+    /// Outputs of `creature` over `inputs`, one activation per record.
+    fn outputs(creature: &CreatureExport, inputs: &[Vec<f32>]) -> Vec<Vec<f32>> {
+        let mut net = compile_creature(creature).expect("compiles");
+        inputs
+            .iter()
+            .map(|x| net.activate(x, creature.output))
+            .collect()
+    }
+
+    /// Assert the canonicalised creature matches the incumbent output for output.
+    fn assert_same_outputs(before: &CreatureExport, after: &CreatureExport, inputs: &[Vec<f32>]) {
+        let a = outputs(before, inputs);
+        let b = outputs(after, inputs);
+        for (x, (u, v)) in inputs.iter().zip(a.iter().zip(&b)) {
+            for (p, q) in u.iter().zip(v) {
+                assert!((p - q).abs() <= 1e-5, "input {x:?}: {u:?} vs {v:?}");
+            }
+        }
+    }
+
+    fn grid(width: usize) -> Vec<Vec<f32>> {
+        [0.0f32, 1.0, -2.5, 3.25]
+            .iter()
+            .map(|&x| (0..width).map(|i| x + i as f32 * 0.5).collect())
+            .collect()
+    }
+
+    fn has_neuron(creature: &CreatureExport, uuid: &str) -> bool {
+        creature.neurons.iter().any(|n| n.uuid == uuid)
+    }
+
+    fn fired(report: &CleanupReport, rule: CompactRule) -> bool {
+        report.rules.iter().any(|t| t.rule == rule.name())
+    }
+
+    /// `h_dead`'s only outgoing synapse carries weight exactly zero, so
+    /// dropping it strands the neuron; `h_live` feeds the output for real.
+    ///
+    /// NEAT-AI-core refuses a hidden neuron with no inward or outward
+    /// connection, so a *valid* incumbent never carries dead structure
+    /// outright: dead wood is what an exact rewrite exposes.
+    fn creature_with_dead_branch() -> CreatureExport {
+        creature(
+            2,
+            1,
+            vec![
+                neuron("hidden", "h_live", 0.1, Some("TANH")),
+                neuron("hidden", "h_dead", 0.2, Some("TANH")),
+                neuron("output", "output-0", 0.0, Some("IDENTITY")),
+            ],
+            vec![
+                synapse("input-0", "h_live", 0.7),
+                synapse("input-1", "h_dead", 0.9),
+                synapse("h_live", "output-0", 1.3),
+                synapse("h_dead", "output-0", 0.0),
+            ],
+        )
+    }
+
+    #[test]
+    fn dead_branch_is_removed_and_outputs_are_identical() {
+        let incumbent = creature_with_dead_branch();
+        let done = canonicalise(&incumbent).unwrap();
+        assert!(done.report.changed);
+        assert!(fired(&done.report, CompactRule::Cleanup));
+        assert!(!has_neuron(&done.creature, "h_dead"));
+        assert!(has_neuron(&done.creature, "h_live"));
+        assert_eq!(done.report.hidden_removed(), 1);
+        assert!(done.report.growth_units_saved > 0.0);
+        assert!(
+            done.report
+                .removed_neurons
+                .iter()
+                .any(|n| n.uuid == "h_dead" && n.rule == CompactRule::Cleanup.name())
+        );
+        assert!(
+            done.report
+                .removed_synapses
+                .iter()
+                .any(|s| s.from_uuid == "input-1" && s.to_uuid == "h_dead")
+        );
+        assert_same_outputs(&incumbent, &done.creature, &grid(2));
+        assert_eq!(incumbent.neurons.len(), 3, "incumbent untouched");
+    }
+
+
+    #[test]
+    fn a_chain_with_no_path_to_an_output_is_removed_recursively() {
+        // `h2 → output-0` carries weight zero, so the whole `h1 → h2` chain
+        // loses its path to the output one neuron at a time.
+        let incumbent = creature(
+            1,
+            1,
+            vec![
+                neuron("hidden", "h1", 0.0, Some("TANH")),
+                neuron("hidden", "h2", 0.0, Some("TANH")),
+                neuron("hidden", "h3", 0.0, Some("TANH")),
+                neuron("output", "output-0", 0.0, Some("IDENTITY")),
+            ],
+            vec![
+                synapse("input-0", "h1", 1.0),
+                synapse("input-0", "h3", 1.0),
+                synapse("h1", "h2", 1.0),
+                synapse("h2", "output-0", 0.0),
+                synapse("h3", "output-0", 1.0),
+            ],
+        );
+        let done = canonicalise(&incumbent).unwrap();
+        assert!(!has_neuron(&done.creature, "h1"));
+        assert!(!has_neuron(&done.creature, "h2"));
+        assert!(has_neuron(&done.creature, "h3"));
+        assert_same_outputs(&incumbent, &done.creature, &grid(1));
+    }
+
+
+    #[test]
+    fn a_hidden_neuron_with_no_incoming_is_constant_folded_exactly() {
+        // `input-0 → h_const` carries weight zero, so `h_const` becomes the
+        // constant `TANH(bias)` the moment that synapse goes.
+        let incumbent = creature(
+            1,
+            1,
+            vec![
+                neuron("hidden", "h_const", 0.5, Some("TANH")),
+                neuron("output", "output-0", 0.25, Some("IDENTITY")),
+            ],
+            vec![
+                synapse("input-0", "h_const", 0.0),
+                synapse("input-0", "output-0", 1.0),
+                synapse("h_const", "output-0", 2.0),
+            ],
+        );
+        let done = canonicalise(&incumbent).unwrap();
+        assert!(fired(&done.report, CompactRule::ConstantFold));
+        assert!(!has_neuron(&done.creature, "h_const"));
+        assert_same_outputs(&incumbent, &done.creature, &grid(1));
+    }
+
+
+    #[test]
+    fn exactly_zero_weight_synapses_are_removed() {
+        let incumbent = creature(
+            2,
+            1,
+            vec![
+                neuron("hidden", "h1", 0.1, Some("TANH")),
+                neuron("output", "output-0", 0.0, Some("IDENTITY")),
+            ],
+            vec![
+                synapse("input-0", "h1", 0.8),
+                synapse("input-1", "h1", 0.0),
+                synapse("h1", "output-0", 1.0),
+            ],
+        );
+        let done = canonicalise(&incumbent).unwrap();
+        assert!(fired(&done.report, CompactRule::ZeroWeightPrune));
+        assert!(
+            !done
+                .creature
+                .synapses
+                .iter()
+                .any(|s| s.from_uuid == "input-1")
+        );
+        assert!(has_neuron(&done.creature, "h1"));
+        assert_same_outputs(&incumbent, &done.creature, &grid(2));
+    }
+
+
+    #[test]
+    fn a_tiny_non_zero_weight_is_kept() {
+        let incumbent = creature(
+            2,
+            1,
+            vec![
+                neuron("hidden", "h1", 0.1, Some("TANH")),
+                neuron("output", "output-0", 0.0, Some("IDENTITY")),
+            ],
+            vec![
+                synapse("input-0", "h1", 0.8),
+                synapse("input-1", "h1", 1e-18),
+                synapse("h1", "output-0", 1.0),
+            ],
+        );
+        let done = canonicalise(&incumbent).unwrap();
+        assert!(!done.report.changed, "{}", done.report.summary());
+        assert!(
+            done.creature
+                .synapses
+                .iter()
+                .any(|s| s.from_uuid == "input-1" && s.weight == 1e-18),
+            "a near-zero weight is not a zero weight; only the scorer may cut it"
+        );
+    }
+
+
+    #[test]
+    fn a_zero_weight_into_an_aggregate_target_is_kept() {
+        let incumbent = creature(
+            2,
+            1,
+            vec![
+                neuron("hidden", "h_agg", 0.0, Some("MINIMUM")),
+                neuron("output", "output-0", 0.0, Some("IDENTITY")),
+            ],
+            vec![
+                synapse("input-0", "h_agg", 1.0),
+                synapse("input-1", "h_agg", 0.0),
+                synapse("h_agg", "output-0", 1.0),
+            ],
+        );
+        let done = canonicalise(&incumbent).unwrap();
+        assert!(
+            done.creature
+                .synapses
+                .iter()
+                .any(|s| s.to_uuid == "h_agg" && s.weight == 0.0),
+            "an aggregate reduces its whole range; a member may not be dropped"
+        );
+        assert_same_outputs(&incumbent, &done.creature, &grid(2));
+    }
+
+
+    #[test]
+    fn a_zero_weight_typed_synapse_is_kept() {
+        let incumbent = creature(
+            2,
+            1,
+            vec![
+                neuron("hidden", "h1", 0.0, Some("IF")),
+                neuron("output", "output-0", 0.0, Some("IDENTITY")),
+            ],
+            vec![
+                typed_synapse("input-0", "h1", 1.0, "condition"),
+                typed_synapse("input-1", "h1", 0.0, "positive"),
+                typed_synapse("input-1", "h1", 1.0, "negative"),
+                synapse("h1", "output-0", 1.0),
+            ],
+        );
+        let done = canonicalise(&incumbent).unwrap();
+        assert_eq!(done.creature.synapses.len(), incumbent.synapses.len());
+        assert_same_outputs(&incumbent, &done.creature, &grid(2));
+    }
+
+
+    #[test]
+    fn two_zero_weight_feeds_of_one_output_never_both_go() {
+        // Against the untouched incoming count neither synapse is "the last
+        // one", so a batch that does not count down as it selects would strand
+        // the output with no feed at all.
+        let incumbent = creature(
+            2,
+            1,
+            vec![neuron("output", "output-0", 0.4, Some("IDENTITY"))],
+            vec![
+                synapse("input-0", "output-0", 0.0),
+                synapse("input-1", "output-0", 0.0),
+            ],
+        );
+        let done = canonicalise(&incumbent).unwrap();
+        assert_eq!(
+            done.creature.synapses.len(),
+            1,
+            "one feed must survive: {:?}",
+            done.creature.synapses
+        );
+        assert_same_outputs(&incumbent, &done.creature, &grid(2));
+    }
+
+
+    #[test]
+    fn the_last_incoming_synapse_of_an_output_is_kept() {
+        let incumbent = creature(
+            1,
+            1,
+            vec![neuron("output", "output-0", 0.4, Some("IDENTITY"))],
+            vec![synapse("input-0", "output-0", 0.0)],
+        );
+        let done = canonicalise(&incumbent).unwrap();
+        assert!(!done.report.changed);
+        assert_eq!(done.creature.synapses.len(), 1);
+    }
+
+    #[test]
+    fn the_report_totals_agree_with_the_snapshots() {
+        let incumbent = creature_with_dead_branch();
+        let done = canonicalise(&incumbent).unwrap();
+        let report = &done.report;
+        assert_eq!(report.after, StructureSnapshot::of(&done.creature));
+        assert!(
+            (report.growth_units_saved - (report.before.growth_units - report.after.growth_units))
+                .abs()
+                <= 1e-12
+        );
+        let by_rule: f64 = report.rules.iter().map(|t| t.growth_units_saved).sum();
+        assert!(
+            (by_rule - report.growth_units_saved).abs() <= 1e-9,
+            "per-rule {by_rule} vs total {}",
+            report.growth_units_saved
+        );
+        assert_eq!(
+            report
+                .rules
+                .iter()
+                .map(|t| t.neurons_removed)
+                .sum::<usize>(),
+            report.removed_neurons.len()
+        );
+    }
+
+
+    /// Verify the report describes incumbent removals, not core's temporary
+    /// canonical constants, and still accounts for the complete net savings.
+    fn assert_incumbent_removal_totals(incumbent: &CreatureExport, done: &Canonicalisation) {
+        let r = &done.report;
+        assert!(r.changed, "{}", r.summary());
+        assert_eq!(r.after, StructureSnapshot::of(&done.creature));
+        assert!(r.rejected.is_empty(), "{:?}", r.rejected);
+        assert!(!has_neuron(&done.creature, "c1"));
+        assert!(!has_neuron(&done.creature, "m"));
+        assert_eq!(r.removed_neurons.len(), 2);
+        assert!(
+            r.removed_neurons
+                .iter()
+                .all(|n| has_neuron(incumbent, &n.uuid))
+        );
+        assert_eq!(
+            r.rules.iter().map(|t| t.neurons_removed).sum::<usize>(),
+            r.removed_neurons.len()
+        );
+        assert_eq!(
+            r.rules.iter().map(|t| t.synapses_removed).sum::<i64>(),
+            r.synapses_removed()
+        );
+        let saved: f64 = r.rules.iter().map(|t| t.growth_units_saved).sum();
+        assert!((saved - r.growth_units_saved).abs() <= 1e-9);
+        assert_same_outputs(incumbent, &done.creature, &grid(2));
+    }
+
+    #[test]
+    fn core_created_constant_removed_in_same_pass_is_not_an_incumbent_removal() {
+        let incumbent = creature(
+            2,
+            1,
+            vec![
+                neuron("constant", "c1", 0.5, None),
+                neuron("hidden", "m", 0.0, Some("MAXIMUM")),
+                neuron("output", "output-0", 0.0, Some("IDENTITY")),
+            ],
+            vec![
+                synapse("c1", "m", 2.0),
+                synapse("input-0", "m", 1.0),
+                synapse("m", "output-0", 0.0),
+                synapse("input-1", "output-0", 1.0),
+            ],
+        );
+        let done = canonicalise(&incumbent).unwrap();
+        assert_incumbent_removal_totals(&incumbent, &done);
+    }
+
+    #[test]
+    fn core_created_if_role_constant_removed_in_same_pass_is_not_an_incumbent_removal() {
+        let incumbent = creature(
+            2,
+            1,
+            vec![
+                neuron("constant", "c1", 0.5, None),
+                neuron("hidden", "m", 0.0, Some("IF")),
+                neuron("output", "output-0", 0.0, Some("IDENTITY")),
+            ],
+            vec![
+                typed_synapse("input-0", "m", 1.0, "condition"),
+                typed_synapse("c1", "m", 2.0, "positive"),
+                typed_synapse("input-1", "m", 1.0, "negative"),
+                synapse("m", "output-0", 0.0),
+                synapse("input-1", "output-0", 1.0),
+            ],
+        );
+        let done = canonicalise(&incumbent).unwrap();
+        assert_incumbent_removal_totals(&incumbent, &done);
     }
 }
