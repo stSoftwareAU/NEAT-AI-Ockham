@@ -40,7 +40,7 @@ can still report is `missing-activation` and `validation-failed`:
 |---|---|
 | `missing-activation` | Never in normal operation. Since Issue #199 a source that resolves to no fold value — an unmeasured hidden source, an unparsable constant, an output as a source — no longer stops the visit: the request goes to core with no statistic, the edge is cut, and the target core could not compensate is named `no-statistics` on the candidate's own report. The resolver filters a non-finite mean to nothing for exactly that reason, so an edge visit reaches this code only if a statistic that got past it is unusable. |
 | `unsafe-topology` | Never. Retired by Issue #192 — see the table above. A request naming an edge the incumbent does not carry is a defect, counted under `other`. |
-| `aggregate-squash` | Never. Retired by Issue #200 — see the table above. An aggregate destination refuses neither an **edge** cut nor a neuron one: since Issue #182 the shared engine removes the term and the scorer judges the result; since Issue #196 it *compensates* a destination the cut leaves with **no inward edge** — a zero-edge `MINIMUM`, `MAXIMUM`, `MEAN` or `HYPOT` evaluates to its bias, so the term folds there like any point-wise one — and since Issue #197 it converts one left holding a single inward edge to `IDENTITY` or `ABSOLUTE`. A destination that keeps more than one inward edge is named on the core report as uncompensated, not blocked. `IF` is never folded, whatever it is left with. |
+| `aggregate-squash` | Never. Retired by Issue #200 — see the table above. An aggregate destination refuses neither an **edge** cut nor a neuron one: since Issue #182 the shared engine removes the term and the scorer judges the result; since Issue #196 it *compensates* a destination the cut leaves with **no inward edge** — a zero-edge `MINIMUM`, `MAXIMUM`, `MEAN` or `MINIMUM` evaluates to its bias, so the term folds there like any point-wise one — and since Issue #197 it converts one left holding a single inward edge to `IDENTITY` or `ABSOLUTE`. A destination that keeps more than one inward edge is named on the core report as uncompensated, not blocked. `IF` is never folded, whatever it is left with. |
 | `validation-failed` | The cleanup could not repair the cut into a valid canonical form, or the creature it returned failed Ockham's own validation. Following a *supported* core prune that is a rewrite-engine defect, not a normal outcome — see [pruning-ownership.md](pruning-ownership.md). |
 
 Since Issue #182 an edge out of an implicit `input-N`, and a typed role into an
@@ -114,7 +114,7 @@ now answers every aggregate case:
 
 - a target the cut leaves holding **one** inward edge is converted to
   `IDENTITY` or `ABSOLUTE`, which is what a one-term `MEAN`, `MINIMUM`,
-  `MAXIMUM` or `HYPOT` is (#197);
+  `MAXIMUM` or `MINIMUM` is (#197);
 - a target left holding **none** evaluates to its bias, so the removed term
   folds there like a point-wise one (#196);
 - anything else drops the term, names the target on `PruneResult::uncompensated`
@@ -318,10 +318,10 @@ and `checked == checkable` is asserted beside the zero.
 The families covered are the aggregate `MEAN` creature of Issue #93,
 `fixtures::wide_creature` with an aggregate squash and point-wise,
 `fixtures::hidden_identity_creature`, `fixtures::shortcut_edge_creature`,
-`fixtures::identity_creature`, and `fixtures::if_hypot_creature` — added for
+`fixtures::identity_creature`, and `fixtures::if_minimum_creature` — added for
 this gate because none of the others walks the aggregate paths: it carries an
 `IF` output whose three inward edges hold the `condition`, `positive` and
-`negative` roles, over a `HYPOT` hidden neuron with two inward edges, so the
+`negative` roles, over a `MINIMUM` hidden neuron with two inward edges, so the
 visits put core's `IF` rewrite (#198) and its one-edge aggregate conversion
 (#197) in reach. The gate asserts the outcome — a candidate rather than a
 blocked visit — not which rewrite produced it; the transforms themselves are
