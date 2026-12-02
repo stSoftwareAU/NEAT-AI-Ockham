@@ -8957,23 +8957,23 @@ mod tests {
         }
     }
 
-    /// The aggregate fixture of Issue #202: an `IF` output over a `HYPOT`
+    /// The aggregate fixture of Issue #202: an `IF` output over a `MINIMUM`
     /// hidden neuron, so the aggregate paths are actually walked.
     #[test]
-    fn the_if_hypot_fixture_visits_the_aggregate_paths_and_blocks_nothing() {
+    fn the_if_minimum_fixture_visits_the_aggregate_paths_and_blocks_nothing() {
         let tmp = tempfile::tempdir().unwrap();
-        let fixture = crate::fixtures::if_hypot_creature();
+        let fixture = crate::fixtures::if_minimum_creature();
         let aggregates: std::collections::HashSet<&str> =
             crate::fixtures::aggregate_uuids(&fixture)
                 .into_iter()
                 .collect();
         assert!(
-            aggregates.contains("h_hyp") && aggregates.contains("output-0"),
+            aggregates.contains("h_min") && aggregates.contains("output-0"),
             "the fixture must carry a hidden aggregate and an aggregate output: {aggregates:?}"
         );
 
         let swept = sweep_fixture(tmp.path(), &fixture, Measurement::Measured);
-        swept.assert_nothing_blocked("if_hypot_creature");
+        swept.assert_nothing_blocked("if_minimum_creature");
 
         let aggregate_neurons: Vec<&str> = swept
             .neuron_visits()
@@ -9003,15 +9003,15 @@ mod tests {
     /// no neuron and no input entries must still prune every visit
     /// uncompensated through core, never file `missing-activation`.
     #[test]
-    fn an_unmeasured_sweep_of_the_if_hypot_fixture_blocks_nothing() {
+    fn an_unmeasured_sweep_of_the_if_minimum_fixture_blocks_nothing() {
         let tmp = tempfile::tempdir().unwrap();
         let swept = sweep_fixture(
             tmp.path(),
-            &crate::fixtures::if_hypot_creature(),
+            &crate::fixtures::if_minimum_creature(),
             Measurement::Unmeasured,
         );
-        swept.assert_swept_unmeasured("if_hypot_creature (unmeasured)");
-        swept.assert_nothing_blocked("if_hypot_creature (unmeasured)");
+        swept.assert_swept_unmeasured("if_minimum_creature (unmeasured)");
+        swept.assert_nothing_blocked("if_minimum_creature (unmeasured)");
     }
 
     /// The forest-heavy shape of Issue #93: a `MEAN` aggregate, the neuron
