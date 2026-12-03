@@ -65,8 +65,25 @@ forest creature: 7041 neurons, 49040 synapses, 8/10 hidden feed an aggregate
 creature.clone(): 3.19ms each (980800)
 ```
 
-Rounds 2 and 3 printed the same first line and the figures in the table. The
-merged revision was slower in every round, but the base's own spread (98–202
+Rounds 2 and 3 were captured through `grep -E 'visits|clone'`, so only these
+lines were kept (their first line was the same `forest creature:` line):
+
+```text
+== round 2 014dc51 load average: 3.44, 5.73, 5.31
+400 visits: 400 candidates in 61.624s (154.06ms per visit)
+creature.clone(): 2.23ms each (980800)
+== round 2 a922aa8 load average: 3.27, 5.27, 5.18
+400 visits: 400 candidates in 39.401s (98.50ms per visit)
+creature.clone(): 3.28ms each (980800)
+== round 3 014dc51 load average: 3.32, 4.98, 5.08
+400 visits: 400 candidates in 76.371s (190.93ms per visit)
+creature.clone(): 3.35ms each (980800)
+== round 3 a922aa8 load average: 3.21, 4.60, 4.94
+400 visits: 400 candidates in 72.494s (181.24ms per visit)
+creature.clone(): 6.60ms each (980800)
+```
+
+The merged revision was slower in every round, but the base's own spread (98–202
 ms/visit) is wider than the gap, so the mixed per-visit figure alone does not
 settle the question.
 
@@ -84,6 +101,23 @@ it by the candidate's `CandidateKind`. Two rounds, alternating order:
 | 1 (base first) | `Ablation` | 80 | 104.90 | 120.76 |
 | 2 (merged first) | `Constant` | 320 | 173.24 | 238.39 |
 | 2 (merged first) | `Ablation` | 80 | 118.93 | 109.08 |
+
+Raw probe output, with the load average printed before each run:
+
+```text
+== a922aa8 load average: 3.92, 4.38, 4.82
+Constant: 320 visits, 161.50ms per visit
+Ablation: 80 visits, 104.90ms per visit
+== 014dc51 load average: 3.33, 4.12, 4.70
+Constant: 320 visits, 294.23ms per visit
+Ablation: 80 visits, 120.76ms per visit
+== 014dc51 load average: 1.79, 3.25, 4.30
+Constant: 320 visits, 238.39ms per visit
+Ablation: 80 visits, 109.08ms per visit
+== a922aa8 load average: 2.09, 3.01, 4.13
+Constant: 320 visits, 173.24ms per visit
+Ablation: 80 visits, 118.93ms per visit
+```
 
 All 320 hub-fed visits are constant substitutions on both revisions, and all 80
 output-fed visits are ablations. Substitution visits were slower after the
