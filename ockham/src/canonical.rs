@@ -441,6 +441,13 @@ pub fn flatten_corpus_decided(
         .map(|n| (n.uuid.as_str(), n.neuron_type.as_str()))
         .collect();
     let mut report = done.report;
+    // Attribution of the canonical pass, taken before the flatten's neurons are
+    // added: an edge canonicalisation already removed keeps its own rule.
+    let canonical_removed_by: HashMap<String, String> = report
+        .removed_neurons
+        .iter()
+        .map(|r| (r.uuid.clone(), r.rule.clone()))
+        .collect();
     let mut neurons_removed = 0;
     let mut hidden_removed = 0;
     for uuid in &outcome.removed_neurons {
@@ -466,11 +473,6 @@ pub fn flatten_corpus_decided(
         synapses_removed,
         growth_units_saved: rule_growth_units(hidden_removed, synapses_removed),
     });
-    let removed_by: HashMap<String, String> = report
-        .removed_neurons
-        .iter()
-        .map(|r| (r.uuid.clone(), r.rule.clone()))
-        .collect();
     let key = |s: &neat_core::SynapseExport| {
         (
             s.from_uuid.clone(),
@@ -482,10 +484,11 @@ pub fn flatten_corpus_decided(
     // with that role cleared; a retyped survivor is not a removal.
     let incumbent = clear_taken_branch_roles(incumbent, decided);
     let canonical = clear_taken_branch_roles(&done.creature, decided);
-    // Synapses the canonical creature still had were removed by the flatten.
+    // Only synapses the canonical creature still had were removed by the
+    // flatten; the rest keep the canonical report's attribution.
     let present: HashSet<_> = canonical.synapses.iter().map(key).collect();
     let kept: HashSet<_> = working.synapses.iter().map(key).collect();
-    let mut removed = removed_synapses(&incumbent, &working, &removed_by);
+    let mut removed = removed_synapses(&incumbent, &working, &canonical_removed_by);
     for (r, s) in removed.iter_mut().zip(
         incumbent
             .synapses
@@ -1250,6 +1253,45 @@ mod tests {
             .map(|&b| vec![2.0, b])
             .collect();
         assert_same_outputs(&incumbent, &done.creature, &rows);
+    }
+
+    #[test]
+    fn an_edge_canonicalisation_removed_keeps_its_rule_when_the_flatten_removes_its_neuron() {
+        let mut incumbent = corpus_if_creature();
+        incumbent.synapses.push(synapse("input-0", "h_neg", 0.0));
+        sort_synapses_canonically(&mut incumbent);
+        let canonical = canonicalise(&incumbent).unwrap();
+        let canonical_entry = canonical
+            .report
+            .removed_synapses
+            .iter()
+            .find(|r| r.from_uuid == "input-0" && r.to_uuid == "h_neg")
+            .expect("canonicalisation removes the zero-weight edge")
+            .clone();
+        assert_ne!(canonical_entry.rule, CORPUS_IF_RULE);
+        assert!(has_neuron(&canonical.creature, "h_neg"));
+        let done = flatten_corpus_decided(canonical, &incumbent, &positive_m()).unwrap();
+        assert!(!has_neuron(&done.creature, "h_neg"));
+        let entry = done
+            .report
+            .removed_synapses
+            .iter()
+            .find(|r| r.from_uuid == "input-0" && r.to_uuid == "h_neg")
+            .expect("edge still listed");
+        assert_eq!(entry.rule, canonical_entry.rule);
+        let tally = done
+            .report
+            .rules
+            .iter()
+            .find(|t| t.rule == CORPUS_IF_RULE)
+            .expect("corpusDecidedIf tally");
+        let listed = done
+            .report
+            .removed_synapses
+            .iter()
+            .filter(|r| r.rule == CORPUS_IF_RULE)
+            .count() as i64;
+        assert_eq!(listed, tally.synapses_removed);
     }
 
     #[test]
