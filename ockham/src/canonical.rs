@@ -473,33 +473,44 @@ pub fn flatten_corpus_decided(
         synapses_removed,
         growth_units_saved: rule_growth_units(hidden_removed, synapses_removed),
     });
-    let key = |s: &neat_core::SynapseExport| {
-        (
-            s.from_uuid.clone(),
-            s.to_uuid.clone(),
-            s.synapse_type.clone(),
-        )
-    };
-    // Core keeps the taken branch's edges but clears their role, so compare
-    // with that role cleared; a retyped survivor is not a removal.
-    let incumbent = clear_taken_branch_roles(incumbent, decided);
-    let canonical = clear_taken_branch_roles(&done.creature, decided);
-    // Only synapses the canonical creature still had were removed by the
-    // flatten; the rest keep the canonical report's attribution.
-    let present: HashSet<_> = canonical.synapses.iter().map(key).collect();
-    let kept: HashSet<_> = working.synapses.iter().map(key).collect();
-    let mut removed = removed_synapses(&incumbent, &working, &canonical_removed_by);
-    for (r, s) in removed.iter_mut().zip(
-        incumbent
-            .synapses
-            .iter()
-            .filter(|s| !kept.contains(&key(s))),
-    ) {
-        if present.contains(&key(s)) {
-            r.rule = CORPUS_IF_RULE.to_string();
-        }
-    }
-    report.removed_synapses = removed;
+    // The edges the flatten and its cleanup removed are core's own record
+    // (`CleanupOutcome::removed_synapses`); Ockham does not restate which edges
+    // into a decided IF survive. An untyped edge at an IF is its positive role.
+    let flattened: HashSet<(&str, &str, SynapseType)> = outcome
+        .removed_synapses
+        .iter()
+        .map(|k| (k.from_uuid.as_str(), k.to_uuid.as_str(), if_role(k.role)))
+        .collect();
+    let in_canonical: HashSet<_> = done.creature.synapses.iter().map(synapse_key).collect();
+    // In input order: what canonicalisation removed keeps its own attribution,
+    // and a synapse the canonical creature still had that core lists as removed
+    // is the flatten's. Anything else survived, retyped or not.
+    report.removed_synapses = incumbent
+        .synapses
+        .iter()
+        .filter_map(|s| {
+            let corpus = in_canonical.contains(&synapse_key(s))
+                && flattened.contains(&(
+                    s.from_uuid.as_str(),
+                    s.to_uuid.as_str(),
+                    if_role(neat_core::parse_synapse_type(s.synapse_type.as_deref())),
+                ));
+            if in_canonical.contains(&synapse_key(s)) && !corpus {
+                return None;
+            }
+            let rule = if corpus {
+                CORPUS_IF_RULE.to_string()
+            } else {
+                attributed_rule(s, &canonical_removed_by)
+            };
+            Some(RemovedSynapse {
+                from_uuid: s.from_uuid.clone(),
+                to_uuid: s.to_uuid.clone(),
+                weight: s.weight,
+                rule,
+            })
+        })
+        .collect();
     report.changed = true;
     report.after = after;
     report.growth_units_saved = report.before.growth_units - report.after.growth_units;
@@ -509,31 +520,30 @@ pub fn flatten_corpus_decided(
     })
 }
 
-/// `creature` with the role cleared on every edge into a decided IF that the
-/// flatten keeps, as core's `flatten_corpus_decided_ifs` does: `positive` and
-/// untyped edges for a positive branch, `negative` edges for a negative one.
-fn clear_taken_branch_roles(
-    creature: &CreatureExport,
-    decided: &[StaticIfRewrite],
-) -> CreatureExport {
-    let branch_of: HashMap<&str, SynapseType> = decided
-        .iter()
-        .map(|d| (d.uuid.as_str(), d.branch))
-        .collect();
-    let mut out = creature.clone();
-    for s in &mut out.synapses {
-        let Some(&branch) = branch_of.get(s.to_uuid.as_str()) else {
-            continue;
-        };
-        let survives = match branch {
-            SynapseType::Negative => s.synapse_type.as_deref() == Some("negative"),
-            _ => matches!(s.synapse_type.as_deref(), None | Some("positive")),
-        };
-        if survives {
-            s.synapse_type = None;
-        }
+/// The identity of a synapse as the reports key it: `(from, to, type)`.
+fn synapse_key(s: &neat_core::SynapseExport) -> (String, String, Option<String>) {
+    (
+        s.from_uuid.clone(),
+        s.to_uuid.clone(),
+        s.synapse_type.clone(),
+    )
+}
+
+/// An untyped edge into an IF is its positive role, so the two spell one key.
+fn if_role(role: SynapseType) -> SynapseType {
+    match role {
+        SynapseType::Standard => SynapseType::Positive,
+        other => other,
     }
-    out
+}
+
+/// The rule of the step that removed one of `s`'s endpoints, else [`UNATTRIBUTED`].
+fn attributed_rule(s: &neat_core::SynapseExport, removed_by: &HashMap<String, String>) -> String {
+    removed_by
+        .get(&s.from_uuid)
+        .or_else(|| removed_by.get(&s.to_uuid))
+        .cloned()
+        .unwrap_or_else(|| UNATTRIBUTED.to_string())
 }
 
 /// Synapses of `before` absent from `after`, in input order, by `(from, to, type)`.
@@ -545,27 +555,16 @@ fn removed_synapses(
     after: &CreatureExport,
     removed_by: &HashMap<String, String>,
 ) -> Vec<RemovedSynapse> {
-    let key = |s: &'_ neat_core::SynapseExport| {
-        (
-            s.from_uuid.clone(),
-            s.to_uuid.clone(),
-            s.synapse_type.clone(),
-        )
-    };
-    let kept: HashSet<_> = after.synapses.iter().map(key).collect();
+    let kept: HashSet<_> = after.synapses.iter().map(synapse_key).collect();
     before
         .synapses
         .iter()
-        .filter(|s| !kept.contains(&key(s)))
+        .filter(|s| !kept.contains(&synapse_key(s)))
         .map(|s| RemovedSynapse {
             from_uuid: s.from_uuid.clone(),
             to_uuid: s.to_uuid.clone(),
             weight: s.weight,
-            rule: removed_by
-                .get(&s.from_uuid)
-                .or_else(|| removed_by.get(&s.to_uuid))
-                .cloned()
-                .unwrap_or_else(|| UNATTRIBUTED.to_string()),
+            rule: attributed_rule(s, removed_by),
         })
         .collect()
 }
@@ -1253,6 +1252,59 @@ mod tests {
             .map(|&b| vec![2.0, b])
             .collect();
         assert_same_outputs(&incumbent, &done.creature, &rows);
+    }
+
+    #[test]
+    fn one_source_feeding_both_arms_reports_the_dropped_edge_not_the_surviving_one() {
+        // `h` feeds the positive role (untyped) and the negative role of `m`.
+        let mut incumbent = creature(
+            2,
+            1,
+            vec![
+                neuron("hidden", "h", 0.0, Some("TANH")),
+                neuron("hidden", "m", 0.0, Some("IF")),
+                neuron("output", "output-0", 0.0, Some("IDENTITY")),
+            ],
+            vec![
+                synapse("input-1", "h", 1.0),
+                typed_synapse("input-0", "m", 1.0, "condition"),
+                synapse("h", "m", 2.0),
+                typed_synapse("h", "m", 3.0, "negative"),
+                synapse("m", "output-0", 1.0),
+            ],
+        );
+        sort_synapses_canonically(&mut incumbent);
+        let decided = vec![StaticIfRewrite {
+            uuid: "m".into(),
+            branch: SynapseType::Negative,
+        }];
+        let done = flatten_corpus_decided(canonicalise(&incumbent).unwrap(), &incumbent, &decided)
+            .unwrap();
+        validate_creature(&done.creature).expect("valid");
+        let listed: Vec<_> = done
+            .report
+            .removed_synapses
+            .iter()
+            .filter(|r| r.rule == CORPUS_IF_RULE)
+            .map(|r| (r.from_uuid.as_str(), r.to_uuid.as_str(), r.weight))
+            .collect();
+        assert!(listed.contains(&("input-0", "m", 1.0)), "{listed:?}");
+        assert!(
+            listed.contains(&("h", "m", 2.0)),
+            "dropped untyped edge missing: {listed:?}"
+        );
+        assert!(
+            !listed.contains(&("h", "m", 3.0)),
+            "surviving negative edge listed as removed: {listed:?}"
+        );
+        let tally = done
+            .report
+            .rules
+            .iter()
+            .find(|t| t.rule == CORPUS_IF_RULE)
+            .expect("corpusDecidedIf tally");
+        assert_eq!(listed.len() as i64, tally.synapses_removed);
+        assert_eq!(tally.synapses_removed, 2);
     }
 
     #[test]
