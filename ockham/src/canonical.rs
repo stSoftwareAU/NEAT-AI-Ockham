@@ -17,7 +17,12 @@
 //!   structure is discarded (see [`CleanupReport::retain_original`]), and the
 //!   caller discards one whose score regresses (`run.rs`).
 //!
-//! Nothing here reads an activation statistic, a sampled score, or a threshold;
+//! The one rewrite that reads the corpus is the corpus-decided IF flatten
+//! (Issue #302, [`flatten_corpus_decided`]): [`crate::corpus_if`] proves an IF
+//! condition keeps one sign on every record and core's
+//! `flatten_corpus_decided_ifs` owns the flatten itself.
+//!
+//! Nothing else here reads an activation statistic, a sampled score, or a threshold;
 //! an approximate cut belongs in [`crate::ablation`], where the scorer decides.
 //! Core's rewrites are algebraically exact, but they re-order `f32` arithmetic,
 //! so outputs agree to rounding rather than bit for bit, which is why the run
@@ -31,10 +36,13 @@
 use std::collections::{BTreeMap, HashMap, HashSet};
 use std::fmt;
 
-use neat_core::{CompactMode, CompactOptions, CompactOutcome, CreatureExport, compact_creature};
+use neat_core::{
+    CompactMode, CompactOptions, CompactOutcome, CreatureExport, StaticIfRewrite, compact_creature,
+};
 use serde::{Deserialize, Serialize};
 
 use crate::ablation::{StructureSnapshot, growth_units};
+use crate::corpus_if::CORPUS_IF_RULE;
 use crate::fixtures::sort_synapses_canonically;
 use crate::incumbent::validate_creature;
 
@@ -56,6 +64,9 @@ pub enum CleanupError {
     },
     /// NEAT-AI-core refused the compaction; carries its message.
     Compact(String),
+    /// NEAT-AI-core refused a corpus-decided IF flatten, or its result failed
+    /// validation; carries the message. A refused proof is a bug, never skipped.
+    CorpusIf(String),
 }
 
 impl fmt::Display for CleanupError {
@@ -72,6 +83,7 @@ impl fmt::Display for CleanupError {
                 "exact cleanup did not reach a fixed point after {passes} pass(es)"
             ),
             Self::Compact(m) => write!(f, "core compaction failed: {m}"),
+            Self::CorpusIf(m) => write!(f, "corpus-decided IF flatten failed: {m}"),
         }
     }
 }
@@ -148,9 +160,11 @@ pub struct CleanupReport {
     /// Retained for report-schema stability. Core reports no declined
     /// rewrites, so this is always empty.
     pub collapse_skips: BTreeMap<String, usize>,
-    /// Reasons the compacted creature was discarded in favour of the original.
+    /// Reasons a rewrite was discarded: the compacted creature in favour of the
+    /// original, or a later corpus-decided IF flatten in favour of the
+    /// canonical result.
     ///
-    /// Empty when the result was kept. A non-empty list is a finding, not a
+    /// Empty when every rewrite was kept. A non-empty list is a finding, not a
     /// silence: the original was retained and the report says why.
     pub rejected: Vec<String>,
 }
@@ -381,6 +395,112 @@ pub fn canonicalise(incumbent: &CreatureExport) -> Result<Canonicalisation, Clea
     })
 }
 
+/// Flatten the IFs `decided` proves on the corpus (Issue #302) through core's
+/// `flatten_corpus_decided_ifs`, then fold the result into `done`'s report under
+/// [`CORPUS_IF_RULE`].
+///
+/// `incumbent` is the creature `done` was canonicalised from; it supplies the
+/// neuron types and the synapse diff. An empty `decided` returns `done`
+/// unchanged. A result that would grow the structure is discarded: `done` is
+/// kept and the reason is recorded in [`CleanupReport::rejected`].
+///
+/// # Errors
+///
+/// Fails when core refuses the proof or the flattened creature is invalid.
+pub fn flatten_corpus_decided(
+    done: Canonicalisation,
+    incumbent: &CreatureExport,
+    decided: &[StaticIfRewrite],
+) -> Result<Canonicalisation, CleanupError> {
+    if decided.is_empty() {
+        return Ok(done);
+    }
+    let outcome = neat_core::flatten_corpus_decided_ifs(&done.creature, decided, false)
+        .map_err(|e| CleanupError::CorpusIf(e.to_string()))?;
+    let mut working = outcome.creature;
+    working.memetic = None;
+    sort_synapses_canonically(&mut working);
+    validate_creature(&working).map_err(|e| {
+        CleanupError::CorpusIf(format!("flattened creature failed validation: {e}"))
+    })?;
+    let after = StructureSnapshot::of(&working);
+    let mut done = done;
+    if after.growth_units > done.report.after.growth_units {
+        done.report.rejected.push(format!(
+            "corpus-decided IF flatten grew the structure ({:.1} → {:.1} growth units); \
+             kept the canonical result",
+            done.report.after.growth_units, after.growth_units
+        ));
+        return Ok(done);
+    }
+
+    let types: HashMap<&str, &str> = incumbent
+        .neurons
+        .iter()
+        .map(|n| (n.uuid.as_str(), n.neuron_type.as_str()))
+        .collect();
+    let mut report = done.report;
+    let mut neurons_removed = 0;
+    let mut hidden_removed = 0;
+    for uuid in &outcome.removed_neurons {
+        let Some(&neuron_type) = types.get(uuid.as_str()) else {
+            continue;
+        };
+        if report.removed_neurons.iter().any(|r| &r.uuid == uuid) {
+            continue;
+        }
+        neurons_removed += 1;
+        hidden_removed += usize::from(neuron_type == "hidden");
+        report.removed_neurons.push(RemovedNeuron {
+            uuid: uuid.clone(),
+            neuron_type: neuron_type.to_string(),
+            rule: CORPUS_IF_RULE.to_string(),
+        });
+    }
+    let synapses_removed = done.creature.synapses.len() as i64 - working.synapses.len() as i64;
+    report.rules.push(RuleTally {
+        rule: CORPUS_IF_RULE.to_string(),
+        applications: decided.len(),
+        neurons_removed,
+        synapses_removed,
+        growth_units_saved: rule_growth_units(hidden_removed, synapses_removed),
+    });
+    let removed_by: HashMap<String, String> = report
+        .removed_neurons
+        .iter()
+        .map(|r| (r.uuid.clone(), r.rule.clone()))
+        .collect();
+    let key = |s: &neat_core::SynapseExport| {
+        (
+            s.from_uuid.clone(),
+            s.to_uuid.clone(),
+            s.synapse_type.clone(),
+        )
+    };
+    // Synapses the canonical creature still had were removed by the flatten.
+    let present: HashSet<_> = done.creature.synapses.iter().map(key).collect();
+    let kept: HashSet<_> = working.synapses.iter().map(key).collect();
+    let mut removed = removed_synapses(incumbent, &working, &removed_by);
+    for (r, s) in removed.iter_mut().zip(
+        incumbent
+            .synapses
+            .iter()
+            .filter(|s| !kept.contains(&key(s))),
+    ) {
+        if present.contains(&key(s)) {
+            r.rule = CORPUS_IF_RULE.to_string();
+        }
+    }
+    report.removed_synapses = removed;
+    report.changed = true;
+    report.after = after;
+    report.growth_units_saved = report.before.growth_units - report.after.growth_units;
+    Ok(Canonicalisation {
+        creature: working,
+        report,
+    })
+}
+
 /// Synapses of `before` absent from `after`, in input order, by `(from, to, type)`.
 ///
 /// Attributed to the rule that removed one of the endpoints, else
@@ -419,7 +539,7 @@ fn removed_synapses(
 mod tests {
     use super::*;
     use crate::fixtures::{creature, neuron, synapse, typed_synapse};
-    use neat_core::{CompactRule, compile_creature};
+    use neat_core::{CompactRule, StaticIfRewrite, SynapseType, compile_creature};
 
     /// `input-0 →(2) h1 →(3) h2 →(1) output-0`, all IDENTITY.
     fn identity_chain() -> CreatureExport {
@@ -1006,5 +1126,97 @@ mod tests {
         );
         let done = canonicalise(&incumbent).unwrap();
         assert_incumbent_removal_totals(&incumbent, &done);
+    }
+
+    /// IF `m` reads `input-0` as its condition; `h_pos` / `h_neg` are its arms.
+    fn corpus_if_creature() -> CreatureExport {
+        creature(
+            2,
+            1,
+            vec![
+                neuron("hidden", "h_pos", 0.0, Some("IDENTITY")),
+                neuron("hidden", "h_neg", 0.0, Some("TANH")),
+                neuron("hidden", "m", 0.0, Some("IF")),
+                neuron("output", "output-0", 0.0, Some("IDENTITY")),
+            ],
+            vec![
+                synapse("input-1", "h_pos", 1.0),
+                synapse("input-1", "h_neg", 1.0),
+                typed_synapse("input-0", "m", 1.0, "condition"),
+                typed_synapse("h_pos", "m", 1.0, "positive"),
+                typed_synapse("h_neg", "m", 1.0, "negative"),
+                synapse("m", "output-0", 1.0),
+            ],
+        )
+    }
+
+    fn positive_m() -> Vec<StaticIfRewrite> {
+        vec![StaticIfRewrite {
+            uuid: "m".into(),
+            branch: SynapseType::Positive,
+        }]
+    }
+
+    #[test]
+    fn flattening_a_corpus_decided_if_drops_the_untaken_branch_and_reports_it() {
+        let incumbent = corpus_if_creature();
+        let done =
+            flatten_corpus_decided(canonicalise(&incumbent).unwrap(), &incumbent, &positive_m())
+                .unwrap();
+        assert!(done.creature.neurons.iter().all(|n| n.uuid != "h_neg"));
+        validate_creature(&done.creature).expect("valid");
+        let tally = done
+            .report
+            .rules
+            .iter()
+            .find(|t| t.rule == CORPUS_IF_RULE)
+            .expect("corpusDecidedIf tally");
+        assert_eq!(tally.applications, 1);
+        assert!(
+            done.report
+                .removed_neurons
+                .iter()
+                .any(|r| r.uuid == "h_neg" && r.rule == CORPUS_IF_RULE)
+        );
+        for (from, to) in [("input-0", "m"), ("h_neg", "m")] {
+            assert!(
+                done.report
+                    .removed_synapses
+                    .iter()
+                    .any(|r| r.from_uuid == from && r.to_uuid == to && r.rule == CORPUS_IF_RULE),
+                "{from} -> {to} missing from {:?}",
+                done.report.removed_synapses
+            );
+        }
+        assert!(done.report.changed);
+        let rows: Vec<Vec<f32>> = [-3.0f32, 0.0, 0.25, 4.0]
+            .iter()
+            .map(|&b| vec![2.0, b])
+            .collect();
+        assert_same_outputs(&incumbent, &done.creature, &rows);
+    }
+
+    #[test]
+    fn flattening_with_no_decided_if_returns_the_canonical_result_unchanged() {
+        let incumbent = corpus_if_creature();
+        let canonical = canonicalise(&incumbent).unwrap();
+        let done = flatten_corpus_decided(canonical.clone(), &incumbent, &[]).unwrap();
+        assert_eq!(done.creature, canonical.creature);
+        assert_eq!(done.report, canonical.report);
+    }
+
+    #[test]
+    fn a_claim_core_refuses_is_an_error_naming_the_neuron() {
+        let incumbent = corpus_if_creature();
+        let bogus = vec![StaticIfRewrite {
+            uuid: "h_pos".into(),
+            branch: SynapseType::Positive,
+        }];
+        let err = flatten_corpus_decided(canonicalise(&incumbent).unwrap(), &incumbent, &bogus)
+            .unwrap_err();
+        match err {
+            CleanupError::CorpusIf(m) => assert!(m.contains("h_pos"), "{m}"),
+            other => panic!("expected CorpusIf, got {other:?}"),
+        }
     }
 }

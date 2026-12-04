@@ -142,7 +142,10 @@ pub fn establish_run_with_clock(
     // algebraically exact, but it re-orders f32 arithmetic, so the result is
     // adopted only if its full score does not regress. The baseline is scored
     // here (the original, plus the candidate when the pass changed something)
-    // and reused below rather than established a third time.
+    // and reused below rather than established a third time. The pass also
+    // streams the corpus once to prove IF signs, so an IF whose condition keeps
+    // one sign on every record loses its untaken branch here, not in the sweep
+    // (Issue #302).
     let (exact_cleanup, baseline) = if config.exact_cleanup {
         let (report, baseline) = exact_cleanup_pre_pass(
             config,
@@ -297,8 +300,10 @@ pub const EXACT_CLEANUP_FILE: &str = "exact-cleanup.json";
 
 /// Canonicalise the incumbent with core's exact compaction before any screening.
 ///
-/// Runs [`crate::canonical::canonicalise`] to a fixed point. When it changed
-/// something, the original and the compacted creature are each given one full
+/// Runs [`crate::canonical::canonicalise`] to a fixed point, then streams the
+/// corpus once to prove which IF conditions keep one sign on every record and
+/// flattens those IFs through core ([`crate::canonical::flatten_corpus_decided`],
+/// Issue #302). When it changed something, the original and the compacted creature are each given one full
 /// score, and the compacted creature is adopted only if its score is not lower
 /// (larger is better; any drop, even one caused by f32 rounding, counts as a
 /// regression). Otherwise the original is kept and the report says why. When
@@ -324,6 +329,20 @@ fn exact_cleanup_pre_pass(
 ) -> Result<(crate::canonical::CleanupReport, AuthoritativeBaseline), String> {
     let started = Instant::now();
     let done = crate::canonical::canonicalise(&incumbent.creature).map_err(|e| e.to_string())?;
+    // One streaming pass proves which IF conditions keep one sign on every
+    // record (Issue #302); core's cleanup flattens the proven ones.
+    let decided = crate::corpus_if::decide_corpus_ifs(
+        &done.creature,
+        &config.training_data,
+        corpus,
+        crate::stats::DEFAULT_CHUNK_RECORDS,
+    )?;
+    log::detail(&format!(
+        "corpus decides {} IF branch(es) before the prune search",
+        decided.len()
+    ));
+    let done = crate::canonical::flatten_corpus_decided(done, &incumbent.creature, &decided)
+        .map_err(|e| e.to_string())?;
     let ms = started.elapsed().as_millis() as u64;
     let mut report = done.report;
     log::info(&format!("{} in {ms}ms", report.summary()));
@@ -3419,6 +3438,80 @@ mod tests {
             std::fs::read(&creature).unwrap(),
             source_before,
             "the source creature is never written"
+        );
+    }
+
+    #[test]
+    fn the_exact_pre_pass_drops_the_branch_the_corpus_proves_untaken() {
+        use crate::fixtures::{neuron, synapse, typed_synapse};
+        let tmp = tempfile::tempdir().unwrap();
+        let c = crate::fixtures::creature(
+            2,
+            1,
+            vec![
+                neuron("hidden", "h_pos", 0.0, Some("IDENTITY")),
+                neuron("hidden", "h_neg", 0.0, Some("TANH")),
+                neuron("hidden", "m", 0.0, Some("IF")),
+                neuron("output", "output-0", 0.0, Some("IDENTITY")),
+            ],
+            vec![
+                synapse("input-1", "h_pos", 1.0),
+                synapse("input-1", "h_neg", 1.0),
+                typed_synapse("input-0", "m", 1.0, "condition"),
+                typed_synapse("h_pos", "m", 1.0, "positive"),
+                typed_synapse("h_neg", "m", 1.0, "negative"),
+                synapse("m", "output-0", 1.0),
+            ],
+        );
+        let creature = tmp.path().join("creature.json");
+        std::fs::write(&creature, neat_core::creature_to_json_pretty(&c).unwrap()).unwrap();
+        let train = tmp.path().join("train");
+        std::fs::create_dir(&train).unwrap();
+        write_bin_file(
+            &train.join("0.bin"),
+            &[
+                (vec![2.0f32, 0.5], vec![0.5f32]),
+                (vec![3.0, -1.0], vec![-1.0]),
+            ],
+        )
+        .unwrap();
+
+        let on = cleanup_config(creature.clone(), train.clone(), tmp.path().join("on"), true);
+        let run = establish_run(&on, &ScriptedScorer::ok(0.9, 0.1)).unwrap();
+        let report = run.exact_cleanup.expect("the pre-pass reports");
+        assert!(
+            report.rules.iter().any(|t| t.rule == "corpusDecidedIf"),
+            "{:?}",
+            report.rules
+        );
+        let best: serde_json::Value = serde_json::from_str(
+            &std::fs::read_to_string(on.output_dir.join("best.json")).unwrap(),
+        )
+        .unwrap();
+        let neurons = best["neurons"].as_array().unwrap();
+        assert!(neurons.iter().all(|n| n["uuid"] != "h_neg"), "{best}");
+        let into_m: Vec<_> = best["synapses"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .filter(|s| s["toUUID"] == "m" && (s["type"] == "condition" || s["type"] == "negative"))
+            .collect();
+        assert!(into_m.is_empty(), "{into_m:?}");
+
+        // Positive control: with the pre-pass off the dead edge is still there.
+        let off = cleanup_config(creature, train, tmp.path().join("off"), false);
+        establish_run(&off, &ScriptedScorer::ok(0.9, 0.1)).unwrap();
+        let kept: serde_json::Value = serde_json::from_str(
+            &std::fs::read_to_string(off.output_dir.join("best.json")).unwrap(),
+        )
+        .unwrap();
+        assert!(
+            kept["synapses"]
+                .as_array()
+                .unwrap()
+                .iter()
+                .any(|s| s["fromUUID"] == "h_neg" && s["toUUID"] == "m"),
+            "{kept}"
         );
     }
 

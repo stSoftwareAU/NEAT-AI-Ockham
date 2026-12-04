@@ -58,6 +58,7 @@ pub mod clock;
 pub mod collapse;
 pub mod config;
 pub mod corpus;
+pub mod corpus_if;
 pub mod coverage;
 pub mod features;
 pub mod fixtures;
