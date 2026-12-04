@@ -533,7 +533,9 @@ has records), Ockham streams the training corpus once through the creature,
 stopping early once no `IF` can still be decided. For each `IF` neuron it checks the sign of its
 condition sum (the `f32` sum of weighted `condition` inputs; `> 0` takes the positive branch, anything else the
 negative). When the sum keeps one sign on every record, with a margin for `f32`
-rounding so a sum that comes within rounding of zero is never decided, Ockham
+rounding so a sum that comes within rounding of zero is never decided (nor is a
+record whose `f32` product underflows or overflows, or whose terms could
+overflow an `f32` partial sum, since the rounding bound does not hold there), Ockham
 hands the `IF` and its branch to NEAT-AI-core's `flatten_corpus_decided_ifs`
 (core v0.30.1, NEAT-AI-core#898). Core flattens the `IF` to the branch that
 fires and removes the untaken branch and whatever only fed it; Ockham only
@@ -556,8 +558,9 @@ constant substitution.
 Measured by `cargo run --release --example exact_cleanup_bench` — the pre-pass
 is real and timed (core `compact_creature` through `canonicalise`), the scorer
 is modelled at 2,000,000 records and 20,000 records/ms. Each fixture holds live
-neurons, `ident` input-fed `IDENTITY` relays (which core keeps, so they are a
-control and are not removed) and `zero` branches ending in a weight-`0.0`
+neurons, `ident` input-fed `IDENTITY` relays with inbound weight 0.5 (which
+core keeps, because it folds an input-fed relay only at weight ±1 with a ±0
+bias, so they are a control and are not removed) and `zero` branches ending in a weight-`0.0`
 synapse (which core removes together with the stranded neuron). The modelled
 saving counts one sampled screen plus one full score per neuron removed:
 

@@ -46,9 +46,10 @@ fn scorer_ms(creatures: f64, rate: f64) -> f64 {
 /// A creature carrying `live` working hidden neurons plus provable dead wood.
 ///
 /// * `passthrough` hidden `IDENTITY` neurons on the path input → output. Each
-///   is fed directly by an observation input, so core's identity-chain fold
-///   keeps it (it never folds an input-fed relay); they are a control, not
-///   expected removals;
+///   is fed directly by an observation input with weight 0.5, so core's
+///   identity-chain fold keeps it (it folds an input-fed relay only at weight
+///   ±1 with a ±0 bias, NEAT-AI-core#864); they are a control, not expected
+///   removals;
 /// * `zero` branches whose only outgoing synapse carries weight exactly `0.0`,
 ///   each stranding its own neuron the moment that synapse goes.
 ///

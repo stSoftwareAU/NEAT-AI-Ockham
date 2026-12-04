@@ -37,7 +37,8 @@ use std::collections::{BTreeMap, HashMap, HashSet};
 use std::fmt;
 
 use neat_core::{
-    CompactMode, CompactOptions, CompactOutcome, CreatureExport, StaticIfRewrite, compact_creature,
+    CompactMode, CompactOptions, CompactOutcome, CreatureExport, StaticIfRewrite, SynapseType,
+    compact_creature,
 };
 use serde::{Deserialize, Serialize};
 
@@ -477,10 +478,14 @@ pub fn flatten_corpus_decided(
             s.synapse_type.clone(),
         )
     };
+    // Core keeps the taken branch's edges but clears their role, so compare
+    // with that role cleared; a retyped survivor is not a removal.
+    let incumbent = clear_taken_branch_roles(incumbent, decided);
+    let canonical = clear_taken_branch_roles(&done.creature, decided);
     // Synapses the canonical creature still had were removed by the flatten.
-    let present: HashSet<_> = done.creature.synapses.iter().map(key).collect();
+    let present: HashSet<_> = canonical.synapses.iter().map(key).collect();
     let kept: HashSet<_> = working.synapses.iter().map(key).collect();
-    let mut removed = removed_synapses(incumbent, &working, &removed_by);
+    let mut removed = removed_synapses(&incumbent, &working, &removed_by);
     for (r, s) in removed.iter_mut().zip(
         incumbent
             .synapses
@@ -499,6 +504,33 @@ pub fn flatten_corpus_decided(
         creature: working,
         report,
     })
+}
+
+/// `creature` with the role cleared on every edge into a decided IF that the
+/// flatten keeps, as core's `flatten_corpus_decided_ifs` does: `positive` and
+/// untyped edges for a positive branch, `negative` edges for a negative one.
+fn clear_taken_branch_roles(
+    creature: &CreatureExport,
+    decided: &[StaticIfRewrite],
+) -> CreatureExport {
+    let branch_of: HashMap<&str, SynapseType> = decided
+        .iter()
+        .map(|d| (d.uuid.as_str(), d.branch))
+        .collect();
+    let mut out = creature.clone();
+    for s in &mut out.synapses {
+        let Some(&branch) = branch_of.get(s.to_uuid.as_str()) else {
+            continue;
+        };
+        let survives = match branch {
+            SynapseType::Negative => s.synapse_type.as_deref() == Some("negative"),
+            _ => matches!(s.synapse_type.as_deref(), None | Some("positive")),
+        };
+        if survives {
+            s.synapse_type = None;
+        }
+    }
+    out
 }
 
 /// Synapses of `before` absent from `after`, in input order, by `(from, to, type)`.
@@ -565,8 +597,9 @@ mod tests {
         let done = canonicalise(&incumbent).unwrap();
         let r = &done.report;
         assert!(r.changed, "{}", r.summary());
-        // Core refuses to fold a relay fed straight by an observation input,
-        // so `h1` stays and only `h2` folds into `h1 → output-0`.
+        // Core folds a relay fed straight by an observation input only when its
+        // inbound weight is ±1 and its bias ±0 (NEAT-AI-core#864). `h1`'s is
+        // 2.0, so `h1` stays and only `h2` folds into `h1 → output-0`.
         assert_eq!((r.before.hidden_neurons, r.after.hidden_neurons), (2, 1));
         assert_eq!(
             r.passes, 2,
@@ -605,8 +638,8 @@ mod tests {
 
     #[test]
     fn a_relay_behind_a_listed_identity_source_folds_to_a_fixed_point() {
-        // `h1` (input-fed, kept) → `r1` → `r2` → output: the relays fold one
-        // per call, so the adapter must loop.
+        // `h1` (input-fed with weight 2.0, kept) → `r1` → `r2` → output: the
+        // relays fold one per call, so the adapter must loop.
         let incumbent = creature(
             1,
             1,
@@ -1188,6 +1221,29 @@ mod tests {
                 done.report.removed_synapses
             );
         }
+        // The positive arm's edge survives (core clears its role), so it is not
+        // reported as removed, and the list agrees with the tally.
+        assert!(
+            done.report
+                .removed_synapses
+                .iter()
+                .all(|r| !(r.from_uuid == "h_pos" && r.to_uuid == "m")),
+            "surviving h_pos -> m listed as removed: {:?}",
+            done.report.removed_synapses
+        );
+        assert!(
+            done.creature
+                .synapses
+                .iter()
+                .any(|s| s.from_uuid == "h_pos" && s.to_uuid == "m")
+        );
+        let listed = done
+            .report
+            .removed_synapses
+            .iter()
+            .filter(|r| r.rule == CORPUS_IF_RULE)
+            .count() as i64;
+        assert_eq!(listed, tally.synapses_removed);
         assert!(done.report.changed);
         let rows: Vec<Vec<f32>> = [-3.0f32, 0.0, 0.25, 4.0]
             .iter()

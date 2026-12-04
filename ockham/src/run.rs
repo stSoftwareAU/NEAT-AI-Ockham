@@ -3382,7 +3382,7 @@ mod tests {
         assert_eq!(report.before.hidden_neurons, 2);
         assert_eq!(
             report.after.hidden_neurons, 1,
-            "core folds one relay: an input-fed one stays"
+            "core folds one relay: the input-fed one (weight 2.0) stays"
         );
         assert!(report.growth_units_saved > 0.0);
         assert!(report.rejected.is_empty(), "{:?}", report.rejected);
@@ -3430,7 +3430,8 @@ mod tests {
         assert_eq!(neurons[1]["tags"][0]["value"], "output-0");
         assert_eq!(best["tags"][0]["value"], "run");
         // Core folds h2 into h1 → output-0 (weight 3 × 1); h1 is fed by an
-        // observation input, which core never folds.
+        // observation input with weight 2.0, and core folds an input-fed relay
+        // only at weight ±1 with a ±0 bias (NEAT-AI-core#864).
         let synapses = best["synapses"].as_array().unwrap();
         assert_eq!(synapses.len(), 2, "{best}");
         assert!((synapses[0]["weight"].as_f64().unwrap() - 2.0).abs() <= 1e-9);

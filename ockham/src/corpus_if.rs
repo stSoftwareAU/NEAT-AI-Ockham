@@ -164,12 +164,22 @@ pub fn decide_corpus_ifs(
 }
 
 /// The branch one record provably takes, or `None` when it cannot be proved.
+///
+/// The relative rounding bound holds only while every `f32` product the forward
+/// pass forms is normal and no `f32` partial sum can overflow, so a record that
+/// underflows or overflows in `f32` is left undecided.
 fn record_branch(terms: &[(usize, f64)], acts: &[f32]) -> Option<SynapseType> {
     let mut sum = 0.0f64;
     let mut magnitude = 0.0f64;
     for &(a, w) in terms {
         let t = w * f64::from(acts[a]);
-        if !t.is_finite() {
+        // `w` holds an exact f32 weight, so this is the forward pass's product.
+        let p = acts[a] * (w as f32);
+        if !t.is_finite() || !p.is_finite() {
+            return None;
+        }
+        if t != 0.0 && !p.is_normal() {
+            // Underflowed to zero or a subnormal: the error is not relative.
             return None;
         }
         sum += t;
@@ -178,6 +188,10 @@ fn record_branch(terms: &[(usize, f64)], acts: &[f32]) -> Option<SynapseType> {
     if magnitude == 0.0 {
         // An f32 sum of zeros is not `> 0`, so the negative arm is taken.
         return Some(SynapseType::Negative);
+    }
+    if magnitude > f64::from(f32::MAX) {
+        // Some f32 partial sum could overflow to infinity.
+        return None;
     }
     // Rounding bound on an f32 sum of n terms in any order, so a sign outside it is certain.
     let margin = (terms.len() as f64 + 2.0) * f64::from(f32::EPSILON) * magnitude;
@@ -277,6 +291,55 @@ mod tests {
         let mut c = if_creature(vec![typed_synapse("c", "m", -2.0, "condition")]);
         c.neurons.insert(0, neuron("constant", "c", 1.0, None));
         let rows = [(2.0, 0.0), (2.0, 1.0)];
+        assert!(scan(&c, &rows).is_empty());
+    }
+
+    #[test]
+    fn a_product_that_underflows_in_f32_is_left_undecided() {
+        // 1e-23 * 1e-23 is 1e-46 in f64 but 0 in f32, so the forward pass takes
+        // the negative arm while the f64 sum is positive.
+        let mut c = if_creature(vec![]);
+        for s in &mut c.synapses {
+            if s.from_uuid == "input-0" {
+                s.weight = 1e-23;
+            }
+        }
+        let rows = [(1e-23, 1.0), (1e-23, 2.0)];
+        assert!(scan(&c, &rows).is_empty());
+        // Control: the same creature with a normal product is decided.
+        assert_eq!(
+            scan(&c, &[(1e20, 1.0), (1e20, 2.0)]),
+            rewrite(SynapseType::Positive)
+        );
+    }
+
+    #[test]
+    fn a_sum_that_overflows_in_f32_is_left_undecided() {
+        // The f64 sum is 3e38 + 3e38 - 3e38 - 3e38 - 1e38 = -1e38, but every
+        // product is finite in f32 and `3e38 + 3e38` overflows to infinity there.
+        let mut c = if_creature(vec![
+            typed_synapse("input-1", "m", 1.0, "condition"),
+            typed_synapse("c1", "m", -3.0, "condition"),
+            typed_synapse("c2", "m", -3.0, "condition"),
+            typed_synapse("c3", "m", -1.0, "condition"),
+        ]);
+        for id in ["c1", "c2", "c3"] {
+            c.neurons.insert(0, neuron("constant", id, 1e38, None));
+        }
+        let rows = [(3e38, 3e38), (3e38, 3e38)];
+        assert!(scan(&c, &rows).is_empty());
+    }
+
+    #[test]
+    fn a_product_that_overflows_in_f32_is_left_undecided() {
+        // 1e30 * 1e30 is finite in f64 but infinite in f32.
+        let mut c = if_creature(vec![]);
+        for s in &mut c.synapses {
+            if s.from_uuid == "input-0" {
+                s.weight = 1e30;
+            }
+        }
+        let rows = [(1e30, 1.0), (1e30, 2.0)];
         assert!(scan(&c, &rows).is_empty());
     }
 
