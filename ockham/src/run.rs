@@ -142,10 +142,11 @@ pub fn establish_run_with_clock(
     // algebraically exact, but it re-orders f32 arithmetic, so the result is
     // adopted only if its full score does not regress. The baseline is scored
     // here (the original, plus the candidate when the pass changed something)
-    // and reused below rather than established a third time. The pass also
-    // streams the corpus once to prove IF signs, so an IF whose condition keeps
-    // one sign on every record loses its untaken branch here, not in the sweep
-    // (Issue #302).
+    // and reused below rather than established a third time. When the
+    // creature has an IF whose condition it can check, the pass also streams the
+    // corpus once (stopping early once no IF can still be decided) to prove IF
+    // signs, so an IF whose condition keeps one sign on every record loses its
+    // untaken branch here, not in the sweep (Issue #302).
     let (exact_cleanup, baseline) = if config.exact_cleanup {
         let (report, baseline) = exact_cleanup_pre_pass(
             config,
@@ -300,14 +301,15 @@ pub const EXACT_CLEANUP_FILE: &str = "exact-cleanup.json";
 
 /// Canonicalise the incumbent with core's exact compaction before any screening.
 ///
-/// Runs [`crate::canonical::canonicalise`] to a fixed point, then streams the
-/// corpus once to prove which IF conditions keep one sign on every record and
+/// Runs [`crate::canonical::canonicalise`] to a fixed point, then, when the
+/// creature has a checkable IF, streams the corpus once (stopping early once no IF
+/// can still be decided) to prove which IF conditions keep one sign on every record and
 /// flattens those IFs through core ([`crate::canonical::flatten_corpus_decided`],
-/// Issue #302). When it changed something, the original and the compacted creature are each given one full
-/// score, and the compacted creature is adopted only if its score is not lower
-/// (larger is better; any drop, even one caused by f32 rounding, counts as a
-/// regression). Otherwise the original is kept and the report says why. When
-/// nothing changed, the original gets its one baseline score as before.
+/// Issue #302). When it changed something, the original and the compacted creature are each given
+/// one full score, and the compacted creature is adopted only if its score is not lower (larger is
+/// better; any drop, even one caused by f32 rounding, counts as a regression). Otherwise the
+/// original is kept and the report says why. When nothing changed, the original gets its one
+/// baseline score as before.
 ///
 /// Returns the report and the baseline of the creature that was kept, so the
 /// caller never scores it again. The report is filed to `exact-cleanup.json`

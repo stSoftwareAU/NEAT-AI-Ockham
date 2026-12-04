@@ -165,7 +165,7 @@ pub struct CleanupReport {
     /// canonical result.
     ///
     /// Empty when every rewrite was kept. A non-empty list is a finding, not a
-    /// silence: the original was retained and the report says why.
+    /// silence: the discarded rewrite and the reason are both recorded.
     pub rejected: Vec<String>,
 }
 

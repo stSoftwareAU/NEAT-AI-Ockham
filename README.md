@@ -516,9 +516,9 @@ operations, so outputs agree to rounding rather than to the last bit, which is
 why the score guard exists.
 
 **Its scorer cost is one full score more than a run without the pass, and only
-when the pass changed something.** (It also streams the corpus once through the
-creature for the corpus-decided `IF` step below: a forward pass per record, not
-a scorer call.) The original and the compacted creature are
+when the pass changed something.** (When the creature has an `IF` whose condition it
+can check, the pass also streams the corpus once for the corpus-decided `IF`
+step below: a forward pass per record, not a scorer call.) The original and the compacted creature are
 each scored once; when the compacted creature is adopted, its score is the
 authoritative baseline. There is no scorer call per rewrite, and nothing extra
 when compaction changed nothing. What it removed is reported in `exact-cleanup.json`, as the first
@@ -527,10 +527,11 @@ when compaction changed nothing. What it removed is reported in `exact-cleanup.j
 
 #### Corpus-decided `IF` branches (Issue #302)
 
-After core's `compact_creature` canonicalisation, Ockham streams **every**
-record of the training corpus once through the creature and, for each `IF`
-neuron, checks the sign of its condition sum (the `f32` sum of weighted
-`condition` inputs; `> 0` takes the positive branch, anything else the
+After core's `compact_creature` canonicalisation, when the creature has an `IF`
+whose every `condition` source is an input or an earlier neuron (and the corpus
+has records), Ockham streams the training corpus once through the creature,
+stopping early once no `IF` can still be decided. For each `IF` neuron it checks the sign of its
+condition sum (the `f32` sum of weighted `condition` inputs; `> 0` takes the positive branch, anything else the
 negative). When the sum keeps one sign on every record, with a margin for `f32`
 rounding so a sum that comes within rounding of zero is never decided, Ockham
 hands the `IF` and its branch to NEAT-AI-core's `flatten_corpus_decided_ifs`
@@ -1909,7 +1910,7 @@ Common options:
 | `--group-cuts` | off | Also propose bounded structural neighbourhoods — chains and low-fan-out branches cut as one candidate; see [Structural neighbourhood group cuts](#structural-neighbourhood-group-cuts). Experimental, opt-in, and no bypass: a group faces the same screen and the same full-corpus scorer. |
 | `--group-max-size` | `4` | Hidden neurons in one group proposal, `2`–`8`. A size outside that range is refused rather than clamped. |
 | `--group-proposals` | `8` | Group proposals offered per sweep batch, best-ranked first. |
-| `--no-exact-cleanup` | off (the pre-pass runs) | Skip the exact structural cleanup pre-pass; see [The exact cleanup pre-pass](#the-exact-cleanup-pre-pass). The pre-pass removes only structure it can prove redundant (for `IF` branches, proof may come from one stream of the training corpus, valid for that corpus only), before the first sampled screen. It costs one corpus stream (a forward pass per record) and one full score more than a run without it (the original and the compacted creature are each scored once), the score only when the pass changed something — skip it to measure what it buys. |
+| `--no-exact-cleanup` | off (the pre-pass runs) | Skip the exact structural cleanup pre-pass; see [The exact cleanup pre-pass](#the-exact-cleanup-pre-pass). The pre-pass removes only structure it can prove redundant (for `IF` branches, proof may come from one stream of the training corpus, valid for that corpus only), before the first sampled screen. It costs, when the creature has an `IF` it can check, one corpus stream (a forward pass per record, stopping early once no `IF` can still be decided) and one full score more than a run without it (the original and the compacted creature are each scored once), the score only when the pass changed something — skip it to measure what it buys. |
 | `--max-experiments` | none | Optional experiment cap in addition to timeout. |
 | `--scorer` | `rust_scorer` | NEAT-AI-scorer binary. |
 | `--scorer-arg` | none | Extra scorer argument; repeatable. |
@@ -2611,7 +2612,7 @@ Useful measures include:
 - structure the exact pre-pass removed before the first statistical screen
   (`exactCleanupHiddenRemoved`, `exactCleanupSynapsesRemoved`,
   `exactCleanupGrowthUnitsSaved`, `exactCleanupMs`) — all `0` under
-  `--no-exact-cleanup`, and at the cost of one corpus stream (a forward pass per record) plus one full score more than a run without the pass (the original and the compacted creature are each scored once), the score only when the pass changed something;
+  `--no-exact-cleanup`, and at the cost of, when the creature has an `IF` it can check, one corpus stream (a forward pass per record, stopping early once no `IF` can still be decided) plus one full score more than a run without the pass (the original and the compacted creature are each scored once), the score only when the pass changed something;
 - neurons and synapses removed;
 - sampled-screen false positives;
 - individual versus bundled winners;
