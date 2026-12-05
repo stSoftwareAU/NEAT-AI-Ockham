@@ -9,30 +9,38 @@
 #     `[neat_ai_ockham] already installed v<x>` on stderr, the bin path on
 #     stdout;
 #   * a missing or stale stamp rebuilds;
-#   * the checkout's target/ contract (Issue #306), pinned on a fixture
-#     checkout built under the work directory and never on the real one — a
-#     build that succeeds makes runlib `rm -rf` the checkout's target/:
-#       - an owned target/ is removed after a successful install, and stderr
-#         names the path removed and the bytes freed (at least 64 KiB here);
-#       - a failed build keeps target/, writes no stamp and removes nothing;
-#       - a target directory outside the checkout (a shared CARGO_TARGET_DIR)
-#         is kept, and stderr says so.
+#   * the owned build output contract (Issue #306, NEAT-AI-core's
+#     scripts/cargo-build-cleanup.sh), pinned on fixture checkouts built under
+#     the work directory and never on the real one:
+#       - a default build goes into a unique
+#         <checkout>/.rust-build-targets/run-XXXXXXXX/target, which is
+#         reclaimed after success or failure (`Rust cleanup: reclaimed <N>
+#         bytes from <run>`); an unmarked legacy <checkout>/target/ is kept;
+#       - a caller-set CARGO_TARGET_DIR, or a target directory other than
+#         <checkout>/target, is kept (`preserving operator/shared target`);
+#       - the already-installed fast path sweeps abandoned run-* directories
+#         whose owner marker is present and lock is free, and skips active
+#         ones and unrecognised ones.
 #
 # Every case runs from a fixture checkout under the work directory, never the
-# real one, because runlib removes the current checkout's target/.
+# real one.
 #
 # A cargo shim stands in for the real toolchain and fails loud on any
-# invocation the test did not expect, so no real build ever runs. The target/
-# cases use a build shim beside it: its `build` creates the artefact the build
-# would have left, or fails with exit 101 when SHIM_BUILD_FAILS=1. rustc and
-# rustup are shimmed beside it: since NEAT-AI-core#706 runlib.sh gates a build
-# on the dependency graph's highest `rust-version`, read through `rustc -vV`
-# and `cargo metadata`, and asks rustup for a toolchain when rustc is missing
-# or too old. Every case here runs under a throwaway HOME, where a real rustup
-# proxy has no default toolchain to offer, so the shim answers as an adequate
-# rustc and rustup fails loud — this toolchain needs no repair, and a run that
-# reached for one would be a contract change worth seeing.
+# invocation the test did not expect, so no real build ever runs. The build
+# cases use a build shim beside it: its `build` writes the artefact (and some
+# ballast) into the target directory cargo would use, or fails with exit 101
+# when SHIM_BUILD_FAILS=1. rustc and rustup are shimmed beside it: since
+# NEAT-AI-core#706 runlib.sh gates a build on the dependency graph's highest
+# `rust-version`, read through `rustc -vV` and `cargo metadata`, and asks
+# rustup for a toolchain when rustc is missing or too old. Every case here
+# runs under a throwaway HOME, where a real rustup proxy has no default
+# toolchain to offer, so the shim answers as an adequate rustc and rustup
+# fails loud — this toolchain needs no repair, and a run that reached for one
+# would be a contract change worth seeing.
 set -euo pipefail
+
+# The quality wrapper exports these; the test must stay hermetic.
+unset CARGO_TARGET_DIR CARGO_BUILD_TARGET_DIR NEAT_CARGO_CLEANUP_ROOT
 
 SCRIPT_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
 REPO_ROOT="$(cd "${SCRIPT_DIR}/.." && pwd)"
@@ -136,13 +144,15 @@ if [[ "\${1:-}" == "metadata" ]]; then
   exit 0
 fi
 if [[ "\${1:-}" == "build" ]]; then
+  out="\${CARGO_TARGET_DIR:-${target_dir}}"
+  mkdir -p "\${out}/release"
+  dd if=/dev/zero of="\${out}/ballast" bs=1024 count=64 2>/dev/null
   if [[ "\${SHIM_BUILD_FAILS:-0}" == "1" ]]; then
     echo "error: test build failure (SHIM_BUILD_FAILS=1)" >&2
     exit 101
   fi
-  mkdir -p '${target_dir}/release'
-  printf '#!/bin/sh\nexit 0\n' >'${target_dir}/release/neat_ai_ockham'
-  chmod +x '${target_dir}/release/neat_ai_ockham'
+  printf '#!/bin/sh\nexit 0\n' >"\${out}/release/neat_ai_ockham"
+  chmod +x "\${out}/release/neat_ai_ockham"
   exit 0
 fi
 echo "UNEXPECTED cargo: \$*" >&2
@@ -261,86 +271,163 @@ assert_eq "missing binary attempts a build and the shim refuses it" "99" "${RC}"
 
 cd "${REPO_ROOT}"
 
+# Run runlib from fixture $1 with the build shim in $2 and CARGO_HOME $3, under
+# the case name $4; extra environment (NAME=value) follows. Sets RC.
+run_case() {
+  local fixture="$1" shim="$2" cargo_home="$3" name="$4"
+  shift 4
+  CARGO_LOG="${WORK_DIR}/${name}.cargo-calls"
+  : >"${CARGO_LOG}"
+  CARGO_HOME="${cargo_home}"
+  export CARGO_HOME CARGO_LOG
+  cd "${fixture}"
+  env "$@" HOME="${WORK_DIR}/${name}" PATH="${shim}:${REAL_PATH}" \
+    bash "${RUNLIB}" >"${WORK_DIR}/${name}.out" 2>"${WORK_DIR}/${name}.err" && RC=0 || RC=$?
+  cd "${REPO_ROOT}"
+}
+
+# Number of run-* directories left under the fixture's scratch root.
+count_runs() {
+  local n=0 d
+  for d in "$1"/.rust-build-targets/run-*; do
+    [[ -e "${d}" ]] && n=$((n + 1))
+  done
+  echo "${n}"
+}
+
+legacy_ballast() {
+  mkdir -p "$1/target"
+  dd if=/dev/zero of="$1/target/ballast" bs=1024 count=64 2>/dev/null
+}
+
 echo ""
-echo "=== owned target/ removed after a successful install ==="
+echo "=== owned build output reclaimed after a successful install ==="
 FIXTURE="$(make_fixture repo-ok)"
-mkdir -p "${FIXTURE}/target"
-dd if=/dev/zero of="${FIXTURE}/target/ballast" bs=1024 count=64 2>/dev/null
-CARGO_HOME="$(new_cargo_home ok)"
+legacy_ballast "${FIXTURE}"
 install_build_shim "${WORK_DIR}/ok-shim" \
   "$(fixture_metadata "${FIXTURE}/ockham/Cargo.toml" "${FIXTURE}/target")" "${FIXTURE}/target"
-CARGO_LOG="${WORK_DIR}/ok.cargo-calls"
-: >"${CARGO_LOG}"
-export CARGO_HOME CARGO_LOG
-cd "${FIXTURE}"
-HOME="${WORK_DIR}/ok" PATH="${WORK_DIR}/ok-shim:${REAL_PATH}" \
-  bash "${RUNLIB}" >"${WORK_DIR}/ok.out" 2>"${WORK_DIR}/ok.err" && RC=0 || RC=$?
-cd "${REPO_ROOT}"
-FREED="$(sed -n 's/.*(freed \([0-9][0-9]*\) bytes).*/\1/p' "${WORK_DIR}/ok.err")"
-assert_eq "owned target/ build exits 0" "0" "${RC}"
+CARGO_HOME="$(new_cargo_home ok)"
+run_case "${FIXTURE}" "${WORK_DIR}/ok-shim" "${CARGO_HOME}" ok
+RECLAIMED="$(sed -n "s|^Rust cleanup: reclaimed \([0-9][0-9]*\) bytes from ${FIXTURE}/.rust-build-targets/run-.*|\1|p" "${WORK_DIR}/ok.err")"
+assert_eq "owned success exits 0" "0" "${RC}"
 assert_eq "the build ran for the bin target" "0" \
   "$(grep -qF 'build --release --package neat_ai_ockham --bin neat_ai_ockham' "${CARGO_LOG}"; echo $?)"
-assert_eq "owned target/ is gone after the install" "absent" \
-  "$([[ -e "${FIXTURE}/target" ]] && echo present || echo absent)"
-assert_eq "stderr names the removed fixture target/" "0" \
-  "$(grep -qF "[neat_ai_ockham] removed ${FIXTURE}/target (freed " "${WORK_DIR}/ok.err"; echo $?)"
-assert_eq "the removal frees at least 64 KiB" "yes" \
-  "$(if [[ "${FREED:-0}" -ge 65536 ]]; then echo yes; else echo no; fi)"
 assert_eq "stdout is exactly the installed CLI path" \
   "${CARGO_HOME}/bin/neat_ai_ockham" "$(cat "${WORK_DIR}/ok.out")"
 assert_eq "the version stamp holds the version" "${VERSION}" \
   "$(cat "${CARGO_HOME}/bin/.neat_ai_ockham.version")"
+assert_eq "no run-* directory is left behind" "0" "$(count_runs "${FIXTURE}")"
+assert_eq "stderr reports the reclaimed run directory" "yes" \
+  "$(if [[ -n "${RECLAIMED}" ]]; then echo yes; else echo no; fi)"
+assert_eq "the reclaim is at least 64 KiB" "yes" \
+  "$(if [[ "${RECLAIMED:-0}" -ge 65536 ]]; then echo yes; else echo no; fi)"
+assert_eq "the unmarked legacy target/ is preserved" "present" \
+  "$([[ -f "${FIXTURE}/target/ballast" ]] && echo present || echo absent)"
 
 echo ""
-echo "=== owned target/ kept after a failed build ==="
+echo "=== owned build output reclaimed after a failed build ==="
 FIXTURE="$(make_fixture repo-fail)"
-mkdir -p "${FIXTURE}/target"
-dd if=/dev/zero of="${FIXTURE}/target/ballast" bs=1024 count=64 2>/dev/null
-CARGO_HOME="$(new_cargo_home fail)"
+legacy_ballast "${FIXTURE}"
 install_build_shim "${WORK_DIR}/fail-shim" \
   "$(fixture_metadata "${FIXTURE}/ockham/Cargo.toml" "${FIXTURE}/target")" "${FIXTURE}/target"
-CARGO_LOG="${WORK_DIR}/fail.cargo-calls"
-: >"${CARGO_LOG}"
-export CARGO_HOME CARGO_LOG
-cd "${FIXTURE}"
-SHIM_BUILD_FAILS=1 HOME="${WORK_DIR}/fail" PATH="${WORK_DIR}/fail-shim:${REAL_PATH}" \
-  bash "${RUNLIB}" >"${WORK_DIR}/fail.out" 2>"${WORK_DIR}/fail.err" && RC=0 || RC=$?
-cd "${REPO_ROOT}"
+CARGO_HOME="$(new_cargo_home fail)"
+run_case "${FIXTURE}" "${WORK_DIR}/fail-shim" "${CARGO_HOME}" fail SHIM_BUILD_FAILS=1
 assert_eq "failed build exits with cargo's status" "101" "${RC}"
 assert_eq "the failed build was attempted" "0" \
   "$(grep -qF 'build --release' "${CARGO_LOG}"; echo $?)"
-assert_eq "owned target/ is kept after the failed build" "present" \
-  "$([[ -d "${FIXTURE}/target" ]] && echo present || echo absent)"
-assert_eq "owned target/ ballast is kept after the failed build" "present" \
-  "$([[ -f "${FIXTURE}/target/ballast" ]] && echo present || echo absent)"
 assert_eq "no version stamp is written after the failed build" "absent" \
   "$([[ -e "${CARGO_HOME}/bin/.neat_ai_ockham.version" ]] && echo present || echo absent)"
-assert_eq "stderr reports no removal after the failed build" "1" \
-  "$(grep -qF 'removed' "${WORK_DIR}/fail.err"; echo $?)"
+assert_eq "no run-* directory is left behind" "0" "$(count_runs "${FIXTURE}")"
+assert_eq "stderr reports the reclaim after the failed build" "0" \
+  "$(grep -qF "Rust cleanup: reclaimed " "${WORK_DIR}/fail.err"; echo $?)"
+assert_eq "the unmarked legacy target/ is preserved" "present" \
+  "$([[ -f "${FIXTURE}/target/ballast" ]] && echo present || echo absent)"
 
 echo ""
-echo "=== shared target directory outside the checkout is kept ==="
+echo "=== shared target directory outside the checkout is preserved ==="
 FIXTURE="$(make_fixture repo-shared)"
+legacy_ballast "${FIXTURE}"
 mkdir -p "${WORK_DIR}/shared-target/other-crate"
 printf 'keep\n' >"${WORK_DIR}/shared-target/other-crate/keepme"
 SHARED="$(cd "${WORK_DIR}/shared-target" && pwd -P)"
-CARGO_HOME="$(new_cargo_home shared)"
 install_build_shim "${WORK_DIR}/shared-shim" \
   "$(fixture_metadata "${FIXTURE}/ockham/Cargo.toml" "${SHARED}")" "${SHARED}"
-CARGO_LOG="${WORK_DIR}/shared.cargo-calls"
-: >"${CARGO_LOG}"
-export CARGO_HOME CARGO_LOG
-cd "${FIXTURE}"
-HOME="${WORK_DIR}/shared" PATH="${WORK_DIR}/shared-shim:${REAL_PATH}" \
-  bash "${RUNLIB}" >"${WORK_DIR}/shared.out" 2>"${WORK_DIR}/shared.err" && RC=0 || RC=$?
-cd "${REPO_ROOT}"
+CARGO_HOME="$(new_cargo_home shared)"
+run_case "${FIXTURE}" "${WORK_DIR}/shared-shim" "${CARGO_HOME}" shared
 assert_eq "shared target build exits 0" "0" "${RC}"
 assert_eq "shared target keeps the other crate's files" "present" \
   "$([[ -f "${SHARED}/other-crate/keepme" ]] && echo present || echo absent)"
-assert_eq "stderr reports the shared target kept outside the checkout" "0" \
-  "$(grep -qF "[neat_ai_ockham] kept ${SHARED} (outside the checkout ${FIXTURE})" "${WORK_DIR}/shared.err"; echo $?)"
-assert_eq "stderr has no removed line for the shared target" "1" \
-  "$(grep -qF 'removed' "${WORK_DIR}/shared.err"; echo $?)"
+assert_eq "stderr reports the preserved shared target" "0" \
+  "$(grep -qF "Rust cleanup: preserving operator/shared target ${SHARED}" "${WORK_DIR}/shared.err"; echo $?)"
+assert_eq "stderr has no reclaim line" "1" \
+  "$(grep -qF 'reclaimed' "${WORK_DIR}/shared.err"; echo $?)"
+assert_eq "no scratch run directory is created" "0" "$(count_runs "${FIXTURE}")"
+
+echo ""
+echo "=== caller-provided CARGO_TARGET_DIR inside the checkout is preserved ==="
+FIXTURE="$(make_fixture repo-custom)"
+legacy_ballast "${FIXTURE}"
+mkdir -p "${FIXTURE}/custom-target"
+printf 'keep\n' >"${FIXTURE}/custom-target/keepme"
+install_build_shim "${WORK_DIR}/custom-shim" \
+  "$(fixture_metadata "${FIXTURE}/ockham/Cargo.toml" "${FIXTURE}/target")" "${FIXTURE}/target"
+CARGO_HOME="$(new_cargo_home custom)"
+run_case "${FIXTURE}" "${WORK_DIR}/custom-shim" "${CARGO_HOME}" custom \
+  "CARGO_TARGET_DIR=${FIXTURE}/custom-target"
+assert_eq "custom target build exits 0" "0" "${RC}"
+assert_eq "custom target contents are kept" "present" \
+  "$([[ -f "${FIXTURE}/custom-target/keepme" ]] && echo present || echo absent)"
+assert_eq "stderr reports the preserved custom target" "0" \
+  "$(grep -qF "Rust cleanup: preserving operator/shared target ${FIXTURE}/custom-target" "${WORK_DIR}/custom.err"; echo $?)"
+assert_eq "stderr has no reclaim line" "1" \
+  "$(grep -qF 'reclaimed' "${WORK_DIR}/custom.err"; echo $?)"
+assert_eq "no scratch run directory is created" "0" "$(count_runs "${FIXTURE}")"
+
+echo ""
+echo "=== abandoned run reclaimed by the already-installed sweep ==="
+FIXTURE="$(make_fixture repo-sweep)"
+mkdir -p "${FIXTURE}/ockham/src"
+: >"${FIXTURE}/ockham/src/main.rs"
+legacy_ballast "${FIXTURE}"
+SCRATCH="${FIXTURE}/.rust-build-targets"
+for run in run-abandoned run-active; do
+  mkdir -p "${SCRATCH}/${run}/target"
+  printf 'neat-ai-cargo-build-v1\n' >"${SCRATCH}/${run}/owner"
+  : >"${SCRATCH}/${run}/lock"
+  dd if=/dev/zero of="${SCRATCH}/${run}/target/ballast" bs=1024 count=64 2>/dev/null
+done
+mkdir -p "${SCRATCH}/run-unmarked/target"
+dd if=/dev/zero of="${SCRATCH}/run-unmarked/target/ballast" bs=1024 count=64 2>/dev/null
+# Hold run-active's lock the way a live build does (flock, or the helper's Perl
+# fallback where flock is absent); fd 7 is released once the run is over.
+exec 7<>"${SCRATCH}/run-active/lock"
+if command -v flock >/dev/null 2>&1; then
+  flock -n 7
+else
+  perl -MFcntl=:flock -e 'flock(STDIN, LOCK_EX | LOCK_NB) or exit 1' <&7
+fi
+CARGO_HOME="$(new_cargo_home sweep)"
+stamp_install "${CARGO_HOME}" "${VERSION}"
+install_cargo_shim "${WORK_DIR}/sweep-shim" \
+  "$(fixture_metadata "${FIXTURE}/ockham/Cargo.toml" "${FIXTURE}/target")"
+run_case "${FIXTURE}" "${WORK_DIR}/sweep-shim" "${CARGO_HOME}" sweep
+exec 7>&-
+assert_eq "sweep run exits 0" "0" "${RC}"
+assert_eq "sweep run runs no build" "0" "$(grep -c '^build' "${CARGO_LOG}" || true)"
+assert_eq "abandoned run is gone" "absent" \
+  "$([[ -e "${SCRATCH}/run-abandoned" ]] && echo present || echo absent)"
+assert_eq "abandoned run is reported reclaimed" "0" \
+  "$(grep -E '^Rust cleanup: reclaimed [0-9]+ bytes from ' "${WORK_DIR}/sweep.err" | grep -qF "bytes from ${SCRATCH}/run-abandoned"; echo $?)"
+assert_eq "active run is kept" "present" \
+  "$([[ -f "${SCRATCH}/run-active/target/ballast" ]] && echo present || echo absent)"
+assert_eq "active run is reported skipped" "0" \
+  "$(grep -qF "Rust cleanup: skipped active build/test output ${SCRATCH}/run-active" "${WORK_DIR}/sweep.err"; echo $?)"
+assert_eq "unmarked run is kept" "present" \
+  "$([[ -f "${SCRATCH}/run-unmarked/target/ballast" ]] && echo present || echo absent)"
+assert_eq "unmarked run is reported skipped" "0" \
+  "$(grep -qF "Rust cleanup: skipped unrecognised or symlinked output ${SCRATCH}/run-unmarked" "${WORK_DIR}/sweep.err"; echo $?)"
+assert_eq "the unmarked legacy target/ is preserved" "present" \
+  "$([[ -f "${FIXTURE}/target/ballast" ]] && echo present || echo absent)"
 
 unset CARGO_HOME CARGO_LOG
 HOME="${REAL_HOME}"

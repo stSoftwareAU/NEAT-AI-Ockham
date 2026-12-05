@@ -2689,26 +2689,44 @@ that use the real scorer.
 Fleet hosts do not run `cargo build` on every run. Run
 [`scripts/runlib.sh`](./scripts/runlib.sh) from the repository root: it installs
 the CLI to `~/.cargo/bin/neat_ai_ockham` (`$CARGO_HOME/bin` when that is set)
-with the crate version stamped beside it in `.neat_ai_ockham.version`, prints
-that path on stdout, and removes `target/` after a successful install. A second
-run on the same crate version prints `[neat_ai_ockham] already installed v<x>`
-and runs no cargo command at all.
+with the crate version stamped beside it in `.neat_ai_ockham.version` and prints
+that path on stdout. A second run on the same crate version prints
+`[neat_ai_ockham] already installed v<x>` and runs no cargo command at all.
 
-The checkout `target/` cleanup in the current copy (Issue #306) is pinned for
-owned, shared and failed builds by
-[`scripts/test-runlib.sh`](./scripts/test-runlib.sh):
+Build output is cleaned up by the canonical
+[`scripts/cargo-build-cleanup.sh`](./scripts/cargo-build-cleanup.sh)
+(Issue #306). It routes a default build into a unique
+`.rust-build-targets/run-*/target` inside the checkout and holds a lock on it
+for as long as the run lives:
 
-- success: `target/` is removed and stderr names the path and the bytes freed;
-- failure, or an interrupted run: `target/` is kept so the retry reuses its
-  compiled dependencies, and the next install that builds successfully removes
-  it; the installed binary and stamp are left untouched;
-- a target directory outside the checkout (a shared `CARGO_TARGET_DIR`) is kept,
-  and stderr says so;
-- direct cargo entry points (`./quality.sh`, `cargo test`,
-  `cargo run --release --example …`) bypass runlib and leave `target/` behind.
-  The already-installed run does not reclaim it today. Not yet: NEAT-AI-core#914
-  will reclaim an idle checkout `target/` on that path; this repository picks it
-  up when the copy is next refreshed.
+- success, failure, or an interrupt the shell can trap (SIGINT, SIGTERM,
+  SIGHUP): the run's output is reclaimed and the log
+  says how much (`Rust cleanup: reclaimed <bytes> bytes from <run>`);
+- an interrupted or killed run's output, once its lock is released, is reclaimed by the
+  next `scripts/runlib.sh` or `./quality.sh` invocation, including the
+  already-installed path that runs no cargo (at most 32 runs per sweep);
+- a run whose lock is still held (an active build) is kept and logged;
+- a caller-provided `CARGO_TARGET_DIR` or `CARGO_BUILD_TARGET_DIR`, or a
+  Cargo-configured target other than `<checkout>/target`, is kept and logged
+  (`preserving operator/shared target`);
+- a legacy, unmarked `target/` is never touched: delete it by hand once;
+- without `flock` or Perl it logs a skip and uses the configured target;
+- installed binaries, stamps, toolchains, training data and run/resume output
+  are outside its scope.
+
+`scripts/runlib.sh` and `./quality.sh` go through it. A direct `cargo test` or
+`cargo run --release --example …` does not; give a direct command the same
+lifecycle with:
+
+```bash
+bash scripts/cargo-build-cleanup.sh "$PWD" -- cargo run --release --example <name>
+```
+
+The contract is pinned by [`scripts/test-runlib.sh`](./scripts/test-runlib.sh)
+and
+[`scripts/test-cargo-build-cleanup.sh`](./scripts/test-cargo-build-cleanup.sh).
+The cost: the quality gate now builds from scratch on each run, with no
+incremental reuse across runs.
 
 ### Canonical runlib.sh
 
@@ -2732,10 +2750,14 @@ refreshed when a maintainer's follow-up branch runs the job; and a PR opened
 while core's `Develop` is mid-change refreshes to whatever core has at that
 moment, by design — `Develop` is the copy contract's source of truth.
 
+`scripts/cargo-build-cleanup.sh` is owned by core too, copied byte-identical
+alongside `runlib.sh` (which sources it) and refreshed by the same step. Both
+files are fetched, checked and installed together.
+
 ```mermaid
 flowchart LR
     A["PR opened / synchronised"] --> B["version-increment job"]
-    B --> C["Fetch scripts/runlib.sh and<br/>scripts/family-pins.sh<br/>from NEAT-AI-core Develop"]
+    B --> C["Fetch scripts/runlib.sh,<br/>scripts/cargo-build-cleanup.sh and<br/>scripts/family-pins.sh<br/>from NEAT-AI-core Develop"]
     C -->|fetch fails| D["Job fails —<br/>ci-required blocks the merge"]
     C -->|identical| F["Leave it alone"]
     C -->|differs| E["Overwrite the local copy"]
@@ -2879,11 +2901,13 @@ NEAT-AI-Ockham/
 │   └── strata-experiment.md # retired bench's historical protocol (worst-stratum vs aggregate vs Pareto)
 ├── scripts/
 │   ├── runlib.sh          # canonical build → install → clean (owned by core)
+│   ├── cargo-build-cleanup.sh # canonical owned build-output cleanup (core)
 │   ├── family-pins.sh     # canonical neat-core pin mover (owned by core)
 │   ├── auto-version.sh    # crate-version bump the version-increment job runs
 │   ├── spell-check.sh     # codespell preflight
 │   ├── test-runlib.sh             # runlib.sh contract
 │   ├── test-runlib-refresh.sh     # the CI step that refreshes runlib.sh
+│   ├── test-cargo-build-cleanup.sh  # cargo-build-cleanup.sh contract
 │   ├── test-family-pins.sh        # family-pins.sh contract
 │   └── test-family-pins-refresh.sh  # the CI steps that refresh and run it
 ├── quality.sh

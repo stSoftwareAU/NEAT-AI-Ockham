@@ -118,6 +118,7 @@ jobs:
             "CONTRIBUTING.md"
             "quality.sh"
             "scripts/runlib.sh"
+            "scripts/cargo-build-cleanup.sh"
             "deny.toml"
             "rust-toolchain.toml"
             "ockham/src/main.rs"
@@ -176,40 +177,57 @@ jobs:
         # (NEAT-AI-core#680). It is never edited here: a stale copy is
         # overwritten from core and rides the single commit this job already
         # pushes, so the refresh never races the bump (Issue #209).
+        #
+        # `runlib.sh` sources the adjacent `scripts/cargo-build-cleanup.sh`, so
+        # the pair travels together: both are fetched and validated before
+        # either local copy is touched, and a refreshed runlib.sh can never
+        # source a missing or stale helper (Issue #306).
         env:
           CORE_REF: Develop
           CORE_REPO: stSoftwareAU/NEAT-AI-core
           GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
         run: |
           set -euo pipefail
-          fetched="${RUNNER_TEMP}/core-runlib.sh"
-          if ! gh api "repos/${CORE_REPO}/contents/scripts/runlib.sh?ref=${CORE_REF}" \
-            -H "Accept: application/vnd.github.raw" >"$fetched"; then
-            echo "Cannot fetch scripts/runlib.sh from ${CORE_REPO}@${CORE_REF}" >&2
-            exit 1
-          fi
-          # An error page or an empty body would otherwise be copied over the
-          # working script and only fail much later, somewhere else. The test is
-          # "a script bash can parse", not core's exact first line: core is free
-          # to change its shebang without hard-failing every PR here.
-          if [ ! -s "$fetched" ] || ! head -n 1 "$fetched" | grep -q '^#!' ||
-            ! bash -n "$fetched"; then
-            echo "Fetched ${CORE_REPO}@${CORE_REF} scripts/runlib.sh is not a bash script" >&2
-            exit 1
-          fi
-          if cmp -s "$fetched" scripts/runlib.sh; then
-            echo "scripts/runlib.sh already matches ${CORE_REPO}@${CORE_REF}"
+          names=(runlib.sh cargo-build-cleanup.sh)
+          for name in "${names[@]}"; do
+            fetched="${RUNNER_TEMP}/core-${name}"
+            if ! gh api "repos/${CORE_REPO}/contents/scripts/${name}?ref=${CORE_REF}" \
+              -H "Accept: application/vnd.github.raw" >"$fetched"; then
+              echo "Cannot fetch scripts/${name} from ${CORE_REPO}@${CORE_REF}" >&2
+              exit 1
+            fi
+            # An error page or an empty body would otherwise be copied over the
+            # working script and only fail much later, somewhere else. The test
+            # is "a script bash can parse", not core's exact first line: core is
+            # free to change its shebang without hard-failing every PR here.
+            if [ ! -s "$fetched" ] || ! head -n 1 "$fetched" | grep -q '^#!' ||
+              ! bash -n "$fetched"; then
+              echo "Fetched ${CORE_REPO}@${CORE_REF} scripts/${name} is not a bash script" >&2
+              exit 1
+            fi
+          done
+          differing=()
+          for name in "${names[@]}"; do
+            if ! cmp -s "${RUNNER_TEMP}/core-${name}" "scripts/${name}"; then
+              differing+=("$name")
+            fi
+          done
+          if [ ${#differing[@]} -eq 0 ]; then
+            echo "scripts/runlib.sh and scripts/cargo-build-cleanup.sh already match ${CORE_REPO}@${CORE_REF}"
             exit 0
           fi
-          echo "Refreshing scripts/runlib.sh from ${CORE_REPO}@${CORE_REF}"
-          cp "$fetched" scripts/runlib.sh
-          chmod +x scripts/runlib.sh
+          for name in "${differing[@]}"; do
+            echo "Refreshing scripts/${name} from ${CORE_REPO}@${CORE_REF}"
+            cp "${RUNNER_TEMP}/core-${name}" "scripts/${name}"
+            chmod +x "scripts/${name}"
+          done
           # The new bytes are gated *here*, where they arrive. A push made with
           # the default GITHUB_TOKEN starts no new workflow run, so the
           # `shell-checks` job of this run only ever saw the pre-refresh
           # checkout — without this, a refreshed script could merge ungated.
-          shellcheck --severity=warning -s bash scripts/runlib.sh
+          shellcheck --severity=warning -s bash scripts/runlib.sh scripts/cargo-build-cleanup.sh
           ./scripts/test-runlib.sh </dev/null
+          ./scripts/test-cargo-build-cleanup.sh </dev/null
 
       - name: Refresh scripts/family-pins.sh from NEAT-AI-core
         # Copied byte-for-byte from NEAT-AI-core `Develop` exactly as
@@ -310,7 +328,7 @@ jobs:
             changed=1
           fi
           refreshed=0
-          if ! git diff --quiet -- scripts/runlib.sh scripts/family-pins.sh; then
+          if ! git diff --quiet -- scripts/runlib.sh scripts/family-pins.sh scripts/cargo-build-cleanup.sh; then
             refreshed=1
           fi
           if [ "$changed" -eq 0 ] && [ "$refreshed" -eq 0 ]; then
@@ -319,7 +337,7 @@ jobs:
           fi
           git config user.name "github-actions[bot]"
           git config user.email "github-actions[bot]@users.noreply.github.com"
-          git add ockham/Cargo.toml Cargo.lock scripts/runlib.sh scripts/family-pins.sh
+          git add ockham/Cargo.toml Cargo.lock scripts/runlib.sh scripts/family-pins.sh scripts/cargo-build-cleanup.sh
           if [ "$bumped" -eq 1 ]; then
             subject="🪒 auto-increment crate version to ${now_version}"
           elif [ "$changed" -eq 1 ]; then
@@ -365,7 +383,7 @@ jobs:
               echo "FAIL $script"
               EXIT_CODE=1
             fi
-          done < <(find . -name "*.sh" -not -path "./target/*" -not -path "./.git/*")
+          done < <(find . -name "*.sh" -not -path "./target/*" -not -path "./.git/*" -not -path "./.rust-build-targets/*")
           exit $EXIT_CODE
 
       - name: Run ShellCheck
@@ -377,7 +395,7 @@ jobs:
           scripts=()
           while IFS= read -r script; do
             scripts+=("$script")
-          done < <(find . -name "*.sh" -not -path "./target/*" -not -path "./.git/*")
+          done < <(find . -name "*.sh" -not -path "./target/*" -not -path "./.git/*" -not -path "./.rust-build-targets/*")
           if [ ${#scripts[@]} -eq 0 ]; then
             echo "No shell scripts found — nothing to lint"
             exit 0
@@ -389,6 +407,9 @@ jobs:
 
       - name: Check the CI step that refreshes scripts/runlib.sh
         run: ./scripts/test-runlib-refresh.sh
+
+      - name: Check the canonical scripts/cargo-build-cleanup.sh contract
+        run: ./scripts/test-cargo-build-cleanup.sh
 
       - name: Check the canonical scripts/family-pins.sh contract
         run: ./scripts/test-family-pins.sh
