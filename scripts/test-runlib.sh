@@ -8,10 +8,20 @@
 #   * an up-to-date install runs NO cargo command at all and prints
 #     `[neat_ai_ockham] already installed v<x>` on stderr, the bin path on
 #     stdout;
-#   * a missing or stale stamp rebuilds.
+#   * a missing or stale stamp rebuilds;
+#   * the checkout's target/ contract (Issue #306), pinned on a fixture
+#     checkout built under the work directory and never on the real one — a
+#     build that succeeds makes runlib `rm -rf` the checkout's target/:
+#       - an owned target/ is removed after a successful install, and stderr
+#         names the path removed and the bytes freed (at least 64 KiB here);
+#       - a failed build keeps target/, writes no stamp and removes nothing;
+#       - a target directory outside the checkout (a shared CARGO_TARGET_DIR)
+#         is kept, and stderr says so.
 #
 # A cargo shim stands in for the real toolchain and fails loud on any
-# invocation the test did not expect, so no real build ever runs. rustc and
+# invocation the test did not expect, so no real build ever runs. The target/
+# cases use a build shim beside it: its `build` creates the artefact the build
+# would have left, or fails with exit 101 when SHIM_BUILD_FAILS=1. rustc and
 # rustup are shimmed beside it: since NEAT-AI-core#706 runlib.sh gates a build
 # on the dependency graph's highest `rust-version`, read through `rustc -vV`
 # and `cargo metadata`, and asks rustup for a toolchain when rustc is missing
@@ -106,6 +116,57 @@ EOF
   chmod +x "${bin_dir}/cargo" "${bin_dir}/rustc" "${bin_dir}/rustup"
 }
 
+# A cargo that answers `metadata` with $1, as install_cargo_shim does, and
+# answers `build` by creating $2/release/neat_ai_ockham — the artefact a real
+# build leaves in the target directory the metadata names — or by failing with
+# exit 101 when SHIM_BUILD_FAILS=1. Anything else exits 99. rustc and rustup
+# come from install_cargo_shim unchanged; its cargo is replaced here.
+install_build_shim() {
+  local bin_dir="$1" metadata="$2" target_dir="$3"
+  install_cargo_shim "${bin_dir}" "${metadata}"
+  cat >"${bin_dir}/cargo" <<EOF
+#!/usr/bin/env bash
+set -euo pipefail
+printf '%s\n' "\$*" >>"\${CARGO_LOG}"
+if [[ "\${1:-}" == "metadata" ]]; then
+  printf '%s\n' '${metadata}'
+  exit 0
+fi
+if [[ "\${1:-}" == "build" ]]; then
+  if [[ "\${SHIM_BUILD_FAILS:-0}" == "1" ]]; then
+    echo "error: test build failure (SHIM_BUILD_FAILS=1)" >&2
+    exit 101
+  fi
+  mkdir -p '${target_dir}/release'
+  printf '#!/bin/sh\nexit 0\n' >'${target_dir}/release/neat_ai_ockham'
+  chmod +x '${target_dir}/release/neat_ai_ockham'
+  exit 0
+fi
+echo "UNEXPECTED cargo: \$*" >&2
+exit 99
+EOF
+  chmod +x "${bin_dir}/cargo"
+}
+
+# A fixture checkout under the work directory holding only what runlib reads:
+# the root manifest, the toolchain pin and Ockham's own manifest. Prints its
+# physical path, which is the path runlib logs once it resolves symlinks.
+make_fixture() {
+  local dir="${WORK_DIR}/$1"
+  mkdir -p "${dir}/ockham"
+  cp "${REPO_ROOT}/Cargo.toml" "${dir}/Cargo.toml"
+  cp "${REPO_ROOT}/rust-toolchain.toml" "${dir}/rust-toolchain.toml"
+  cp "${REPO_ROOT}/ockham/Cargo.toml" "${dir}/ockham/Cargo.toml"
+  (cd "${dir}" && pwd -P)
+}
+
+# The `cargo metadata` reply for the fixture whose manifest is $1 and whose
+# target directory is $2. It carries Ockham's real shape: a lib and a bin
+# target, both named neat_ai_ockham, and the manifest's rust-version of 1.99.
+fixture_metadata() {
+  printf '%s' "{\"packages\":[{\"name\":\"neat_ai_ockham\",\"version\":\"${VERSION}\",\"manifest_path\":\"$1\",\"rust_version\":\"1.99\",\"targets\":[{\"kind\":[\"lib\"],\"name\":\"neat_ai_ockham\"},{\"kind\":[\"bin\"],\"name\":\"neat_ai_ockham\"}]}],\"target_directory\":\"$2\"}"
+}
+
 VERSION="$(crate_version)"
 if [[ -z "${VERSION}" ]]; then
   echo "FAIL: could not read the crate version from ${MANIFEST}" >&2
@@ -187,6 +248,87 @@ export CARGO_HOME CARGO_LOG
 HOME="${WORK_DIR}/nobin" PATH="${WORK_DIR}/shim:${REAL_PATH}" \
   bash "${RUNLIB}" >"${WORK_DIR}/nobin.out" 2>"${WORK_DIR}/nobin.err" && RC=0 || RC=$?
 assert_eq "missing binary attempts a build and the shim refuses it" "99" "${RC}"
+
+echo ""
+echo "=== owned target/ removed after a successful install ==="
+FIXTURE="$(make_fixture repo-ok)"
+mkdir -p "${FIXTURE}/target"
+dd if=/dev/zero of="${FIXTURE}/target/ballast" bs=1024 count=64 2>/dev/null
+CARGO_HOME="$(new_cargo_home ok)"
+install_build_shim "${WORK_DIR}/ok-shim" \
+  "$(fixture_metadata "${FIXTURE}/ockham/Cargo.toml" "${FIXTURE}/target")" "${FIXTURE}/target"
+CARGO_LOG="${WORK_DIR}/ok.cargo-calls"
+: >"${CARGO_LOG}"
+export CARGO_HOME CARGO_LOG
+cd "${FIXTURE}"
+HOME="${WORK_DIR}/ok" PATH="${WORK_DIR}/ok-shim:${REAL_PATH}" \
+  bash "${RUNLIB}" >"${WORK_DIR}/ok.out" 2>"${WORK_DIR}/ok.err" && RC=0 || RC=$?
+cd "${REPO_ROOT}"
+FREED="$(sed -n 's/.*(freed \([0-9][0-9]*\) bytes).*/\1/p' "${WORK_DIR}/ok.err")"
+assert_eq "owned target/ build exits 0" "0" "${RC}"
+assert_eq "the build ran for the bin target" "0" \
+  "$(grep -qF 'build --release --package neat_ai_ockham --bin neat_ai_ockham' "${CARGO_LOG}"; echo $?)"
+assert_eq "owned target/ is gone after the install" "absent" \
+  "$([[ -e "${FIXTURE}/target" ]] && echo present || echo absent)"
+assert_eq "stderr names the removed fixture target/" "0" \
+  "$(grep -qF "[neat_ai_ockham] removed ${FIXTURE}/target (freed " "${WORK_DIR}/ok.err"; echo $?)"
+assert_eq "the removal frees at least 64 KiB" "yes" \
+  "$(if [[ "${FREED:-0}" -ge 65536 ]]; then echo yes; else echo no; fi)"
+assert_eq "stdout is exactly the installed CLI path" \
+  "${CARGO_HOME}/bin/neat_ai_ockham" "$(cat "${WORK_DIR}/ok.out")"
+assert_eq "the version stamp holds the version" "${VERSION}" \
+  "$(cat "${CARGO_HOME}/bin/.neat_ai_ockham.version")"
+
+echo ""
+echo "=== owned target/ kept after a failed build ==="
+FIXTURE="$(make_fixture repo-fail)"
+mkdir -p "${FIXTURE}/target"
+dd if=/dev/zero of="${FIXTURE}/target/ballast" bs=1024 count=64 2>/dev/null
+CARGO_HOME="$(new_cargo_home fail)"
+install_build_shim "${WORK_DIR}/fail-shim" \
+  "$(fixture_metadata "${FIXTURE}/ockham/Cargo.toml" "${FIXTURE}/target")" "${FIXTURE}/target"
+CARGO_LOG="${WORK_DIR}/fail.cargo-calls"
+: >"${CARGO_LOG}"
+export CARGO_HOME CARGO_LOG
+cd "${FIXTURE}"
+SHIM_BUILD_FAILS=1 HOME="${WORK_DIR}/fail" PATH="${WORK_DIR}/fail-shim:${REAL_PATH}" \
+  bash "${RUNLIB}" >"${WORK_DIR}/fail.out" 2>"${WORK_DIR}/fail.err" && RC=0 || RC=$?
+cd "${REPO_ROOT}"
+assert_eq "failed build exits with cargo's status" "101" "${RC}"
+assert_eq "the failed build was attempted" "0" \
+  "$(grep -qF 'build --release' "${CARGO_LOG}"; echo $?)"
+assert_eq "owned target/ is kept after the failed build" "present" \
+  "$([[ -d "${FIXTURE}/target" ]] && echo present || echo absent)"
+assert_eq "owned target/ ballast is kept after the failed build" "present" \
+  "$([[ -f "${FIXTURE}/target/ballast" ]] && echo present || echo absent)"
+assert_eq "no version stamp is written after the failed build" "absent" \
+  "$([[ -e "${CARGO_HOME}/bin/.neat_ai_ockham.version" ]] && echo present || echo absent)"
+assert_eq "stderr reports no removal after the failed build" "1" \
+  "$(grep -qF 'removed' "${WORK_DIR}/fail.err"; echo $?)"
+
+echo ""
+echo "=== shared target directory outside the checkout is kept ==="
+FIXTURE="$(make_fixture repo-shared)"
+mkdir -p "${WORK_DIR}/shared-target/other-crate"
+printf 'keep\n' >"${WORK_DIR}/shared-target/other-crate/keepme"
+SHARED="$(cd "${WORK_DIR}/shared-target" && pwd -P)"
+CARGO_HOME="$(new_cargo_home shared)"
+install_build_shim "${WORK_DIR}/shared-shim" \
+  "$(fixture_metadata "${FIXTURE}/ockham/Cargo.toml" "${SHARED}")" "${SHARED}"
+CARGO_LOG="${WORK_DIR}/shared.cargo-calls"
+: >"${CARGO_LOG}"
+export CARGO_HOME CARGO_LOG
+cd "${FIXTURE}"
+HOME="${WORK_DIR}/shared" PATH="${WORK_DIR}/shared-shim:${REAL_PATH}" \
+  bash "${RUNLIB}" >"${WORK_DIR}/shared.out" 2>"${WORK_DIR}/shared.err" && RC=0 || RC=$?
+cd "${REPO_ROOT}"
+assert_eq "shared target build exits 0" "0" "${RC}"
+assert_eq "shared target keeps the other crate's files" "present" \
+  "$([[ -f "${SHARED}/other-crate/keepme" ]] && echo present || echo absent)"
+assert_eq "stderr reports the shared target kept outside the checkout" "0" \
+  "$(grep -qF "[neat_ai_ockham] kept ${SHARED} (outside the checkout ${FIXTURE})" "${WORK_DIR}/shared.err"; echo $?)"
+assert_eq "stderr has no removed line for the shared target" "1" \
+  "$(grep -qF 'removed' "${WORK_DIR}/shared.err"; echo $?)"
 
 unset CARGO_HOME CARGO_LOG
 HOME="${REAL_HOME}"
