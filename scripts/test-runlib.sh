@@ -20,6 +20,8 @@
 # rustc and rustup fails loud — this toolchain needs no repair, and a run that
 # reached for one would be a contract change worth seeing.
 set -euo pipefail
+# Isolate fixture ownership from an enclosing managed quality run.
+unset CARGO_TARGET_DIR CARGO_BUILD_TARGET_DIR NEAT_CARGO_CLEANUP_ROOT
 
 SCRIPT_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
 REPO_ROOT="$(cd "${SCRIPT_DIR}/.." && pwd)"

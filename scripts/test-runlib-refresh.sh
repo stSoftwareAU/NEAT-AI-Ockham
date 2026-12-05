@@ -76,7 +76,11 @@ if [[ "${payload}" == "FAIL" ]]; then
   echo "gh: simulated fetch failure" >&2
   exit 1
 fi
-cat "${payload}"
+if [[ "\$*" == *cargo-build-cleanup.sh* ]]; then
+  cat "${SCRIPT_DIR}/cargo-build-cleanup.sh"
+else
+  cat "${payload}"
+fi
 EOF
   chmod +x "${bin_dir}/gh"
 }
@@ -89,6 +93,7 @@ new_fixture() {
   cp "${REPO_ROOT}/ockham/Cargo.toml" "${dir}/ockham/Cargo.toml"
   : >"${dir}/ockham/src/main.rs"
   cp "${SCRIPT_DIR}/test-runlib.sh" "${dir}/scripts/test-runlib.sh"
+  cp "${SCRIPT_DIR}/cargo-build-cleanup.sh" "${dir}/scripts/cargo-build-cleanup.sh"
   printf '#!/usr/bin/env bash\n# a stale copy\nexit 0\n' >"${dir}/scripts/runlib.sh"
   chmod +x "${dir}/scripts/runlib.sh"
   printf '%s' "${dir}"
@@ -113,7 +118,7 @@ BEFORE="$(cksum <"${DIR}/scripts/runlib.sh")"
 run_step "${DIR}" FAIL unfetchable && RC=0 || RC=$?
 assert_eq "unfetchable exits non-zero" "1" "${RC}"
 assert_eq "unfetchable names the repository and ref" "0" \
-  "$(grep -q 'Cannot fetch scripts/runlib.sh from stSoftwareAU/NEAT-AI-core@Develop' \
+  "$(grep -q 'Cannot fetch scripts/cargo-build-cleanup.sh from stSoftwareAU/NEAT-AI-core@Develop' \
     "${WORK_DIR}/unfetchable.err"; echo $?)"
 assert_eq "unfetchable leaves the local copy alone" "${BEFORE}" \
   "$(cksum <"${DIR}/scripts/runlib.sh")"
