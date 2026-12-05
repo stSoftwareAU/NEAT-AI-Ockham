@@ -481,20 +481,26 @@ pub fn flatten_corpus_decided(
         .iter()
         .map(|k| (k.from_uuid.as_str(), k.to_uuid.as_str(), if_role(k.role)))
         .collect();
+    let flatten_removed_neurons: HashSet<&str> =
+        outcome.removed_neurons.iter().map(String::as_str).collect();
     let in_canonical: HashSet<_> = done.creature.synapses.iter().map(synapse_key).collect();
     // In input order: what canonicalisation removed keeps its own attribution,
-    // and a synapse the canonical creature still had that core lists as removed
-    // is the flatten's. Anything else survived, retyped or not.
+    // and a synapse the canonical creature still had is the flatten's when core
+    // removed an endpoint (its edges go with it, whatever role core had retyped
+    // them to by then, so the incumbent's role need not match core's record) or
+    // lists the edge itself as removed. Anything else survived, retyped or not.
     report.removed_synapses = incumbent
         .synapses
         .iter()
         .filter_map(|s| {
             let corpus = in_canonical.contains(&synapse_key(s))
-                && flattened.contains(&(
-                    s.from_uuid.as_str(),
-                    s.to_uuid.as_str(),
-                    if_role(neat_core::parse_synapse_type(s.synapse_type.as_deref())),
-                ));
+                && (flatten_removed_neurons.contains(s.from_uuid.as_str())
+                    || flatten_removed_neurons.contains(s.to_uuid.as_str())
+                    || flattened.contains(&(
+                        s.from_uuid.as_str(),
+                        s.to_uuid.as_str(),
+                        if_role(neat_core::parse_synapse_type(s.synapse_type.as_deref())),
+                    )));
             if in_canonical.contains(&synapse_key(s)) && !corpus {
                 return None;
             }
@@ -1344,6 +1350,74 @@ mod tests {
             .filter(|r| r.rule == CORPUS_IF_RULE)
             .count() as i64;
         assert_eq!(listed, tally.synapses_removed);
+    }
+
+    #[test]
+    fn an_edge_retyped_by_one_flatten_then_removed_with_its_neuron_is_still_reported() {
+        // `m` and `output-0` are both decided: `m` Negative, `output-0` Positive.
+        // Core clears the surviving `input-1 -> m` negative edge to the standard
+        // role, then removes `m` as dead once `output-0` no longer reads it, so
+        // the removal is recorded under a role the incumbent's edge never had.
+        let mut incumbent = creature(
+            2,
+            1,
+            vec![
+                neuron("hidden", "m", 0.0, Some("IF")),
+                neuron("output", "output-0", 0.0, Some("IF")),
+            ],
+            vec![
+                typed_synapse("input-0", "m", 1.0, "condition"),
+                typed_synapse("input-1", "m", 2.0, "positive"),
+                typed_synapse("input-1", "m", 3.0, "negative"),
+                typed_synapse("input-0", "output-0", -1.0, "condition"),
+                typed_synapse("input-1", "output-0", 1.0, "positive"),
+                typed_synapse("m", "output-0", 1.0, "negative"),
+            ],
+        );
+        sort_synapses_canonically(&mut incumbent);
+        let decided = vec![
+            StaticIfRewrite {
+                uuid: "m".into(),
+                branch: SynapseType::Negative,
+            },
+            StaticIfRewrite {
+                uuid: "output-0".into(),
+                branch: SynapseType::Positive,
+            },
+        ];
+        let canonical = canonicalise(&incumbent).unwrap();
+        assert!(has_neuron(&canonical.creature, "m"));
+        let done = flatten_corpus_decided(canonical, &incumbent, &decided).unwrap();
+        validate_creature(&done.creature).expect("valid");
+        assert!(!has_neuron(&done.creature, "m"));
+        let listed: Vec<_> = done
+            .report
+            .removed_synapses
+            .iter()
+            .filter(|r| r.rule == CORPUS_IF_RULE)
+            .map(|r| (r.from_uuid.as_str(), r.to_uuid.as_str(), r.weight))
+            .collect();
+        for edge in [
+            ("input-0", "m", 1.0),
+            ("input-1", "m", 2.0),
+            ("input-1", "m", 3.0),
+            ("m", "output-0", 1.0),
+            ("input-0", "output-0", -1.0),
+        ] {
+            assert!(listed.contains(&edge), "{edge:?} missing from {listed:?}");
+        }
+        assert!(
+            !listed.contains(&("input-1", "output-0", 1.0)),
+            "surviving edge listed as removed: {listed:?}"
+        );
+        let tally = done
+            .report
+            .rules
+            .iter()
+            .find(|t| t.rule == CORPUS_IF_RULE)
+            .expect("corpusDecidedIf tally");
+        assert_eq!(tally.synapses_removed, 5);
+        assert_eq!(listed.len() as i64, tally.synapses_removed);
     }
 
     #[test]
