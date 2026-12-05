@@ -18,6 +18,9 @@
 #       - a target directory outside the checkout (a shared CARGO_TARGET_DIR)
 #         is kept, and stderr says so.
 #
+# Every case runs from a fixture checkout under the work directory, never the
+# real one, because runlib removes the current checkout's target/.
+#
 # A cargo shim stands in for the real toolchain and fails loud on any
 # invocation the test did not expect, so no real build ever runs. The target/
 # cases use a build shim beside it: its `build` creates the artefact the build
@@ -174,7 +177,14 @@ if [[ -z "${VERSION}" ]]; then
 fi
 echo "crate version under test: ${VERSION}"
 
-METADATA="{\"packages\":[{\"name\":\"neat_ai_ockham\",\"version\":\"${VERSION}\",\"manifest_path\":\"${MANIFEST}\",\"targets\":[{\"kind\":[\"bin\"],\"name\":\"neat_ai_ockham\"}]}],\"target_directory\":\"${WORK_DIR}/target\"}"
+# The four install cases below run from this fixture checkout. Its
+# ockham/src/main.rs is the one file the no-cargo fast path reads, so the
+# up-to-date case sees the binary shape it expects.
+CURRENT_FIXTURE="$(make_fixture current)"
+mkdir -p "${CURRENT_FIXTURE}/ockham/src"
+: >"${CURRENT_FIXTURE}/ockham/src/main.rs"
+
+METADATA="{\"packages\":[{\"name\":\"neat_ai_ockham\",\"version\":\"${VERSION}\",\"manifest_path\":\"${CURRENT_FIXTURE}/ockham/Cargo.toml\",\"targets\":[{\"kind\":[\"bin\"],\"name\":\"neat_ai_ockham\"}]}],\"target_directory\":\"${WORK_DIR}/target\"}"
 
 # Every case installs into a throwaway CARGO_HOME, never the real one.
 new_cargo_home() {
@@ -190,7 +200,7 @@ stamp_install() {
   printf '%s\n' "${version}" >"${cargo_home}/bin/.neat_ai_ockham.version"
 }
 
-cd "${REPO_ROOT}"
+cd "${CURRENT_FIXTURE}"
 
 echo ""
 echo "=== up to date: no cargo command at all, bin path on stdout ==="
@@ -248,6 +258,8 @@ export CARGO_HOME CARGO_LOG
 HOME="${WORK_DIR}/nobin" PATH="${WORK_DIR}/shim:${REAL_PATH}" \
   bash "${RUNLIB}" >"${WORK_DIR}/nobin.out" 2>"${WORK_DIR}/nobin.err" && RC=0 || RC=$?
 assert_eq "missing binary attempts a build and the shim refuses it" "99" "${RC}"
+
+cd "${REPO_ROOT}"
 
 echo ""
 echo "=== owned target/ removed after a successful install ==="

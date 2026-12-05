@@ -2694,6 +2694,22 @@ that path on stdout, and removes `target/` after a successful install. A second
 run on the same crate version prints `[neat_ai_ockham] already installed v<x>`
 and runs no cargo command at all.
 
+The checkout `target/` cleanup in the current copy (Issue #306) is pinned for
+owned, shared and failed builds by
+[`scripts/test-runlib.sh`](./scripts/test-runlib.sh):
+
+- success: `target/` is removed and stderr names the path and the bytes freed;
+- failure, or an interrupted run: `target/` is kept so the retry reuses its
+  compiled dependencies, and the next install that builds successfully removes
+  it; the installed binary and stamp are left untouched;
+- a target directory outside the checkout (a shared `CARGO_TARGET_DIR`) is kept,
+  and stderr says so;
+- direct cargo entry points (`./quality.sh`, `cargo test`,
+  `cargo run --release --example …`) bypass runlib and leave `target/` behind.
+  The already-installed run does not reclaim it today. Not yet: NEAT-AI-core#914
+  will reclaim an idle checkout `target/` on that path; this repository picks it
+  up when the copy is next refreshed.
+
 ### Canonical runlib.sh
 
 `scripts/runlib.sh` is **owned by
