@@ -385,6 +385,9 @@ jobs:
       - name: Check the canonical scripts/runlib.sh contract
         run: ./scripts/test-runlib.sh
 
+      - name: Check owned Rust build cleanup
+        run: ./scripts/test-build-cleanup.sh
+
       - name: Check the CI step that refreshes scripts/runlib.sh
         run: ./scripts/test-runlib-refresh.sh
 
