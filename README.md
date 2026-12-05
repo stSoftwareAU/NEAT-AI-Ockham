@@ -516,12 +516,40 @@ operations, so outputs agree to rounding rather than to the last bit, which is
 why the score guard exists.
 
 **Its scorer cost is one full score more than a run without the pass, and only
-when compaction changed something.** The original and the compacted creature are
+when the pass changed something.** (When the creature has an `IF` whose condition it
+can check, the pass also streams the corpus once for the corpus-decided `IF`
+step below: a forward pass per record, not a scorer call.) The original and the compacted creature are
 each scored once; when the compacted creature is adopted, its score is the
 authoritative baseline. There is no scorer call per rewrite, and nothing extra
 when compaction changed nothing. What it removed is reported in `exact-cleanup.json`, as the first
 `exactCleanup` record in `experiments.jsonl`, and in `ockham report` as
 `exactCleanupHiddenRemoved` / `exactCleanupGrowthUnitsSaved`.
+
+#### Corpus-decided `IF` branches (Issue #302)
+
+After core's `compact_creature` canonicalisation, when the creature has an `IF`
+whose every `condition` source is an input or an earlier neuron (and the corpus
+has records), Ockham streams the training corpus once through the creature,
+stopping early once no `IF` can still be decided. For each `IF` neuron it checks the sign of its
+condition sum (the `f32` sum of weighted `condition` inputs; `> 0` takes the positive branch, anything else the
+negative). When the sum keeps one sign on every record, with a margin for `f32`
+rounding so a sum that comes within rounding of zero is never decided (nor is a
+record whose `f32` product underflows or overflows, or whose terms could
+overflow an `f32` partial sum, since the rounding bound does not hold there), Ockham
+hands the `IF` and its branch to NEAT-AI-core's `flatten_corpus_decided_ifs`
+(core v0.30.1, NEAT-AI-core#898). Core flattens the `IF` to the branch that
+fires and removes the untaken branch and whatever only fed it; Ockham only
+supplies the proof. Core's own cleanup cannot see the corpus, so it treats an
+observation as varying. An `IF` whose condition reads a neuron later in the
+creature's order (a back edge, read from the previous tick) is never decided.
+
+The rule is reported as `corpusDecidedIf` in `exact-cleanup.json` and in the run
+log, and the result passes the same adoption guard as the rest of the pre-pass:
+it is adopted only if its full score is not lower than the original's. The proof
+holds for this corpus only; a different corpus could take the other branch. The
+effect is that the prune search never screens or scores a synapse the forward
+pass cannot read on this corpus. `--no-exact-cleanup` skips this step along with
+the rest of the pre-pass.
 
 Ockham's strategy-specific proposals stay in Ockham: `IDENTITY` collapse
 candidates in the sweep, cascade estimates for ordering, correlated merge and
@@ -530,8 +558,9 @@ constant substitution.
 Measured by `cargo run --release --example exact_cleanup_bench` — the pre-pass
 is real and timed (core `compact_creature` through `canonicalise`), the scorer
 is modelled at 2,000,000 records and 20,000 records/ms. Each fixture holds live
-neurons, `ident` input-fed `IDENTITY` relays (which core keeps, so they are a
-control and are not removed) and `zero` branches ending in a weight-`0.0`
+neurons, `ident` input-fed `IDENTITY` relays with inbound weight 0.5 (which
+core keeps, because it folds an input-fed relay only at weight ±1 with a ±0
+bias, so they are a control and are not removed) and `zero` branches ending in a weight-`0.0`
 synapse (which core removes together with the stranded neuron). The modelled
 saving counts one sampled screen plus one full score per neuron removed:
 
@@ -1776,7 +1805,8 @@ Exact `IDENTITY` collapse and the removal of functionally redundant units is
 **data-free parameter pruning** (Srinivas & Babu, 2015), which merges neurons
 computing the same function and rewires their outgoing weights. That is the same
 algebraic move as [exact cleanup](#exact-cleanup), restricted there to the cases
-Ockham can prove rather than estimate (the pre-pass itself is delegated to
+Ockham can prove rather than estimate, where the proof may use the corpus for
+`IF` signs (the pre-pass itself is delegated to
 core's `compact_creature`).
 
 [Correlated-neuron merging](#correlated-neuron-merging) is the *measured* half
@@ -1883,7 +1913,7 @@ Common options:
 | `--group-cuts` | off | Also propose bounded structural neighbourhoods — chains and low-fan-out branches cut as one candidate; see [Structural neighbourhood group cuts](#structural-neighbourhood-group-cuts). Experimental, opt-in, and no bypass: a group faces the same screen and the same full-corpus scorer. |
 | `--group-max-size` | `4` | Hidden neurons in one group proposal, `2`–`8`. A size outside that range is refused rather than clamped. |
 | `--group-proposals` | `8` | Group proposals offered per sweep batch, best-ranked first. |
-| `--no-exact-cleanup` | off (the pre-pass runs) | Skip the exact structural cleanup pre-pass; see [The exact cleanup pre-pass](#the-exact-cleanup-pre-pass). The pre-pass removes only structure it can prove redundant, before the first sampled screen and at the cost of one full score more than a run without it (the original and the compacted creature are each scored once), and only when compaction changed something — skip it to measure what it buys. |
+| `--no-exact-cleanup` | off (the pre-pass runs) | Skip the exact structural cleanup pre-pass; see [The exact cleanup pre-pass](#the-exact-cleanup-pre-pass). The pre-pass removes only structure it can prove redundant (for `IF` branches, proof may come from one stream of the training corpus, valid for that corpus only), before the first sampled screen. It costs, when the creature has an `IF` it can check, one corpus stream (a forward pass per record, stopping early once no `IF` can still be decided) and one full score more than a run without it (the original and the compacted creature are each scored once), the score only when the pass changed something — skip it to measure what it buys. |
 | `--max-experiments` | none | Optional experiment cap in addition to timeout. |
 | `--scorer` | `rust_scorer` | NEAT-AI-scorer binary. |
 | `--scorer-arg` | none | Extra scorer argument; repeatable. |
@@ -2585,7 +2615,7 @@ Useful measures include:
 - structure the exact pre-pass removed before the first statistical screen
   (`exactCleanupHiddenRemoved`, `exactCleanupSynapsesRemoved`,
   `exactCleanupGrowthUnitsSaved`, `exactCleanupMs`) — all `0` under
-  `--no-exact-cleanup`, and at the cost of one full score more than a run without the pass (the original and the compacted creature are each scored once), and only when compaction changed something;
+  `--no-exact-cleanup`, and at the cost of, when the creature has an `IF` it can check, one corpus stream (a forward pass per record, stopping early once no `IF` can still be decided) plus one full score more than a run without the pass (the original and the compacted creature are each scored once), the score only when the pass changed something;
 - neurons and synapses removed;
 - sampled-screen false positives;
 - individual versus bundled winners;
@@ -2790,6 +2820,7 @@ NEAT-AI-Ockham/
 │       ├── prune.rs           # NEAT-AI-core prune requests + their reports
 │       ├── collapse.rs        # exact IDENTITY neuron collapse
 │       ├── canonical.rs       # adapter over core compact_creature (exact cleanup pre-pass)
+│       ├── corpus_if.rs       # corpus-decided IF signs → core flatten (Issue #302)
 │       ├── substitute.rs      # mean-valued constant substitution
 │       ├── signature.rs       # behavioural signatures + correlated-pair discovery
 │       ├── merge.rs           # correlated-neuron merging
