@@ -182,33 +182,31 @@ jobs:
           GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
         run: |
           set -euo pipefail
-          fetched="${RUNNER_TEMP}/core-runlib.sh"
-          if ! gh api "repos/${CORE_REPO}/contents/scripts/runlib.sh?ref=${CORE_REF}" \
-            -H "Accept: application/vnd.github.raw" >"$fetched"; then
-            echo "Cannot fetch scripts/runlib.sh from ${CORE_REPO}@${CORE_REF}" >&2
-            exit 1
-          fi
-          # An error page or an empty body would otherwise be copied over the
-          # working script and only fail much later, somewhere else. The test is
-          # "a script bash can parse", not core's exact first line: core is free
-          # to change its shebang without hard-failing every PR here.
-          if [ ! -s "$fetched" ] || ! head -n 1 "$fetched" | grep -q '^#!' ||
-            ! bash -n "$fetched"; then
-            echo "Fetched ${CORE_REPO}@${CORE_REF} scripts/runlib.sh is not a bash script" >&2
-            exit 1
-          fi
-          if cmp -s "$fetched" scripts/runlib.sh; then
-            echo "scripts/runlib.sh already matches ${CORE_REPO}@${CORE_REF}"
-            exit 0
-          fi
-          echo "Refreshing scripts/runlib.sh from ${CORE_REPO}@${CORE_REF}"
-          cp "$fetched" scripts/runlib.sh
-          chmod +x scripts/runlib.sh
-          # The new bytes are gated *here*, where they arrive. A push made with
-          # the default GITHUB_TOKEN starts no new workflow run, so the
-          # `shell-checks` job of this run only ever saw the pre-refresh
-          # checkout — without this, a refreshed script could merge ungated.
-          shellcheck --severity=warning -s bash scripts/runlib.sh
+          # Stage the helper and its consumer together before changing either.
+          for helper in cargo-build-cleanup.sh runlib.sh; do
+            fetched="${RUNNER_TEMP}/core-${helper}"
+            if ! gh api "repos/${CORE_REPO}/contents/scripts/${helper}?ref=${CORE_REF}" \
+              -H "Accept: application/vnd.github.raw" >"$fetched"; then
+              echo "Cannot fetch scripts/${helper} from ${CORE_REPO}@${CORE_REF}" >&2
+              exit 1
+            fi
+            if [ ! -s "$fetched" ] || ! head -n 1 "$fetched" | grep -q '^#!' ||
+              ! bash -n "$fetched"; then
+              echo "Fetched ${CORE_REPO}@${CORE_REF} scripts/${helper} is not a bash script" >&2
+              exit 1
+            fi
+          done
+          for helper in cargo-build-cleanup.sh runlib.sh; do
+            fetched="${RUNNER_TEMP}/core-${helper}"
+            if cmp -s "$fetched" "scripts/${helper}"; then
+              echo "scripts/${helper} already matches ${CORE_REPO}@${CORE_REF}"
+            else
+              echo "Refreshing scripts/${helper} from ${CORE_REPO}@${CORE_REF}"
+              cp "$fetched" "scripts/${helper}"
+              chmod +x "scripts/${helper}"
+            fi
+            shellcheck --severity=warning -s bash "scripts/${helper}"
+          done
           ./scripts/test-runlib.sh </dev/null
 
       - name: Refresh scripts/family-pins.sh from NEAT-AI-core
@@ -310,7 +308,7 @@ jobs:
             changed=1
           fi
           refreshed=0
-          if ! git diff --quiet -- scripts/runlib.sh scripts/family-pins.sh; then
+          if ! git diff --quiet -- scripts/runlib.sh scripts/family-pins.sh scripts/cargo-build-cleanup.sh; then
             refreshed=1
           fi
           if [ "$changed" -eq 0 ] && [ "$refreshed" -eq 0 ]; then
@@ -319,7 +317,7 @@ jobs:
           fi
           git config user.name "github-actions[bot]"
           git config user.email "github-actions[bot]@users.noreply.github.com"
-          git add ockham/Cargo.toml Cargo.lock scripts/runlib.sh scripts/family-pins.sh
+          git add ockham/Cargo.toml Cargo.lock scripts/runlib.sh scripts/family-pins.sh scripts/cargo-build-cleanup.sh
           if [ "$bumped" -eq 1 ]; then
             subject="🪒 auto-increment crate version to ${now_version}"
           elif [ "$changed" -eq 1 ]; then
@@ -386,6 +384,9 @@ jobs:
 
       - name: Check the canonical scripts/runlib.sh contract
         run: ./scripts/test-runlib.sh
+
+      - name: Check owned Rust build cleanup
+        run: ./scripts/test-build-cleanup.sh
 
       - name: Check the CI step that refreshes scripts/runlib.sh
         run: ./scripts/test-runlib-refresh.sh
