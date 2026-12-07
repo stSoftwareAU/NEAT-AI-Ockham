@@ -260,38 +260,31 @@ pub fn collapse_identity(
         }
     }
 
-    let mut working = incumbent.clone();
-    working.memetic = None;
-    let before = StructureSnapshot::of(&working);
-
-    let mut bias_updates = Vec::new();
-    let mut bypasses = Vec::new();
-    for out in &outgoing {
-        {
-            let target = working
-                .neurons
-                .iter_mut()
-                .find(|n| n.uuid == out.to_uuid)
-                .ok_or_else(|| CollapseSkip::UnknownNeuron(out.to_uuid.clone()))?;
-            let before_bias = target.bias;
-            target.bias += bias_y * out.weight;
-            bias_updates.push((out.to_uuid.clone(), before_bias, target.bias));
-        }
-        for src in &incoming {
-            add_or_merge(
-                &mut working,
-                &src.from_uuid,
-                &out.to_uuid,
-                src.weight * out.weight,
-                &mut bypasses,
-            )?;
-        }
-    }
-
-    working.neurons.retain(|n| n.uuid != uuid);
-    working
-        .synapses
-        .retain(|s| s.from_uuid != uuid && s.to_uuid != uuid);
+    let before = StructureSnapshot::of(incumbent);
+    let collapsed =
+        neat_core::collapse_identity_target(incumbent, uuid).map_err(|error| match error {
+            neat_core::IdentityTargetError::TypedParallel {
+                from_uuid, to_uuid, ..
+            } => CollapseSkip::TypedSynapse {
+                from_uuid,
+                to_uuid,
+                synapse_type: "existing-typed".into(),
+            },
+            other => CollapseSkip::Invalid(other.to_string()),
+        })?;
+    let mut working = collapsed.creature;
+    let bias_updates = collapsed.bias_updates;
+    let bypasses = collapsed
+        .bypasses
+        .into_iter()
+        .map(|b| BypassedSynapse {
+            from_uuid: b.from_uuid,
+            to_uuid: b.to_uuid,
+            added_weight: b.added_weight,
+            weight_after: b.weight_after,
+            merged: b.merged,
+        })
+        .collect();
 
     core_cleanup(&mut working).map_err(CollapseSkip::Invalid)?;
     sort_synapses_canonically(&mut working);
@@ -316,55 +309,6 @@ pub fn collapse_identity(
         after,
         creature: working,
     })
-}
-
-fn add_or_merge(
-    working: &mut CreatureExport,
-    from_uuid: &str,
-    to_uuid: &str,
-    added: f64,
-    bypasses: &mut Vec<BypassedSynapse>,
-) -> Result<(), CollapseSkip> {
-    if let Some(existing) = working
-        .synapses
-        .iter_mut()
-        .find(|s| s.from_uuid == from_uuid && s.to_uuid == to_uuid && s.synapse_type.is_none())
-    {
-        existing.weight += added;
-        bypasses.push(BypassedSynapse {
-            from_uuid: from_uuid.to_string(),
-            to_uuid: to_uuid.to_string(),
-            added_weight: added,
-            weight_after: existing.weight,
-            merged: true,
-        });
-        return Ok(());
-    }
-    if working
-        .synapses
-        .iter()
-        .any(|s| s.from_uuid == from_uuid && s.to_uuid == to_uuid && s.synapse_type.is_some())
-    {
-        return Err(CollapseSkip::TypedSynapse {
-            from_uuid: from_uuid.to_string(),
-            to_uuid: to_uuid.to_string(),
-            synapse_type: "existing-typed".into(),
-        });
-    }
-    working.synapses.push(SynapseExport {
-        from_uuid: from_uuid.to_string(),
-        to_uuid: to_uuid.to_string(),
-        weight: added,
-        synapse_type: None,
-    });
-    bypasses.push(BypassedSynapse {
-        from_uuid: from_uuid.to_string(),
-        to_uuid: to_uuid.to_string(),
-        added_weight: added,
-        weight_after: added,
-        merged: false,
-    });
-    Ok(())
 }
 
 #[cfg(test)]
@@ -414,6 +358,55 @@ mod tests {
     fn outputs_1(creature: &CreatureExport, xs: &[f32]) -> Vec<f32> {
         let mut net = compile_creature(creature).unwrap();
         xs.iter().map(|&x| net.activate(&[x], 1)[0]).collect()
+    }
+
+    #[test]
+    fn target_collapse_preserves_parallel_cross_products_and_both_biases() {
+        let parent = creature(
+            2,
+            2,
+            vec![
+                neuron("hidden", "relay", 0.5, Some("IDENTITY")),
+                neuron("output", "output-0", 0.25, Some("IDENTITY")),
+                neuron("output", "output-1", -1.0, Some("IDENTITY")),
+            ],
+            vec![
+                synapse("input-0", "relay", 2.0),
+                synapse("input-1", "relay", -3.0),
+                synapse("input-0", "output-0", 5.0),
+                synapse("relay", "output-0", 4.0),
+                synapse("relay", "output-1", -2.0),
+            ],
+        );
+        let original = parent.clone();
+        let result = collapse_identity(&parent, "relay", CollapseOptions::default())
+            .unwrap()
+            .creature;
+        assert_eq!(parent, original);
+        assert!(result.neurons.iter().all(|n| n.uuid != "relay"));
+        // 0.25 + 0.5*4, and -1 + 0.5*(-2).
+        assert_eq!(
+            result.neurons.iter().map(|n| n.bias).collect::<Vec<_>>(),
+            vec![2.25, -2.0]
+        );
+        for (from, to, expected) in [
+            ("input-0", "output-0", 13.0),
+            ("input-1", "output-0", -12.0),
+            ("input-0", "output-1", -4.0),
+            ("input-1", "output-1", 6.0),
+        ] {
+            // Existing 5 + 2*4, then the other three incoming*outgoing products.
+            assert_eq!(
+                result
+                    .synapses
+                    .iter()
+                    .find(|s| s.from_uuid == from && s.to_uuid == to)
+                    .unwrap()
+                    .weight,
+                expected
+            );
+        }
+        assert_eq!(result.synapses.len(), 2 * 2);
     }
 
     #[test]
