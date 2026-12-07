@@ -55,9 +55,7 @@ use std::fmt;
 use neat_core::{CreatureExport, SynapseExport, parse_squash_name};
 use serde::Serialize;
 
-use crate::ablation::{
-    RemovedNeuron, StructureSnapshot, TransformClass, core_cleanup, remove_neuron,
-};
+use crate::ablation::{RemovedNeuron, StructureSnapshot, TransformClass, core_cleanup};
 use crate::blocked::BlockedReason;
 use crate::fixtures::sort_synapses_canonically;
 use crate::incumbent::validate_creature;
@@ -333,41 +331,33 @@ pub fn merge_correlated(
         }
     }
 
-    let mut working = incumbent.clone();
-    // Memetic state indexes neurons and synapses that are about to move
-    // (NEAT-AI-core rule 31), exactly as every other transform drops it.
-    working.memetic = None;
-    let before = StructureSnapshot::of(&working);
-
-    let mut bias_updates: Vec<(String, f64, f64)> = Vec::new();
-    let mut absorbed = Vec::new();
-    for out in &outgoing {
-        if relation.offset != 0.0 {
-            let target = working
-                .neurons
-                .iter_mut()
-                .find(|n| n.uuid == out.to_uuid)
-                .ok_or_else(|| MergeSkip::UnknownNeuron(out.to_uuid.clone()))?;
-            let bias_before = target.bias;
-            target.bias += relation.offset * out.weight;
-            bias_updates.push((out.to_uuid.clone(), bias_before, target.bias));
-        }
-        absorb(
-            &mut working,
-            survivor_uuid,
-            &out.to_uuid,
-            out.weight,
-            relation.scale,
-            &mut absorbed,
-        );
-    }
-
+    let before = StructureSnapshot::of(incumbent);
+    let merged = neat_core::merge_affine_target(
+        incumbent,
+        survivor_uuid,
+        removed_uuid,
+        relation.scale,
+        relation.offset,
+    )
+    .map_err(|error| MergeSkip::Invalid(error.to_string()))?;
+    let mut working = merged.creature;
+    let bias_updates = merged.bias_updates;
+    let absorbed = merged
+        .absorbed
+        .into_iter()
+        .map(|edge| AbsorbedSynapse {
+            to_uuid: edge.to_uuid,
+            removed_weight: edge.removed_weight,
+            added_weight: edge.added_weight,
+            weight_after: edge.weight_after,
+            merged: edge.merged,
+        })
+        .collect();
     let mut removed_neurons = vec![RemovedNeuron {
         uuid: removed_uuid.to_string(),
         neuron_type: "hidden".into(),
         reason: "merged",
     }];
-    remove_neuron(&mut working, removed_uuid);
     // Core's cleanup folds into weights, not target biases, so `bias_updates`
     // carries only the compensation above; the neurons it removes are recorded.
     removed_neurons.extend(core_cleanup(&mut working).map_err(MergeSkip::Invalid)?);
@@ -412,50 +402,6 @@ fn hidden_index(creature: &CreatureExport, uuid: &str) -> Result<usize, MergeSki
         });
     }
     Ok(index)
-}
-
-/// Add `removed_weight * scale` to the survivor's edge into `to_uuid`.
-///
-/// A parallel ordinary edge absorbs the weight; otherwise a new one is written.
-/// A typed parallel edge is impossible here — [`merge_correlated`] refuses the
-/// merge before anything is cloned.
-fn absorb(
-    working: &mut CreatureExport,
-    survivor_uuid: &str,
-    to_uuid: &str,
-    removed_weight: f64,
-    scale: f64,
-    absorbed: &mut Vec<AbsorbedSynapse>,
-) {
-    let added = removed_weight * scale;
-    if let Some(existing) = working
-        .synapses
-        .iter_mut()
-        .find(|s| s.from_uuid == survivor_uuid && s.to_uuid == to_uuid && s.synapse_type.is_none())
-    {
-        existing.weight += added;
-        absorbed.push(AbsorbedSynapse {
-            to_uuid: to_uuid.to_string(),
-            removed_weight,
-            added_weight: added,
-            weight_after: existing.weight,
-            merged: true,
-        });
-        return;
-    }
-    working.synapses.push(SynapseExport {
-        from_uuid: survivor_uuid.to_string(),
-        to_uuid: to_uuid.to_string(),
-        weight: added,
-        synapse_type: None,
-    });
-    absorbed.push(AbsorbedSynapse {
-        to_uuid: to_uuid.to_string(),
-        removed_weight,
-        added_weight: added,
-        weight_after: added,
-        merged: false,
-    });
 }
 
 #[cfg(test)]
@@ -504,6 +450,72 @@ mod tests {
 
     /// The acceptance criterion: an exactly duplicated linear neuron merges with
     /// no change to any output.
+    #[test]
+    fn affine_characterisation_preserves_sequential_rounding_reports_and_metadata() {
+        let mut parent = twin_creature("IDENTITY");
+        parent.neurons.last_mut().unwrap().bias = 9007199254740992.0;
+        parent
+            .synapses
+            .iter_mut()
+            .find(|s| s.from_uuid == "h_a" && s.to_uuid == "output-0")
+            .unwrap()
+            .weight = 9007199254740992.0;
+        let edge = parent
+            .synapses
+            .iter_mut()
+            .find(|s| s.from_uuid == "h_b" && s.to_uuid == "output-0")
+            .unwrap();
+        edge.weight = 1.0;
+        let mut last = edge.clone();
+        last.weight = -9007199254740992.0;
+        parent.synapses.push(last);
+        parent.memetic =
+            Some(serde_json::from_value(serde_json::json!({"biases":{},"weights":{}})).unwrap());
+        let saved = parent.clone();
+        let result = merge_correlated(
+            &parent,
+            "h_a",
+            "h_b",
+            LinearRelation {
+                scale: 1.0,
+                offset: 1.0,
+            },
+        )
+        .unwrap();
+        assert_eq!(parent, saved);
+        assert_eq!(
+            result.bias_updates,
+            vec![
+                ("output-0".into(), 9007199254740992.0, 9007199254740992.0),
+                ("output-0".into(), 9007199254740992.0, 0.0)
+            ]
+        );
+        assert_eq!(
+            result
+                .absorbed
+                .iter()
+                .map(|a| (a.removed_weight, a.added_weight, a.weight_after, a.merged))
+                .collect::<Vec<_>>(),
+            vec![
+                (1.0, 1.0, 9007199254740992.0, true),
+                (-9007199254740992.0, -9007199254740992.0, 0.0, true)
+            ]
+        );
+        assert!(result.creature.memetic.is_none());
+        assert_eq!(result.creature.semantic_version, saved.semantic_version);
+        assert_eq!(result.creature.forward_only, saved.forward_only);
+        for offset in [0.0, -0.0] {
+            let result = merge_correlated(
+                &twin_creature("IDENTITY"),
+                "h_a",
+                "h_b",
+                LinearRelation { scale: 1.0, offset },
+            )
+            .unwrap();
+            assert!(result.bias_updates.is_empty());
+        }
+    }
+
     #[test]
     fn an_exactly_duplicated_identity_neuron_merges_with_identical_outputs() {
         let incumbent = twin_creature("IDENTITY");
