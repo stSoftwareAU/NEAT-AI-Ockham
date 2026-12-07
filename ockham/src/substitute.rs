@@ -38,15 +38,12 @@
 
 use std::fmt;
 
-use neat_core::{CreatureExport, NeuronExport};
+use neat_core::CreatureExport;
 
 use crate::ablation::{RemovedNeuron, StructureSnapshot, core_cleanup};
 use crate::blocked::BlockedReason;
 use crate::fixtures::sort_synapses_canonically;
 use crate::incumbent::validate_creature;
-
-/// Neuron type of a substituted source, and of nothing else Ockham writes.
-const CONSTANT_TYPE: &str = "constant";
 
 /// Why a requested constant substitution was not emitted.
 #[derive(Debug, Clone, PartialEq)]
@@ -147,25 +144,9 @@ pub fn substitute_constant(
         return Err(SubstitutionSkip::NoOutgoing(uuid.to_string()));
     }
 
-    let mut working = incumbent.clone();
-    // Memetic state indexes neurons and synapses that are about to move
-    // (NEAT-AI-core rule 31), exactly as the ablation path drops it.
-    working.memetic = None;
-    let before = StructureSnapshot::of(&working);
-
-    let mut constant = working.neurons.remove(requested);
-    constant.neuron_type = CONSTANT_TYPE.into();
-    // Rule 15: a constant emits its bias, so it carries no squash — the squash
-    // that produced the mean is already inside the measured value.
-    constant.squash = None;
-    constant.bias = mean;
-    working.synapses.retain(|s| s.to_uuid != uuid);
-    // Rule 11: inside the computational slice every constant precedes every
-    // hidden neuron. Moving it to the head of that slice preserves the relative
-    // order of everything else, so every surviving synapse still runs forwards.
-    working
-        .neurons
-        .insert(constant_slot(&working.neurons), constant);
+    let before = StructureSnapshot::of(incumbent);
+    let mut working = neat_core::substitute_constant_target(incumbent, uuid, mean)
+        .map_err(|error| SubstitutionSkip::Invalid(error.to_string()))?;
 
     let removed_neurons = core_cleanup(&mut working).map_err(SubstitutionSkip::Invalid)?;
     sort_synapses_canonically(&mut working);
@@ -180,14 +161,6 @@ pub fn substitute_constant(
         after,
         creature: working,
     })
-}
-
-/// Where a new constant belongs: ahead of the first non-constant neuron.
-fn constant_slot(neurons: &[NeuronExport]) -> usize {
-    neurons
-        .iter()
-        .position(|n| n.neuron_type != CONSTANT_TYPE)
-        .unwrap_or(neurons.len())
 }
 
 #[cfg(test)]
@@ -246,6 +219,23 @@ mod tests {
     /// The point of the whole exercise: the substitution keeps the **edge**
     /// the prune removes, so a role-carrying neuron has a second candidate the
     /// scorer can weigh against losing its structure entirely.
+    #[test]
+    fn substitution_characterisation_keeps_metadata_and_drops_memetic() {
+        let mut parent = typed_if_fixture();
+        parent.memetic =
+            Some(serde_json::from_value(serde_json::json!({"biases":{},"weights":{}})).unwrap());
+        let saved = parent.clone();
+        let result = substitute_constant(&parent, "h_cond", 0.5).unwrap();
+        assert_eq!(parent, saved);
+        assert!(result.creature.memetic.is_none());
+        assert_eq!(result.creature.semantic_version, saved.semantic_version);
+        assert_eq!(result.creature.forward_only, saved.forward_only);
+        assert_eq!(
+            outputs(&result.creature, &[-1.0, 0.0, 1.0]),
+            vec![-1.0, 0.0, 1.0]
+        );
+    }
+
     #[test]
     fn a_typed_edge_the_prune_removes_can_substitute_a_constant_instead() {
         let incumbent = typed_if_fixture();

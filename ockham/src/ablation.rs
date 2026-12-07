@@ -300,14 +300,6 @@ pub(crate) fn core_cleanup(working: &mut CreatureExport) -> Result<Vec<RemovedNe
     Ok(records)
 }
 
-/// Remove `uuid` and every synapse incident to it.
-pub(crate) fn remove_neuron(working: &mut CreatureExport, uuid: &str) {
-    working.neurons.retain(|n| n.uuid != uuid);
-    working
-        .synapses
-        .retain(|s| s.from_uuid != uuid && s.to_uuid != uuid);
-}
-
 #[cfg(test)]
 mod tests {
     use super::*;
