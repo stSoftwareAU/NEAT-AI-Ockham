@@ -395,7 +395,10 @@ A ranked edge is treated differently at three points:
 - **Its own batch.** In the search loop a batch in progress stops before a ranked
   edge (`Sweep::fill_batch_ranked_alone`), so it gets its own screen and its own
   full-corpus cohort. In the coverage tail, where nothing is full-scored,
-  batches are filled as before.
+  nothing is ranked: its batches are filled and screened as before, and each
+  visit files its screen record. A replayed ranked edge is scored alone at the
+  strictly-higher floor and stays out of the combined replay plans, so an accept
+  below `--min-improvement` is cut again rather than filed as a failure.
 - **Screening.** The sample rejects it only when clearly worse: sampled Δ at or
   below `-margin`, where margin is the stage's reject margin, or
   `DEFAULT_SCREEN_REJECT_MARGIN` (`0.01`) on a stage with none (the fixed-rate

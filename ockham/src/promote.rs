@@ -1764,18 +1764,23 @@ mod tests {
         stats: &ActivationStats,
         visits: &[String],
     ) -> Vec<SweepCandidate> {
-        let mut sweep = Sweep::new(incumbent, 1);
-        sweep.prefer(visits);
-        let (batch, skips) = sweep.fill_batch(incumbent, stats, visits.len());
-        assert!(skips.is_empty(), "{skips:?}");
         visits
             .iter()
             .map(|v| {
-                batch
-                    .iter()
-                    .find(|c| &c.uuid == v)
-                    .unwrap_or_else(|| panic!("`{v}` was not proposed"))
-                    .clone()
+                // One sweep per visit: a ranked edge is a batch of one.
+                let mut sweep = Sweep::new(incumbent, 1);
+                sweep.prefer(std::slice::from_ref(v));
+                let (mut batch, skips) = sweep.fill_batch_ranked_alone(
+                    incumbent,
+                    stats,
+                    crate::signature::MergeIndex::empty(),
+                    1,
+                    &std::collections::HashSet::new(),
+                );
+                assert!(skips.is_empty(), "{skips:?}");
+                assert_eq!(batch.len(), 1, "`{v}` was not proposed");
+                assert_eq!(&batch[0].uuid, v);
+                batch.remove(0)
             })
             .collect()
     }

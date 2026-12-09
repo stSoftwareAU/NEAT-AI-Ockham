@@ -575,11 +575,18 @@ impl Sweep {
         while candidates.len() < size && !self.exhausted() {
             let permutation_index = self.next;
             let uuid = self.order[permutation_index].clone();
-            let ranked = parse_synapse_key(&uuid).and_then(|(from, to)| {
-                edges
-                    .get_or_insert_with(|| RankedEdges::new(incumbent, stats))
-                    .product(from, to)
-            });
+            // Only a search-loop fill ranks anything: the coverage tail files
+            // screen records and full-scores nothing, so every visit there keeps
+            // the ordinary screen and the batches are filled as they always were.
+            let ranked = if ranked_alone {
+                parse_synapse_key(&uuid).and_then(|(from, to)| {
+                    edges
+                        .get_or_insert_with(|| RankedEdges::new(incumbent, stats))
+                        .product(from, to)
+                })
+            } else {
+                None
+            };
             let alone = ranked_alone && ranked.is_some() && !avoid.contains(&uuid);
             if alone && !candidates.is_empty() {
                 // It heads the next batch, so the visit is not consumed.
@@ -2805,13 +2812,33 @@ mod tests {
         let (creature, stats) = ranked_creature();
         let edge = synapse_key("h1", "d");
         let order = vec![edge.clone(), "h2".to_string(), synapse_key("input-0", "h1")];
+        let avoid = HashSet::new();
+        let mut sweep = walk(&creature, &order);
+        let (first, skips) =
+            sweep.fill_batch_ranked_alone(&creature, &stats, MergeIndex::empty(), 8, &avoid);
+        assert!(skips.is_empty(), "{skips:?}");
+        assert_eq!(first.len(), 1);
+        assert_eq!(first[0].uuid, edge);
+        assert_eq!(first[0].range_product, Some(0.5));
+        let (rest, skips) =
+            sweep.fill_batch_ranked_alone(&creature, &stats, MergeIndex::empty(), 8, &avoid);
+        assert!(skips.is_empty(), "{skips:?}");
+        // `h1` has a fan of one, so its input edge is not ranked.
+        assert_eq!(rest.len(), 2);
+        assert!(rest.iter().all(|c| c.range_product.is_none()), "{rest:?}");
+    }
+
+    /// The coverage tail's fill (Issue #308): it full-scores nothing, so it
+    /// ranks nothing and batches exactly as it did before ranking existed.
+    #[test]
+    fn the_plain_fill_tags_no_candidate_as_a_ranked_edge() {
+        let (creature, stats) = ranked_creature();
+        let edge = synapse_key("h1", "d");
+        let order = vec![edge.clone(), "h2".to_string(), synapse_key("input-0", "h1")];
         let (batch, skips) = walk(&creature, &order).fill_batch(&creature, &stats, 8);
         assert!(skips.is_empty(), "{skips:?}");
-        let product = |uuid: &str| batch.iter().find(|c| c.uuid == uuid).unwrap().range_product;
-        assert_eq!(product(&edge), Some(0.5));
-        assert_eq!(product("h2"), None);
-        // `h1` has a fan of one, so its input edge is not ranked.
-        assert_eq!(product(&synapse_key("input-0", "h1")), None);
+        assert_eq!(batch.len(), 3, "the edge is batched with the rest");
+        assert!(batch.iter().all(|c| c.range_product.is_none()), "{batch:?}");
     }
 
     #[test]
@@ -2901,7 +2928,13 @@ mod tests {
     fn screen_at(gap: f64, ranked: bool) -> ScreenOutcome {
         let (creature, stats) = ranked_creature();
         let order = vec![synapse_key("h1", "d")];
-        let (mut batch, _) = walk(&creature, &order).fill_batch(&creature, &stats, 1);
+        let (mut batch, _) = walk(&creature, &order).fill_batch_ranked_alone(
+            &creature,
+            &stats,
+            MergeIndex::empty(),
+            1,
+            &HashSet::new(),
+        );
         if !ranked {
             batch[0].range_product = None;
         }

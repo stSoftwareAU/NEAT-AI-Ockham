@@ -24,7 +24,8 @@ pair keeps the shuffle. Closes #308.
 - There is one owner of the rule: `ordering::RankedEdges::product`, built once per walk in O(E + N). `ranked_edge_product` is its one-off wrapper. `synapse_order`, `Sweep::fill` and the bundle filter in `promote::evaluate_full` all read it. Source ranges come from `stats::SourceRanges::get` (max − min of a measured hidden neuron or input, `0` for a constant).
 - "Smooth" means the squash parses, is not an aggregate, and is not one of Step, Bipolar, StdInverse, Exponential, LogSigmoid or Tan. That list repeats NEAT-AI-core's `SquashType::is_discontinuous`, which is `pub(crate)` at the pinned v0.31.8, so Ockham cannot call it. The copy is marked in `has_smooth_squash`.
 - "Clearly worse" reuses the ladder's existing margin. On a stage whose reject margin is above zero, the sample rejects a ranked edge only at a sampled Δ ≤ −margin. A stage with no margin, such as the fixed-rate single-stage control, uses `DEFAULT_SCREEN_REJECT_MARGIN` (0.01). A laxer `--screen-threshold` still applies.
-- In the coverage tail nothing is full-scored, so batches are filled exactly as before. Group proposals are skipped for a batch that holds a ranked edge, so nothing joins its cohort. Replayed candidates carry `range_product: None` and are judged by the existing rules.
+- In the coverage tail nothing is full-scored, so the tail ranks nothing: `Sweep::fill` computes `range_product` only for `fill_batch_ranked_alone`, so every tail visit is batched and screened as it was before this change and files its screen record. Group proposals are skipped for a batch that holds a ranked edge, so nothing joins its cohort.
+- Replay rebuilds a known win with the product `RankedEdges::product` returns on the incumbent. A replayed ranked edge is scored alone as an individual at the strictly-higher floor, up to `REPLAY_PROBE_LIMIT` per pass, and is kept out of the combined replay plans and the individual probe, which only take the unranked wins. So an edge accepted on a gain below `--min-improvement` is cut again instead of being filed `Rejected` (and suppressed by `known_failures` for seven days).
 
 ### Undiscoverable Facts
 
@@ -33,7 +34,7 @@ pair keeps the shuffle. Closes #308.
 
 ## Evidence
 
-This is a backend/CLI change, so there is no UI or screenshot. `./quality.sh` passed on the final head: fmt, clippy `-D warnings`, the lib tests (822 passed), the integration and example tests, rustdoc `-D warnings`, and the deny and audit stages.
+This is a backend/CLI change, so there is no UI or screenshot. `./quality.sh` passed on the final head: fmt, clippy `-D warnings`, the lib tests (826 passed), the integration and example tests, rustdoc `-D warnings`, and the deny and audit stages.
 
 ```mermaid
 flowchart LR
@@ -81,13 +82,19 @@ New tests:
   - `a_ranked_edge_at_no_gain_or_a_loss_is_not_accepted`
   - `winners_that_are_all_ranked_edges_build_no_bundle_even_with_a_pool`
   - `a_ranked_edge_in_a_mixed_cohort_is_in_no_bundle`
-- `ockham/src/run.rs`: `a_ranked_edge_is_accepted_on_a_gain_below_min_improvement`. This test goes end to end through `establish_run` with the default `--min-improvement` of 1e-6 and a full gain of 1e-8, and checks that the edge is gone from `best.json`.
+- `ockham/src/sweep.rs` (added with the tail change): `the_plain_fill_tags_no_candidate_as_a_ranked_edge`. `a_candidate_carries_the_range_product_only_for_a_ranked_edge` and the `screen_at` helper now use `fill_batch_ranked_alone`, because the plain fill no longer tags anything. In `promote.rs` the `built` test helper does the same, one visit per sweep.
+- `ockham/src/run.rs`
+  - `a_ranked_edge_is_accepted_on_a_gain_below_min_improvement`. This test goes end to end through `establish_run` with the default `--min-improvement` of 1e-6 and a full gain of 1e-8, and checks that the edge is gone from `best.json`.
+  - `a_replayed_ranked_edge_is_cut_again_not_filed_as_rejected`: seeds an `Accepted` ranked-edge record with `full_delta` 1e-8, runs the replay at the default `--min-improvement`, and asserts the edge is cut again and no `Rejected` record is filed. Checked to fail when the replay candidate carries `range_product: None`.
+  - `replayed_ranked_edges_are_scored_alone_not_in_a_combined_plan`: two seeded ranked-edge accepts give a cohort of 2 individuals and 0 bundles. Checked to fail when the replay plans are built over every applied win.
+  - `the_coverage_tail_screens_ranked_edges_like_any_other_visit`: the original fixture, with weight 1.0 into `output-0` (so those edges rank), on the coverage-tail path of `a_replay_accept_still_spends_the_rest_of_the_budget_on_coverage`. It asserts the tail files a record for 6 distinct visits, including an edge into `output-0`. Checked to fail when the tail tags ranked edges.
 
 Existing tests whose fixtures were edited (no assertion changed):
 
 - About 17 `run.rs` tests assert multi-candidate batches. On their fixtures an edge into `output-0` is now ranked, and a ranked edge is a batch of one, so those tests would have broken.
 - To keep them on the ordinary batching path, their edges into `output-0` were moved into the lost band (`RANKED_EDGE_LOST_BAND.0`). That was done in `hidden_creature_with`, in `fan_in_paths`, and through the test helper `without_ranked_edges` for the two `wide_creature` tests.
 - What those tests asserted still holds. The ranked path is covered by the new tests above.
+- The coverage-tail tests (`a_replay_accept_still_spends_the_rest_of_the_budget_on_coverage`, `the_coverage_tail_screens_the_unchecked_neuron_first`, `the_coverage_tail_leaves_its_sampled_winners_unchecked`) do not use the batch-of-one fill, so they would not have needed the edit once the tail stopped ranking. They stay on the shared fixture; the same tail path on a creature that does have ranked edges is pinned by `the_coverage_tail_screens_ranked_edges_like_any_other_visit`. Replay over a ranked edge is pinned by the two replay tests above.
 
 Other test edits:
 
@@ -96,7 +103,7 @@ Other test edits:
 
 Results:
 
-- `./quality.sh < /dev/null` on the final head exited 0 ("All quality checks passed!"). The lib result line read `822 passed; 0 failed`.
+- `./quality.sh < /dev/null` on the final head exited 0 ("All quality checks passed!"). The lib result line read `826 passed; 0 failed`.
 - These tests were written alongside the implementation. None was observed failing against the base branch first.
 
 ## Not done / remaining risk
