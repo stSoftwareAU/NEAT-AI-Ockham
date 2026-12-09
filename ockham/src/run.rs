@@ -4888,13 +4888,18 @@ mod tests {
         let store = screens_store(&learnings_dir, &train);
         seed_screens(&store, &[("h_a", 10), ("h_b", 20)]);
 
-        let cfg = unchecked_first_cfg(
+        let mut cfg = unchecked_first_cfg(
             creature,
             train.clone(),
             tmp.path().join("out"),
             learnings_dir,
             None,
         );
+        // Issue #316: a two-visit batch now takes one strategy slot and one age
+        // slot, so h_c is no longer guaranteed a place in it. A batch that spans
+        // the whole unchecked block (10 visits) keeps the claim: every unchecked
+        // visit, h_c included, is screened before h_a or h_b are revisited.
+        cfg.candidates = 10;
         assert!(cfg.unchecked_first_enabled(), "--learnings-dir turns it on");
         establish_run(&cfg, &ScriptedScorer::ok(0.50, 0.50)).unwrap();
 
@@ -5506,7 +5511,9 @@ mod tests {
                 .iter()
                 .filter(|v| crate::sweep::parse_synapse_key(v).is_none())
                 .collect::<Vec<_>>(),
-            vec!["h_b", "h_c"],
+            // Issue #316: the tail's two batches alternate the strategy and age
+            // streams, so the neurons reached moved from h_b, h_c.
+            vec!["h_c", "h_e"],
             "the tail advances neuron coverage too: {screened:?}"
         );
         assert_eq!(run.newly_screened, 6);
@@ -6163,9 +6170,19 @@ mod tests {
         let old = &epochs[&corpus_identity(&train)];
         let new = &epochs[&corpus_identity(&extended)];
         assert_eq!(old.len(), 2, "the previous epoch's records are still there");
-        assert_eq!(
-            old, new,
-            "the neurons the old epoch checked are eligible again: {epochs:?}"
+        // Issue #316: the new epoch walks the same explicit-seed order, so its
+        // first (strategy-stream) visit is one the old epoch checked, which
+        // shows old-epoch records do not suppress it; the second slot now goes
+        // to the age stream, so it is a visit the old epoch never reached.
+        // Before, both visits were exactly the old pair.
+        assert_eq!(new.len(), 2, "{epochs:?}");
+        assert!(
+            old.iter().any(|v| new.contains(v)),
+            "a visit the old epoch checked is eligible again: {epochs:?}"
+        );
+        assert!(
+            new.iter().any(|v| !old.contains(v)),
+            "the age stream reaches a visit the old epoch never checked: {epochs:?}"
         );
 
         // The artefact names the epoch its figures belong to, so `100%` can be
@@ -6348,10 +6365,13 @@ mod tests {
                     neurons: 0,
                     synapses: 0,
                 },
+                // Issue #316: which two visits the first batch reaches moved
+                // with the alternating streams (it was one neuron and one
+                // edge); the total of two prior-epoch revisits is unchanged.
                 prior_epoch_revisits: crate::coverage::VisitCounts {
                     total: 2,
-                    neurons: 1,
-                    synapses: 1,
+                    neurons: 0,
+                    synapses: 2,
                 },
                 current_epoch_revisits: crate::coverage::VisitCounts {
                     total: 0,
@@ -7794,6 +7814,20 @@ mod tests {
 
     /// Two batches over parallel hidden neurons, one accept per batch.
     fn carried_winner_run(tmp: &std::path::Path) -> (OckhamConfig, BaselineRun) {
+        carried_winner_run_with(tmp, false)
+    }
+
+    /// [`carried_winner_run`], optionally with a learnings store.
+    ///
+    /// Since Issue #316 a restart keeps the seed, so without a screen store the
+    /// confirmed winner the accept left behind is the first survivor of the new
+    /// walk and batch two simply re-proposes it. With a store, batch one's
+    /// screen records put it in the screened block and batch two cannot reach it
+    /// except through the carried pool.
+    fn carried_winner_run_with(
+        tmp: &std::path::Path,
+        with_store: bool,
+    ) -> (OckhamConfig, BaselineRun) {
         // `TANH` relays: the tests below count cuts per bundle, so one accept
         // must remove one neuron rather than splice every relay away.
         let (creature, train) =
@@ -7807,6 +7841,8 @@ mod tests {
             seed: Some(1),
             candidates: 2,
             screen_sample_rate: None,
+            learnings_dir: with_store.then(|| tmp.join("learnings")),
+            learnings_host: with_store.then(|| "t".to_string()),
             ..test_defaults()
         };
         let scorer = ScriptedScorer {
@@ -7821,7 +7857,7 @@ mod tests {
     #[test]
     fn a_confirmed_winner_from_batch_one_joins_batch_twos_bundles() {
         let tmp = tempfile::tempdir().unwrap();
-        let (cfg, run) = carried_winner_run(tmp.path());
+        let (cfg, run) = carried_winner_run_with(tmp.path(), true);
         assert!(run.accepts >= 1, "accepts={}", run.accepts);
 
         // A batch of `candidates` winners emits exactly **one** bundle plan of
@@ -9840,5 +9876,373 @@ mod tests {
             Measurement::Measured,
         );
         swept.assert_nothing_blocked("identity_creature");
+    }
+
+    // ---- Issue #316: one corpus, one exploration order ---------------------
+
+    /// A second training corpus whose records differ from `hidden_paths`'.
+    fn other_corpus(tmp: &std::path::Path) -> std::path::PathBuf {
+        let train = tmp.join("train-other");
+        std::fs::create_dir(&train).unwrap();
+        write_bin_file(
+            &train.join("0.bin"),
+            &[(vec![5.0f32], vec![5.0f32]), (vec![6.0], vec![6.0])],
+        )
+        .unwrap();
+        train
+    }
+
+    /// `(seed, permutation_identity)` the journal's start record names.
+    fn start_order(out: &std::path::Path) -> (u64, String) {
+        let start = journal_records(out, "start");
+        assert_eq!(start.len(), 1, "{start:?}");
+        (
+            start[0]["seed"].as_u64().expect("start seed"),
+            start[0]["permutation_identity"]
+                .as_str()
+                .expect("start permutation identity")
+                .to_string(),
+        )
+    }
+
+    fn order_cfg(
+        creature: &std::path::Path,
+        train: &std::path::Path,
+        out: std::path::PathBuf,
+        seed: Option<u64>,
+    ) -> OckhamConfig {
+        OckhamConfig {
+            creature: creature.to_path_buf(),
+            training_data: train.to_path_buf(),
+            output_dir: out,
+            timeout: Duration::from_secs(30),
+            max_experiments: Some(1),
+            seed,
+            candidates: 2,
+            ..test_defaults()
+        }
+    }
+
+    fn corpus_identity_of(train: &std::path::Path) -> String {
+        crate::corpus::corpus_info(train, &TrainingDataConfig::new(1, 1))
+            .unwrap()
+            .identity
+    }
+
+    #[test]
+    fn independent_runs_over_one_corpus_walk_the_same_order() {
+        let tmp = tempfile::tempdir().unwrap();
+        let (creature, train) = hidden_paths(tmp.path(), &["h_a", "h_b", "h_c", "h_d", "h_e"]);
+        let a = order_cfg(&creature, &train, tmp.path().join("out-a"), None);
+        let b = order_cfg(&creature, &train, tmp.path().join("out-b"), None);
+        establish_run(&a, &ScriptedScorer::ok(0.50, 0.50)).unwrap();
+        establish_run(&b, &ScriptedScorer::ok(0.50, 0.50)).unwrap();
+        let (seed_a, identity_a) = start_order(&a.output_dir);
+        let (seed_b, identity_b) = start_order(&b.output_dir);
+        assert_eq!(seed_a, seed_b, "no per-run random seed");
+        assert_eq!(identity_a, identity_b);
+        assert_eq!(
+            seed_a,
+            crate::ordering::exploration_seed(&corpus_identity_of(&train)),
+            "the default seed is the corpus-derived one"
+        );
+    }
+
+    #[test]
+    fn a_changed_corpus_scrambles_the_order() {
+        let tmp = tempfile::tempdir().unwrap();
+        let (creature, train) = hidden_paths(tmp.path(), &["h_a", "h_b", "h_c", "h_d", "h_e"]);
+        let other = other_corpus(tmp.path());
+        let a = order_cfg(&creature, &train, tmp.path().join("out-a"), None);
+        let b = order_cfg(&creature, &other, tmp.path().join("out-b"), None);
+        establish_run(&a, &ScriptedScorer::ok(0.50, 0.50)).unwrap();
+        establish_run(&b, &ScriptedScorer::ok(0.50, 0.50)).unwrap();
+        let (seed_a, identity_a) = start_order(&a.output_dir);
+        let (seed_b, identity_b) = start_order(&b.output_dir);
+        assert_ne!(seed_a, seed_b);
+        assert_ne!(identity_a, identity_b);
+    }
+
+    #[test]
+    fn an_explicit_seed_replays_a_recorded_order() {
+        let tmp = tempfile::tempdir().unwrap();
+        let (creature, train) = hidden_paths(tmp.path(), &["h_a", "h_b", "h_c", "h_d", "h_e"]);
+        let derived = order_cfg(&creature, &train, tmp.path().join("out-a"), None);
+        let recorded = establish_run(&derived, &ScriptedScorer::ok(0.50, 0.50)).unwrap();
+        let (seed_a, identity_a) = start_order(&derived.output_dir);
+        assert_eq!(recorded.seed, seed_a);
+
+        let replay = order_cfg(&creature, &train, tmp.path().join("out-b"), Some(seed_a));
+        establish_run(&replay, &ScriptedScorer::ok(0.50, 0.50)).unwrap();
+        assert_eq!(start_order(&replay.output_dir), (seed_a, identity_a));
+
+        let one = order_cfg(&creature, &train, tmp.path().join("out-c"), Some(42));
+        let two = order_cfg(&creature, &train, tmp.path().join("out-d"), Some(42));
+        establish_run(&one, &ScriptedScorer::ok(0.50, 0.50)).unwrap();
+        establish_run(&two, &ScriptedScorer::ok(0.50, 0.50)).unwrap();
+        assert_eq!(start_order(&one.output_dir), start_order(&two.output_dir));
+        assert_eq!(start_order(&one.output_dir).0, 42, "--seed still overrides");
+    }
+
+    #[test]
+    fn old_epoch_coverage_neither_suppresses_nor_counts_as_current() {
+        let tmp = tempfile::tempdir().unwrap();
+        let uuids = ["h_a", "h_b", "h_c", "h_d"];
+        let (creature, train) = hidden_paths(tmp.path(), &uuids);
+        let learnings_dir = tmp.path().join("learnings");
+        let store = screens_store(&learnings_dir, &train);
+        for visit in crate::sweep::present_visits(&hidden_creature(&uuids)) {
+            store
+                .append_screen(&Screened {
+                    blocked_reason: Default::default(),
+                    version: crate::learnings::SCREENS_FORMAT_VERSION,
+                    uuid: visit,
+                    kind: "identity".into(),
+                    outcome: ScreenOutcomeKind::Loser,
+                    unix_secs: 10,
+                    host: "t".into(),
+                    corpus_identity: Some("an-older-corpus".into()),
+                })
+                .unwrap();
+        }
+        let cfg = OckhamConfig {
+            learnings_dir: Some(learnings_dir),
+            learnings_host: Some("t".into()),
+            ..order_cfg(&creature, &train, tmp.path().join("out"), None)
+        };
+        let run = establish_run(&cfg, &losing_scorer()).unwrap();
+        assert_eq!(run.accepts, 0);
+        assert!(
+            run.newly_screened > 0,
+            "old-epoch coverage must not suppress a visit: {}",
+            run.newly_screened
+        );
+        let filed: Vec<Screened> = store
+            .load_screens()
+            .unwrap()
+            .into_iter()
+            .filter(|s| s.unix_secs > 10)
+            .collect();
+        assert!(!filed.is_empty());
+        assert!(
+            filed
+                .iter()
+                .all(|s| s.corpus_identity.as_deref() == Some(store.corpus_identity())),
+            "the run files current-epoch records: {filed:?}"
+        );
+    }
+
+    #[test]
+    fn corrupt_screen_history_is_nonfatal_and_keeps_the_corpus_order() {
+        let tmp = tempfile::tempdir().unwrap();
+        let (creature, train) = hidden_paths(tmp.path(), &["h_a", "h_b", "h_c"]);
+        let learnings_dir = tmp.path().join("learnings");
+        let store = screens_store(&learnings_dir, &train);
+        std::fs::create_dir_all(store.screens_dir()).unwrap();
+        std::fs::write(store.screens_host_path(), "{this is not json\n").unwrap();
+        let cfg = OckhamConfig {
+            learnings_dir: Some(learnings_dir),
+            learnings_host: Some("t".into()),
+            ..order_cfg(&creature, &train, tmp.path().join("out"), None)
+        };
+        establish_run(&cfg, &ScriptedScorer::ok(0.50, 0.50))
+            .expect("unreadable screen history must never stop the run");
+        assert_eq!(
+            start_order(&cfg.output_dir).0,
+            crate::ordering::exploration_seed(&corpus_identity_of(&train)),
+            "with no readable history the order is the corpus-seeded one"
+        );
+    }
+
+    #[test]
+    fn replay_yields_a_sweep_batch_between_ranked_edge_passes() {
+        let tmp = tempfile::tempdir().unwrap();
+        let (creature, train) = ranked_fan_paths(tmp.path());
+        let learnings_dir = tmp.path().join("learnings");
+        let store = screens_store(&learnings_dir, &train);
+        for (i, from) in ["h1", "h2", "h3"].into_iter().enumerate() {
+            store
+                .append(&crate::learnings::Learning {
+                    version: crate::learnings::LEARNINGS_FORMAT_VERSION,
+                    uuid: crate::sweep::synapse_key(from, "d"),
+                    kind: "synapse".into(),
+                    outcome: Outcome::Accepted,
+                    unix_secs: 10 + i as u64,
+                    host: "t".into(),
+                    full_delta: Some(1e-8),
+                    group: None,
+                })
+                .unwrap();
+        }
+        let cfg = OckhamConfig {
+            creature,
+            training_data: train,
+            output_dir: tmp.path().join("out"),
+            timeout: Duration::from_secs(30),
+            max_experiments: Some(8),
+            seed: Some(1),
+            candidates: 2,
+            learnings_dir: Some(learnings_dir),
+            learnings_host: Some("t".into()),
+            ..test_defaults()
+        };
+        establish_run(&cfg, &losing_scorer()).unwrap();
+        let text = std::fs::read_to_string(cfg.output_dir.join("experiments.jsonl")).unwrap();
+        let kinds: Vec<String> = text
+            .lines()
+            .map(|l| {
+                serde_json::from_str::<serde_json::Value>(l).unwrap()["record"]
+                    .as_str()
+                    .unwrap()
+                    .to_string()
+            })
+            .filter(|k| k == "batch" || k == "full")
+            .collect();
+        let second_full = kinds
+            .iter()
+            .enumerate()
+            .filter(|(_, k)| *k == "full")
+            .nth(1)
+            .map(|(i, _)| i)
+            .expect("at least two replay passes ran");
+        assert!(
+            kinds[..second_full].iter().any(|k| k == "batch"),
+            "a sweep batch must run between replay passes: {kinds:?}"
+        );
+    }
+
+    /// Issue #316: the walk over a run of short epochs. Each epoch is a new
+    /// corpus (a new seed) and a fresh sweep over the same creature with a
+    /// small visit budget, as the fleet runs it.
+    #[test]
+    fn repeated_short_epochs_advance_both_visit_kinds_and_beat_no_history() {
+        use crate::fixtures::{creature, neuron, synapse};
+        // Twenty sources feed one smooth destination `dest` (fan 20, weight
+        // 0.5): every edge into it ranks (#308). Eight more neurons sit on
+        // fan-1 paths whose edges stay unranked.
+        let mut neurons = Vec::new();
+        let mut synapses = Vec::new();
+        for i in 0..20 {
+            let id = format!("s{i:02}");
+            neurons.push(neuron("hidden", &id, 0.0, Some("TANH")));
+            synapses.push(synapse("input-0", &id, 1.0));
+            synapses.push(synapse(&id, "dest", 0.5));
+        }
+        neurons.push(neuron("hidden", "dest", 0.0, Some("TANH")));
+        synapses.push(synapse("dest", "output-0", 1.0));
+        for i in 0..8 {
+            let id = format!("u{i:02}");
+            neurons.push(neuron("hidden", &id, 0.0, Some("TANH")));
+            synapses.push(synapse("input-0", &id, 1.0));
+            // Inside the band that already lost, so unranked.
+            synapses.push(synapse(&id, "output-0", 2e-6));
+        }
+        neurons.push(neuron("output", "output-0", 0.0, Some("IDENTITY")));
+        let creature = creature(1, 1, neurons, synapses);
+        let mut stats = stats_of(&creature);
+        for (i, n) in stats.neurons.iter_mut().enumerate() {
+            n.min = -(i as f64 + 1.0);
+            n.max = i as f64 + 1.0;
+        }
+        let edges = crate::ordering::RankedEdges::new(&creature, &stats);
+        let is_ranked = |visit: &str| {
+            crate::sweep::parse_synapse_key(visit)
+                .is_some_and(|(from, to)| edges.product(from, to).is_some())
+        };
+        let hidden = |visit: &str| crate::sweep::parse_synapse_key(visit).is_none();
+
+        let wins = ["s03", "s11", "u02"];
+        let prior_records: Vec<HistoricalLearning> = wins
+            .iter()
+            .map(|uuid| HistoricalLearning {
+                corpus_identity: "corpus-old".into(),
+                learning: crate::learnings::Learning {
+                    version: crate::learnings::LEARNINGS_FORMAT_VERSION,
+                    uuid: (*uuid).into(),
+                    kind: "ablation".into(),
+                    outcome: Outcome::Accepted,
+                    unix_secs: 5,
+                    host: "t".into(),
+                    full_delta: Some(0.1),
+                    group: None,
+                },
+            })
+            .collect();
+
+        const EPOCHS: u64 = 6;
+        const BUDGET: usize = 8;
+        let walk = |remember: bool| -> (Vec<usize>, HashSet<String>) {
+            let mut last_seen: HashMap<String, u64> = HashMap::new();
+            let mut union: HashSet<String> = HashSet::new();
+            let mut growth = Vec::new();
+            for e in 0..EPOCHS {
+                let identity = format!("corpus-{e}");
+                let seed = crate::ordering::exploration_seed(&identity);
+                let prior = PriorHint {
+                    enabled: true,
+                    records: &prior_records,
+                    corpus_identity: &identity,
+                    min_improvement: 1e-6,
+                };
+                let sweep = fresh_sweep(
+                    &creature,
+                    &stats,
+                    seed,
+                    crate::ordering::OrderingConfig::default(),
+                    true,
+                    &[],
+                    &prior,
+                    &last_seen,
+                );
+                assert_eq!(sweep.old_corpus_first, wins.len());
+                let before = union.len();
+                for visit in sweep.order.iter().take(BUDGET) {
+                    last_seen.insert(visit.clone(), e + 1);
+                    union.insert(visit.clone());
+                }
+                growth.push(union.len() - before);
+                if !remember {
+                    last_seen.clear();
+                }
+            }
+            (growth, union)
+        };
+        let (growth, with_history) = walk(true);
+        let (_, without_history) = walk(false);
+
+        let kinds = |set: &HashSet<String>| {
+            let ranked = set.iter().filter(|v| is_ranked(v)).count();
+            let unranked = set.iter().filter(|v| !hidden(v) && !is_ranked(v)).count();
+            let neurons = set.iter().filter(|v| hidden(v)).count();
+            (neurons, ranked, unranked)
+        };
+        eprintln!(
+            "epochs={EPOCHS} budget={BUDGET}: with history unique={} (neurons, ranked, unranked)={:?} growth={growth:?}; \
+             without history unique={} (neurons, ranked, unranked)={:?}",
+            with_history.len(),
+            kinds(&with_history),
+            without_history.len(),
+            kinds(&without_history),
+        );
+        assert!(
+            growth.iter().all(|g| *g > 0),
+            "the union must grow every epoch: {growth:?}"
+        );
+        let (neurons, ranked, unranked) = kinds(&with_history);
+        assert!(
+            with_history
+                .iter()
+                .any(|v| hidden(v) && !wins.contains(&v.as_str())),
+            "neurons beyond the prior wins are reached: {with_history:?}"
+        );
+        assert!(neurons > wins.len());
+        assert!(ranked >= 1, "a ranked synapse is reached");
+        assert!(unranked >= 1, "an unranked synapse is reached");
+        assert!(
+            with_history.len() > without_history.len(),
+            "history must beat none: {} vs {}",
+            with_history.len(),
+            without_history.len()
+        );
     }
 }
