@@ -2657,6 +2657,7 @@ fn restart_after_accept(
 /// restart never reorders the survivors; in-run coverage still advances because
 /// `screens` grows and block B holds what was screened. `last_seen` is the
 /// lifetime screen time per visit, scheduling evidence for the age stream only.
+#[allow(clippy::too_many_arguments)]
 fn fresh_sweep(
     creature: &CreatureExport,
     activation: &ActivationStats,

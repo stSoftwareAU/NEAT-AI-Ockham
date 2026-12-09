@@ -39,8 +39,8 @@ The current Rust implementation includes:
   tally all account for it;
 - corpus-seeded, hash-keyed sweeps over every visit — hidden neurons and
   synapses alike; the seed is derived from the training corpus unless `--seed`
-  is given, and a visit's place in the order depends only on the seed and its
-  own key;
+  is given, and the exploration order of each visit depends only on the seed
+  and its own key;
 - default batches of 100 candidates screened on a 5% scorer sample;
 - full-corpus scoring of every sampled winner plus grouped pruning bundles —
   combination plans built over **every** winner, not one nested prefix chain;
@@ -1781,8 +1781,8 @@ flowchart LR
     S -->|yes| B["block B — recycled,<br/>oldest screened first"]
     A --> P["priority stream<br/>strategy order, old-corpus wins first"]
     A --> G["age stream<br/>never visited, then longest since screened"]
-    P -->|odd slots| M["block A order<br/>alternating, duplicates skipped"]
-    G -->|even slots| M
+    P -->|"slots 1, 3, 5, …"| M["block A order<br/>alternating, duplicates skipped"]
+    G -->|"slots 2, 4, 6, …"| M
     M --> V["visitation order"]
     B --> V
 ```
@@ -1806,11 +1806,16 @@ passing a recorded seed back as `--seed` replays the order.
 The random control order of hidden neurons and the unranked synapse visits are
 not shuffled. Each visit is ordered by `explore_key(seed, visit key)` — SHA-256
 over a domain tag, the seed and the visit's own key (hidden UUID or synapse
-visit key), ties by key. The relative order of surviving visits therefore does
-not depend on how the creature file enumerates neurons or synapses, on process,
-host or restart, or on unrelated topology edits: adding or removing another
-visit cannot move them. The ranked synapse prefix (#308) is unchanged, as is the
-neuron/synapse interleave (an even rate from the counts, phase from the seed).
+visit key), ties by key. The whole walk therefore does not depend on how the
+creature file enumerates neurons or synapses, or on process, host or restart.
+Within each explore-key-ordered list — the random control order of hidden
+neurons, the unranked synapse visits, and the age stream's ties — adding or
+removing another visit cannot move the survivors either. Where the walk mixes
+lists (the neuron/synapse interleave, the ranked prefix, the alternation of the
+priority and age streams), a topology edit can shift where one list's visits
+fall against another's, because those mixes follow the counts. The ranked
+synapse prefix (#308) is unchanged, as is the neuron/synapse interleave (an
+even rate from the counts, phase from the seed).
 
 A sweep rebuilt after an accept or after exhausting the walk keeps the same
 seed, so the survivors keep their order; coverage still advances because what
