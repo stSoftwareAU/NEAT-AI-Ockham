@@ -1798,7 +1798,7 @@ flowchart LR
 
 Both channels ride on `--old-corpus-first`: with it off the run reads nothing
 historical, replaying and prioritising only what this corpus has measured. The
-replay log line counts what came from where — `replay: combining 3 of 3 known
+replay log line counts what came from where — `replay: 3 of 3 known
 win(s) still on incumbent (1 applied elsewhere, 0 confirmed only, 2 from older
 corpus epochs — re-scored here)`.
 

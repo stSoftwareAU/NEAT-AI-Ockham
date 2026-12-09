@@ -1353,8 +1353,9 @@ fn ockham_loop(
                 .iter()
                 .cloned()
                 .partition(|u| range_products.contains_key(u));
+            // The count covers every win that replays across the passes; a ranked edge is scored alone, so the rest wait for a later pass.
             log::info(&format!(
-                "replay: combining {} of {} known win(s) still on incumbent ({accepted_only} applied elsewhere, {confirmed_only} confirmed only, {from_history} from older corpus epochs — re-scored here)",
+                "replay: {} of {} known win(s) still on incumbent ({accepted_only} applied elsewhere, {confirmed_only} confirmed only, {from_history} from older corpus epochs — re-scored here)",
                 applied.len(),
                 wins.len()
             ));
