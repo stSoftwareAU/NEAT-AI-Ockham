@@ -787,7 +787,7 @@ pub fn source_value(
 ///
 /// - **hidden**: `max - min` from [`ActivationStats::by_uuid`];
 /// - **input**: `max - min` from [`ActivationStats::input_by_uuid`];
-/// - **`constant`**: `Some(0.0)` when [`constant_value`] resolves, because a
+/// - **`constant`**: `Some(0.0)` when `constant_value` resolves, because a
 ///   constant emits one value and so never varies;
 /// - **output**, an unknown uuid, an unmeasured neuron, or a range that is
 ///   not finite or is negative: `None`.
