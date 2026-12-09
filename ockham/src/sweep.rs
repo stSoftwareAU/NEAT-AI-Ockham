@@ -517,16 +517,7 @@ impl Sweep {
         let tail = self.order.split_off(self.next);
         let (priority, mut deferred): (Vec<String>, Vec<String>) =
             tail.into_iter().partition(|uuid| !screened.contains(uuid));
-        let mut age = priority.clone();
-        // `None` (never visited in any epoch) sorts before every `Some` time.
-        age.sort_by_cached_key(|v| {
-            (
-                last_seen.get(v).copied(),
-                crate::ordering::explore_key(self.seed, v),
-                v.clone(),
-            )
-        });
-        let mut unchecked = crate::ordering::blend(age, &priority, 0.5);
+        let mut unchecked = self.explore_blend(priority, last_seen);
         let staleness: HashMap<&str, usize> = oldest_first
             .iter()
             .enumerate()
@@ -536,6 +527,54 @@ impl Sweep {
         deferred.sort_by_key(|uuid| staleness.get(uuid.as_str()).copied().unwrap_or(usize::MAX));
         self.order.append(&mut unchecked);
         self.order.append(&mut deferred);
+    }
+
+    /// Alternate `priority` with its age order, priority first (Issue #316).
+    ///
+    /// The age order is never visited in any epoch first, then longest
+    /// unvisited by `last_seen`, ties by [`crate::ordering::explore_key`]; with
+    /// an empty `last_seen` that is plain corpus-seeded explore-key order. Half
+    /// the slots go to each, so a persistent ranked prefix or old-corpus wins
+    /// cannot take a whole short budget. A permutation of `priority`.
+    fn explore_blend(
+        &self,
+        priority: Vec<String>,
+        last_seen: &HashMap<String, u64>,
+    ) -> Vec<String> {
+        let mut age = priority.clone();
+        // `None` (never visited in any epoch) sorts before every `Some` time.
+        age.sort_by_cached_key(|v| {
+            (
+                last_seen.get(v).copied(),
+                crate::ordering::explore_key(self.seed, v),
+                v.clone(),
+            )
+        });
+        crate::ordering::blend(age, &priority, 0.5)
+    }
+
+    /// Reserve bounded corpus-seeded exploration without unchecked-first (#316).
+    ///
+    /// The unchecked-first layer is the only other place that gives the age
+    /// stream slots, and it is off with `--unchecked-first=false` and by
+    /// default without a learnings cache. Without it a persistent ranked prefix
+    /// (#308) or a run of old-corpus wins leads the walk, and a short budget
+    /// never reaches past it. This takes the same turns between the unvisited
+    /// tail in its incoming order and its age order, so half the slots reach
+    /// visits the priority order would not, however long its prefix. `last_seen`
+    /// orders the age slots when a cache supplies it; without one they follow
+    /// the corpus-seeded explore-key order, which a new corpus changes.
+    ///
+    /// A permutation of the tail: it never drops a visit and leaves
+    /// [`Self::permutation_identity`] and [`Self::unchecked_first`] untouched,
+    /// since no screen record is read. Scoring and acceptance are unaffected.
+    pub fn prefer_exploration(&mut self, last_seen: &HashMap<String, u64>) {
+        if self.next >= self.order.len() {
+            return;
+        }
+        let tail = self.order.split_off(self.next);
+        let mut blended = self.explore_blend(tail, last_seen);
+        self.order.append(&mut blended);
     }
 
     /// Move the unvisited tail's entries that `visited` holds behind the rest.
@@ -1856,6 +1895,33 @@ mod tests {
                 &format!("{} quota={}", cfg.strategy, cfg.random_quota),
             );
         }
+    }
+
+    /// Issue #316: exploration without unchecked-first needs no screen set and
+    /// keeps every visit, alternating the incoming order with the age order.
+    #[test]
+    fn prefer_exploration_alternates_the_streams_and_keeps_every_visit() {
+        let creature = six_hidden();
+        let stats = varied_stats(&creature);
+        for cfg in every_ordering() {
+            let mut sweep = Sweep::with_ordering(&creature, &stats, 21, cfg);
+            let before = sweep.order.clone();
+            sweep.prefer_exploration(&HashMap::new());
+            assert!(!sweep.unchecked_first, "no screen record is read");
+            assert_alternates(
+                &before,
+                &sweep.order,
+                21,
+                &format!("{} quota={}", cfg.strategy, cfg.random_quota),
+            );
+        }
+        // Visits already made stay where they are.
+        let mut sweep = Sweep::new(&creature, 4);
+        let before = sweep.order.clone();
+        sweep.next = 3;
+        sweep.prefer_exploration(&HashMap::new());
+        assert_eq!(&sweep.order[..3], &before[..3]);
+        assert_alternates(&before[3..], &sweep.order[3..], 4, "unvisited tail");
     }
 
     #[test]

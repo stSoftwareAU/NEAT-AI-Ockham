@@ -23,7 +23,10 @@ unchecked block takes turns between two streams:
   unvisited across every epoch, read from the existing shared screen history.
 
 The age stream holds half the slots, so neither the ranked prefix nor old-corpus
-wins can take the whole budget. Replay now yields one sweep batch between
+wins can take the whole budget. With unchecked-first off, or with no learnings
+cache, the same alternation (`Sweep::prefer_exploration`) runs over the whole
+unvisited tail: the age slots follow lifetime history when a cache supplies it
+and the corpus-seeded explore-key order when it does not. Replay now yields one sweep batch between
 passes, so a long list of ranked-edge wins replayed one per pass cannot use up
 a chunk. Scoring, screening thresholds and acceptance are unchanged.
 
@@ -44,9 +47,9 @@ Closes #316.
   - the relative order of any two surviving unbiased visits, of either kind, depends only on their own keys, so removing an unrelated neuron or edge never reorders them. With no screen history, the unchecked-first layer keeps that order too;
   - the whole walk is unchanged when the file lists neurons and synapses in a different order.
 
-  The priority layer is still placed by counts: the ranked-edge slots, a ranking strategy's neuron order (which keeps the even neuron/synapse interleave), and the priority/age turns once screen history makes the two streams differ. A topology edit can move a ranked edge, a strategy-ranked neuron or a history-placed age visit against the explore-key visits around it. The issue's "For unchanged priority" qualifier is read as covering this, and the README says so.
+  The priority layer is still placed by counts: the ranked-edge slots, a ranking strategy's neuron order (which keeps the even neuron/synapse interleave), and the priority/age turns once screen history makes the two streams differ. A topology edit can move a ranked edge, a strategy-ranked neuron or a history-placed age visit against the explore-key visits around it. This is **not delivered** for those cases, and the README says so. Bounded exploration needs each stream to hold a fixed share of slots, and a fixed share is a function of the visit counts. A merge whose order of two survivors ignores every other visit would need a per-visit key that is independent of the counts, and no such key can also cap how many leading slots a long prefix takes. The review's counterexample (priority [A,B,C,D,E], D never visited, remove A: B and D swap) is real, and closing it means choosing between that bound and survivor stability. That choice is a maintainer decision, so entries 2 and 14 below are marked partial.
 - History from older epochs is scheduling evidence only. `lifetime_last_seen` sorts the age stream and nothing else. Block A/B membership, coverage counts, known failures and acceptance still read the current epoch alone. With no readable history the age stream is plain explore-key order.
-- `prefer_prior_corpus` now runs before `prefer_unchecked`, so old-corpus wins lead the priority stream instead of the whole tail. The bound on the ranked prefix and on old wins lives in the unchecked-first layer, which is on whenever a learnings cache exists. Without a cache there is no history across runs to starve. The replay throttle (`replay_waits`) applies with or without a cache, to every replay pass.
+- `prefer_prior_corpus` now runs before `prefer_unchecked`, so old-corpus wins lead the priority stream instead of the whole tail. The bound on the ranked prefix and on old wins no longer depends on unchecked-first: `fresh_sweep` runs `Sweep::prefer_unchecked` when it is on and `Sweep::prefer_exploration` (the same `explore_blend`, with no block A/B split and no screen record read) when it is off, and the latter then applies `defer_visited`. `prefer_exploration` leaves `unchecked_first` false and the permutation identity untouched. The replay throttle (`replay_waits`) applies with or without a cache, to every replay pass.
 
 ### Undiscoverable Facts
 
@@ -55,7 +58,7 @@ Closes #316.
 
 ## Evidence
 
-This is a backend/CLI change, so there is no UI or screenshot. `./quality.sh` passed on the final head (the `interleave_by_key` commit after 43185f1): fmt, clippy `-D warnings`, 863 lib tests, the integration and example tests, and rustdoc `-D warnings`.
+This is a backend/CLI change, so there is no UI or screenshot. `./quality.sh` passed on the final tree (including `Sweep::prefer_exploration`): fmt, clippy `-D warnings`, 865 lib tests, the integration and example tests, and rustdoc `-D warnings`.
 
 Bounded multi-epoch comparison, printed by `repeated_short_epochs_advance_both_visit_kinds_and_beat_no_history` with `--nocapture`:
 
@@ -83,10 +86,10 @@ flowchart LR
 <!-- vibe-spec-review inputs="diff+issue-body" -->
 
 - **met** — use the existing canonical corpus identity and stable candidate identity (hidden UUID / existing synapse visit key) for deterministic pseudo-random exploration ordering — evidence: `ockham/src/ordering.rs::a_corpus_identity_fixes_the_seed_and_a_new_corpus_scrambles_the_order`, `ockham/src/run.rs::independent_runs_over_one_corpus_walk_the_same_order` — reviewer: met
-- **met** — For unchanged priority, the relative order of surviving candidates must not depend on input enumeration, process, host, restart or unrelated topology edits — evidence: `ockham/src/sweep.rs::enumeration_order_does_not_change_the_sweep_or_its_identity`, `ockham/src/ordering.rs::removing_an_unrelated_visit_leaves_the_survivors_in_order`, `ockham/src/sweep.rs::an_unrelated_topology_edit_never_reorders_the_surviving_walk`, `ockham/src/run.rs::fresh_sweep_keeps_the_surviving_order_after_an_unrelated_topology_edit` — reviewer: met (re-reviewed after `interleave_by_key`; caveat: a ranked #308 edge's slot still follows the even interleave's counts, which the README discloses as the priority layer)
+- **partial** — For unchanged priority, the relative order of surviving candidates must not depend on input enumeration, process, host, restart or unrelated topology edits — evidence: `ockham/src/sweep.rs::enumeration_order_does_not_change_the_sweep_or_its_identity`, `ockham/src/ordering.rs::removing_an_unrelated_visit_leaves_the_survivors_in_order`, `ockham/src/sweep.rs::an_unrelated_topology_edit_never_reorders_the_surviving_walk`, `ockham/src/run.rs::fresh_sweep_keeps_the_surviving_order_after_an_unrelated_topology_edit` — reviewer: partial — reason: delivered for the random control with no screen history, including ranked edges beside the unbiased stream; not delivered for a ranked edge's slot, a ranking strategy's neuron slots, or the priority/age alternation once history differs. The round-3 counterexample (priority [A,B,C,D,E], D never visited, remove A: B and D swap) is real. The README states the limit
 - **met** — Preserve explicit seed override for reproducible experiments — evidence: `ockham/src/run.rs::an_explicit_seed_replays_a_recorded_order` — reviewer: met
 - **met** — Reuse the existing shared screening history to prioritise never-visited and longest-unvisited candidates across corpus epochs, while retaining current-epoch unchecked-first progress — evidence: `ockham/src/sweep.rs::old_epoch_history_orders_the_age_slots_but_never_suppresses_a_visit` — reviewer: met
-- **met** — Do not let old-corpus winner replay or the #308 ranked prefix monopolise the budget — evidence: `ockham/src/run.rs::replay_yields_a_sweep_batch_between_ranked_edge_passes`, `ockham/src/run.rs::repeated_short_epochs_advance_both_visit_kinds_and_beat_no_history` — reviewer: partial — reason: the reviewer noted the ranked-prefix bound is in the unchecked-first layer only; that layer is on whenever a learnings cache exists, and without one there is no history across runs to starve, while the replay throttle always applies
+- **met** — Do not let old-corpus winner replay or the #308 ranked prefix monopolise the budget — evidence: `ockham/src/run.rs::replay_yields_a_sweep_batch_between_ranked_edge_passes`, `ockham/src/run.rs::repeated_short_epochs_advance_both_visit_kinds_and_beat_no_history` — reviewer: met — the round-3 review found the bound missing with `--unchecked-first=false` or no cache; `Sweep::prefer_exploration` now supplies it in that branch, and `ockham/src/run.rs::a_short_budget_reaches_past_a_ranked_prefix_without_unchecked_first_or_a_cache` fails with the call removed
 - **met** — Choose a simple deterministic scheduling approach; avoid extra configuration unless necessary — evidence: `ockham/src/sweep.rs` `Sweep::prefer_unchecked` (reuses `ordering::blend`, no new flag) — reviewer: met
 - **met** — Old coverage is scheduling evidence only, never a current-corpus verdict; retain the existing authoritative score/validation acceptance rules and current-epoch coverage accounting — evidence: `ockham/src/run.rs::old_epoch_coverage_neither_suppresses_nor_counts_as_current` — reviewer: met
 - **met** — Preserve #308 ranked-edge scoring semantics; only candidate selection changes — evidence: `ockham/src/ordering.rs::ranked_edges_lead_the_order_smallest_product_first` (unchanged and passing) — reviewer: met
@@ -95,7 +98,7 @@ flowchart LR
 - **met** — same corpus across independent runs — evidence: `ockham/src/run.rs::independent_runs_over_one_corpus_walk_the_same_order` — reviewer: met
 - **met** — changed corpus — evidence: `ockham/src/run.rs::a_changed_corpus_scrambles_the_order` — reviewer: met
 - **met** — reordered input — evidence: `ockham/src/ordering.rs::exploration_orders_ignore_enumeration_order`, `ockham/src/sweep.rs::enumeration_order_does_not_change_the_sweep_or_its_identity` — reviewer: met
-- **met** — surviving visit order after topology edits — evidence: `ockham/src/sweep.rs::an_unrelated_topology_edit_never_reorders_the_surviving_walk`, `ockham/src/sweep.rs::an_unrelated_edit_keeps_the_unbiased_visits_in_key_order_beside_ranked_edges`, `ockham/src/run.rs::fresh_sweep_keeps_the_surviving_order_after_an_unrelated_topology_edit`, `ockham/src/ordering.rs::removing_an_unrelated_visit_leaves_the_survivors_in_order` — reviewer: met
+- **partial** — surviving visit order after topology edits — evidence: `ockham/src/sweep.rs::an_unrelated_topology_edit_never_reorders_the_surviving_walk`, `ockham/src/sweep.rs::an_unrelated_edit_keeps_the_unbiased_visits_in_key_order_beside_ranked_edges`, `ockham/src/run.rs::fresh_sweep_keeps_the_surviving_order_after_an_unrelated_topology_edit`, `ockham/src/ordering.rs::removing_an_unrelated_visit_leaves_the_survivors_in_order` — reviewer: partial — reason: the same history-blend and ranked-slot cases as above; the tests cover the no-history and unbiased-beside-ranked cases only
 - **met** — both visit kinds make progress across repeated short corpus epochs even with a large persistent ranked prefix / historical wins — evidence: `ockham/src/run.rs::repeated_short_epochs_advance_both_visit_kinds_and_beat_no_history` — reviewer: met
 - **met** — already visited current-epoch work is not repeated unnecessarily — evidence: `ockham/src/run.rs::a_rebuild_without_a_store_does_not_rewalk_what_the_run_reached`, `ockham/src/run.rs::a_confirmed_winner_from_batch_one_joins_batch_twos_bundles` — reviewer: partial — reason: the reviewer found a rebuild with unchecked-first off re-walking this run's visits; fixed after review in cbf79d6 and 9a7d22e (`Sweep::defer_visited`), and both tests fail without it
 - **met** — stale historical evidence cannot suppress or accept a current-corpus cut — evidence: `ockham/src/run.rs::old_epoch_coverage_neither_suppresses_nor_counts_as_current` — reviewer: met
@@ -122,6 +125,7 @@ New tests:
 
 - `ockham/src/ordering.rs`: `exploration_orders_ignore_enumeration_order`, `removing_an_unrelated_visit_leaves_the_survivors_in_order`, `a_corpus_identity_fixes_the_seed_and_a_new_corpus_scrambles_the_order`.
 - `ockham/src/sweep.rs`:
+  - `prefer_exploration_alternates_the_streams_and_keeps_every_visit`: a permutation under every ordering, slot 0 from the priority order, the two streams in order, `unchecked_first` left false, visited entries untouched
   - `an_unrelated_topology_edit_never_reorders_the_surviving_walk`: default random ordering, nothing ranked, seeds 0–39, removing a neuron or either of two edges; also checks that `prefer_unchecked` with no history keeps the order
   - `an_unrelated_edit_keeps_the_unbiased_visits_in_key_order_beside_ranked_edges`: with ranked edges present, the unbiased survivors keep their order and form one key order, and the ranked prefix keeps its order
   - `old_epoch_history_orders_the_age_slots_but_never_suppresses_a_visit` (age slots run never-visited, oldest, recent; still a permutation)
@@ -133,9 +137,15 @@ New tests:
   - `old_epoch_coverage_neither_suppresses_nor_counts_as_current`, `corrupt_screen_history_is_nonfatal_and_keeps_the_corpus_order`
   - `replay_yields_a_sweep_batch_between_ranked_edge_passes`. Observed failing with the `replay_waits` gate disabled, with journal kinds `["full", "full", "full", "batch", …]`; it passes with the gate.
   - `repeated_short_epochs_advance_both_visit_kinds_and_beat_no_history`
+  - `a_short_budget_reaches_past_a_ranked_prefix_without_unchecked_first_or_a_cache`: ranking strategy, 20 ranked edges, 8-visit head, seeds 0–15. Before the change the head holds no unranked edge for any seed; with it some seed reaches one. Observed failing with the `prefer_exploration` call removed.
   - `a_rebuild_without_a_store_does_not_rewalk_what_the_run_reached`. Observed failing with the `defer_visited` call removed.
 
 Existing tests edited:
+
+- `run.rs::unchecked_first_off_keeps_the_seeded_permutation` is renamed `unchecked_first_off_ignores_coverage_but_keeps_bounded_exploration` (TDD rule 3).
+  - Obsolete: with the flag off the run takes the raw seeded permutation from the front. The issue's bounded-exploration requirement supersedes it, because a raw order lets a long ranked prefix take a short budget.
+  - Remaining: the flag-off run does not partition by coverage (the two seeded screens get no block B), and the journal still records `"unchecked_first":false`.
+  - Covered by: `run.rs::unchecked_first_off_ignores_coverage_but_keeps_bounded_exploration` (expects the seeded walk plus `prefer_exploration` with the cache's times) and `sweep.rs::prefer_exploration_alternates_the_streams_and_keeps_every_visit`.
 
 - `sweep.rs::unchecked_keep_strategy_order_and_screened_recycle_oldest_first`
   - Obsolete: "block A keeps strategy order". The issue asks for "bounded/interleaved capacity … for unbiased/age-based exploration".
@@ -157,12 +167,13 @@ Existing tests edited:
 
 Results:
 
-- `./quality.sh < /dev/null` exited 0 on the final tree, with `interleave_by_key` and its tests ("All quality checks passed!", lib `863 passed; 0 failed`).
+- `./quality.sh < /dev/null` exited 0 on the final tree ("All quality checks passed!", lib `865 passed; 0 failed`).
 - The new tests were written alongside the change. The two named above failed against the unfixed behaviour. So did the three topology-edit tests (`an_unrelated_topology_edit_never_reorders_the_surviving_walk`, `an_unrelated_edit_keeps_the_unbiased_visits_in_key_order_beside_ranked_edges`, `fresh_sweep_keeps_the_surviving_order_after_an_unrelated_topology_edit`) when the random control was forced back onto the count-based `interleave_visits`.
 
 ## Not done / remaining risk
 
 - The priority layer is still placed by counts: the ranked-edge slots, a ranking strategy's neuron/synapse interleave, and the priority/age turns once screen history makes the streams differ. A topology edit can move those visits against the explore-key visits around them. The topology-edit tests pin the random control with nothing ranked and no history, and the unbiased visits beside ranked edges.
-- With `--unchecked-first=false` or no learnings cache, the ranked prefix still leads the synapse half of the walk; only the replay throttle and the restart deferral apply.
+- Survivor stability is not delivered with non-empty history, for the ranked-edge slots, or for a ranking strategy's neuron slots (entries 2 and 14). It conflicts with the bounded share in entry 5 and needs a maintainer decision on which one wins; nothing here changes the bound.
+- With `--unchecked-first=false` or no cache, the exploration alternation applies but there is no block A/B split, so a visit this run already screened is only deferred by the restart deferral, not by coverage.
 - There is no live-data run. The multi-epoch figures come from the bounded fixture simulation only.
 - Removing `draw_seed` from the library API would break any external caller that imports it. No caller exists in this repository.

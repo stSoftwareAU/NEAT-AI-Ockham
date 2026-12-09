@@ -1799,8 +1799,11 @@ flowchart LR
 ```
 
 The flag defaults to on with `--learnings-dir` and off without it: with no
-screen store there is no coverage state to prefer, and the order is then
-identical to the raw seeded hash-keyed order. The `permutation_identity` in the
+screen store there is no coverage state to prefer, so nothing is partitioned
+into blocks A and B. The walk is then the seeded order with the same alternation
+between the strategy order and the age order (never-visited and longest-unvisited
+first when a cache supplies history, explore-key order otherwise), so a long
+ranked prefix cannot take a whole short budget. The `permutation_identity` in the
 journal is hashed **before** this reorder, so `--ordering` comparisons stay
 valid; the `start` record carries `unchecked_first` so a run is reconstructable.
 Known-failure skips still apply on top; a tag never skips a neuron (#87).
@@ -1827,12 +1830,17 @@ counts: the ranked synapse prefix (#308) keeps the synapse slots of the even
 neuron/synapse interleave, a ranking strategy's neuron order keeps that
 interleave, and the priority/age alternation takes turns. So a topology edit can
 shift a ranked edge, a strategy-ranked neuron, or a visit whose screen history
-places it in the age stream, against the explore-key visits around it.
+places it in the age stream, against the explore-key visits around it. This is a
+known limit, not a guarantee: with non-empty history, removing one unrelated
+visit can swap two survivors whose own priority and history did not change,
+because the alternation gives each stream a fixed share of slots, and a share
+cannot be both bounded and independent of the visit counts.
 
 A sweep rebuilt after an accept or after exhausting the walk keeps the same
 seed, so the survivors keep their order; coverage still advances because what
 this run screened moves to the recycled block. With unchecked-first off, the
-visits this run already reached move behind the unvisited ones instead.
+visits this run already reached move behind the unvisited ones instead, and
+the exploration alternation above still applies.
 
 Between replay passes the run yields to the sweep: after each replay pass that
 does not finish the replay stage, it fills and screens one sweep batch before
@@ -2110,7 +2118,7 @@ Common options:
 | `--max-consecutive-scorer-failures` | `3` | Abort after this many consecutive scorer failures. |
 | `--min-improvement` | `1e-6` | Strict authoritative improvement required locally. A [ranked edge](#ranked-edges) needs only a strictly higher full-corpus score. |
 | `--seed` | corpus-derived | Sweep seed. When absent it is `exploration_seed(corpus identity)` — the first 8 bytes of a domain-separated SHA-256 of the training corpus identity — so every run over the same corpus walks the same order on any host and a new corpus scrambles it. An explicit value overrides it; the seed is printed and journalled, so passing a recorded seed back replays the order. |
-| `--unchecked-first` | on with `--learnings-dir`, off without | Screen never-checked neurons first, then recycle the stalest; see [Unchecked-first selection](#unchecked-first-selection). Set `--unchecked-first=false` to keep the raw seeded permutation. |
+| `--unchecked-first` | on with `--learnings-dir`, off without | Screen never-checked neurons first, then recycle the stalest; see [Unchecked-first selection](#unchecked-first-selection). Set `--unchecked-first=false` to skip the coverage blocks; the seeded walk still alternates with the age order, so a short budget reaches past a long ranked prefix. |
 | `--old-corpus-first` | on with `--learnings-dir`, off without | Read what older corpus epochs learnt: check the hidden neurons they once removed before the rest, and replay their confirmed winners early as hypotheses; see [Old-corpus priority](#old-corpus-priority). Evidence only — every one is re-scored against the current corpus, and no historical record can suppress or accept a cut. Set `--old-corpus-first=false` to disable. |
 | `--ordering` | `random` | Named candidate ordering; see [Candidate ordering](#candidate-ordering). |
 | `--ordering-random-quota` | `0`, `0.1` for `learned` | Fraction of sweep slots reserved for the random control, in `[0, 1)`. A `learned` run reserves one visit in ten unless the flag says otherwise, so a fitted model cannot permanently starve the candidates it ranks last. |

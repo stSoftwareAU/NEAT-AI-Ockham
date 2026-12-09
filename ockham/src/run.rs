@@ -2697,6 +2697,10 @@ fn fresh_sweep(
     if unchecked_first {
         prefer_unchecked(&mut sweep, screens, creature, last_seen);
     } else {
+        // Without unchecked-first nothing else bounds the priority prefix, so
+        // take turns with corpus-seeded exploration here (Issue #316); then
+        // what this run already reached goes behind the unvisited rest.
+        sweep.prefer_exploration(last_seen);
         sweep.defer_visited(run_visited);
     }
     sweep
@@ -5971,7 +5975,7 @@ mod tests {
     }
 
     #[test]
-    fn unchecked_first_off_keeps_the_seeded_permutation() {
+    fn unchecked_first_off_ignores_coverage_but_keeps_bounded_exploration() {
         let tmp = tempfile::tempdir().unwrap();
         let uuids = ["h_a", "h_b", "h_c", "h_d"];
         let (creature, train) = hidden_paths(tmp.path(), &uuids);
@@ -5988,21 +5992,27 @@ mod tests {
         );
         establish_run(&cfg, &ScriptedScorer::ok(0.50, 0.50)).unwrap();
 
-        // The raw seeded walk, edges included (#138): with the flag off the run
-        // must take it from the front, whatever the coverage cache holds.
-        let walked = Sweep::with_ordering(
+        // The seeded walk, edges included (#138), with the bounded exploration
+        // slots of Issue #316 and no coverage partition: with the flag off the
+        // two seeded screens above are not block B, so they get no deferral.
+        // The cache's lifetime times still order the age slots.
+        let mut seeded = Sweep::with_ordering(
             &hidden_creature(&uuids),
             &ActivationStats::empty(),
             1,
             crate::ordering::OrderingConfig::default(),
-        )
-        .order;
+        );
+        seeded.prefer_exploration(&HashMap::from([
+            ("h_a".to_string(), 10),
+            ("h_b".to_string(), 20),
+        ]));
+        let walked = seeded.order;
         let screened = screened_this_run(&store, 20);
         let mut expected: Vec<String> = walked[..screened.len()].to_vec();
         expected.sort();
         assert_eq!(
             screened, expected,
-            "with the flag off the raw seeded permutation must be untouched"
+            "with the flag off the walk is the seeded permutation plus the exploration slots"
         );
         let journal = std::fs::read_to_string(cfg.output_dir.join("experiments.jsonl")).unwrap();
         assert!(journal.contains(r#""unchecked_first":false"#), "{journal}");
@@ -10226,6 +10236,85 @@ mod tests {
         assert!(
             kinds[..second_full].iter().any(|k| k == "batch"),
             "a sweep batch must run between replay passes: {kinds:?}"
+        );
+    }
+
+    /// Issue #316: a dense ranked-edge prefix and a short budget, with no
+    /// learnings cache and unchecked-first off. Before the exploration slots
+    /// the ranked edges held every synapse slot of the head, so no unranked
+    /// edge was reachable; now a corpus seed reaches some of them.
+    #[test]
+    fn a_short_budget_reaches_past_a_ranked_prefix_without_unchecked_first_or_a_cache() {
+        use crate::fixtures::{creature, neuron, synapse};
+        let mut neurons = Vec::new();
+        let mut synapses = Vec::new();
+        for i in 0..20 {
+            let id = format!("s{i:02}");
+            neurons.push(neuron("hidden", &id, 0.0, Some("TANH")));
+            synapses.push(synapse("input-0", &id, 1.0));
+            synapses.push(synapse(&id, "dest", 0.5));
+        }
+        neurons.push(neuron("hidden", "dest", 0.0, Some("TANH")));
+        synapses.push(synapse("dest", "output-0", 1.0));
+        for i in 0..8 {
+            let id = format!("u{i:02}");
+            neurons.push(neuron("hidden", &id, 0.0, Some("TANH")));
+            synapses.push(synapse("input-0", &id, 1.0));
+            // Inside the band that already lost, so unranked.
+            synapses.push(synapse(&id, "output-0", 2e-6));
+        }
+        neurons.push(neuron("output", "output-0", 0.0, Some("IDENTITY")));
+        let creature = creature(1, 1, neurons, synapses);
+        let mut stats = stats_of(&creature);
+        for (i, n) in stats.neurons.iter_mut().enumerate() {
+            n.min = -(i as f64 + 1.0);
+            n.max = i as f64 + 1.0;
+        }
+        let (ranked, rest) = crate::ordering::synapse_order_parts(&creature, &stats, 0);
+        assert!(ranked.len() >= 20 && !rest.is_empty());
+        const BUDGET: usize = 8;
+        let unranked_in_head = |order: &[String]| {
+            order
+                .iter()
+                .take(BUDGET)
+                .filter(|v| rest.contains(*v))
+                .count()
+        };
+        let mut reached = 0;
+        for seed in 0..16u64 {
+            // A ranking strategy keeps the ranked edges ahead of the unranked
+            // ones in the synapse half, which is the prefix the issue means.
+            let cfg = crate::ordering::OrderingConfig {
+                strategy: crate::ordering::Ordering::LowVariance,
+                ..crate::ordering::OrderingConfig::default()
+            };
+            let raw = Sweep::with_ordering(&creature, &stats, seed, cfg);
+            assert_eq!(
+                unranked_in_head(&raw.order),
+                0,
+                "seed {seed}: before the exploration slots the head is all prefix"
+            );
+            let fresh = fresh_sweep(
+                &creature,
+                &stats,
+                seed,
+                cfg,
+                false,
+                &[],
+                &PriorHint::none(),
+                &HashMap::new(),
+                &HashSet::new(),
+            );
+            let mut sorted = fresh.order.clone();
+            sorted.sort();
+            let mut expected = raw.order.clone();
+            expected.sort();
+            assert_eq!(sorted, expected, "seed {seed}: a permutation");
+            reached += unranked_in_head(&fresh.order);
+        }
+        assert!(
+            reached > 0,
+            "the exploration slots must reach unranked edges within {BUDGET} visits"
         );
     }
 
