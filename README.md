@@ -397,8 +397,9 @@ A ranked edge is treated differently at three points:
   full-corpus cohort. In the coverage tail, where nothing is full-scored,
   nothing is ranked: its batches are filled and screened as before, and each
   visit files its screen record. A replayed ranked edge is scored alone at the
-  strictly-higher floor and stays out of the combined replay plans, so an accept
-  below `--min-improvement` is cut again rather than filed as a failure.
+  strictly-higher floor, one per cohort and outside the combined replay plans,
+  so an accept below `--min-improvement` is cut again rather than filed as a
+  failure, and an edge another one beat stays replayable for the next pass.
 - **Screening.** The sample rejects it only when clearly worse: sampled Δ at or
   below `-margin`, where margin is the stage's reject margin, or
   `DEFAULT_SCREEN_REJECT_MARGIN` (`0.01`) on a stage with none (the fixed-rate

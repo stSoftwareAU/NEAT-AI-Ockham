@@ -1360,11 +1360,27 @@ fn ockham_loop(
             ));
             if !ranked_applied.is_empty() {
                 log::detail(&format!(
-                    "replay: {} ranked edge(s) scored alone, outside the combined plans",
+                    "replay: {} ranked edge(s), each scored alone in its own cohort",
                     ranked_applied.len()
                 ));
             }
-            let plans = replay_plans(&plain_applied);
+            // One ranked edge per cohort, with nothing else beside it: a cohort
+            // names one winner and files every other individual `Rejected` with
+            // its own delta, so a second ranked edge that gained 1e-8 would be
+            // filed under the floor and suppressed for seven days, as would one
+            // that lost to a combined plan. The edges left over replay in the
+            // passes that follow, each in its own cohort.
+            let lone_ranked: Option<&String> = ranked_applied.first();
+            let plans = if lone_ranked.is_some() {
+                Vec::new()
+            } else {
+                replay_plans(&plain_applied)
+            };
+            let group_plans: Vec<Vec<String>> = if lone_ranked.is_some() {
+                Vec::new()
+            } else {
+                group_plans
+            };
             if plans.len() > 1 {
                 log::detail(&format!(
                     "replay: combined plan plus {} shrink step(s), smallest {} cut(s)",
@@ -1372,11 +1388,10 @@ fn ockham_loop(
                     plans.last().map_or(0, Vec::len)
                 ));
             }
-            // Scored as individuals: every ranked edge (capped like a probe),
-            // and the one plain win when there is nothing to combine it with.
-            let mut singles: Vec<&String> =
-                ranked_applied.iter().take(REPLAY_PROBE_LIMIT).collect();
-            if plans.is_empty() {
+            // Scored as individuals: the lone ranked edge, or the one plain win
+            // when there is nothing to combine it with.
+            let mut singles: Vec<&String> = lone_ranked.into_iter().collect();
+            if plans.is_empty() && lone_ranked.is_none() {
                 singles.extend(plain_applied.iter());
             }
             let mut sampled: Vec<SampledWinner> = Vec::new();
@@ -5239,8 +5254,11 @@ mod tests {
         );
     }
 
-    /// Issue #308, replay: several ranked edges are never swept into one
-    /// combined plan; each is its own individual in the cohort.
+    /// Issue #308, replay: two ranked edges that each gained 1e-8 are never swept
+    /// into one combined plan, and never share a cohort — the cohort's one
+    /// loser would be filed `Rejected` with a delta under the floor and so
+    /// suppressed for seven days. Each replays alone; the edge not chosen this
+    /// pass keeps its `Accepted` record and stays replayable.
     #[test]
     fn replayed_ranked_edges_are_scored_alone_not_in_a_combined_plan() {
         let tmp = tempfile::tempdir().unwrap();
@@ -5273,15 +5291,45 @@ mod tests {
             learnings_host: Some("t".into()),
             ..test_defaults()
         };
-        let run = establish_run(&cfg, &ScriptedScorer::ok(0.50, 0.50)).unwrap();
+        // Every cohort's first individual gains 1e-8: with two ranked edges in
+        // one cohort the second would be filed `Rejected` at that delta.
+        let mut stem_scores = std::collections::BTreeMap::new();
+        stem_scores.insert("i000".to_string(), 0.50 + 1e-8);
+        stem_scores.insert("i001".to_string(), 0.50 + 1e-8);
+        let scorer = ScriptedScorer {
+            stem_scores,
+            ..ScriptedScorer::ok(0.50, 0.50)
+        };
+        let run = establish_run(&cfg, &scorer).unwrap();
         let journal = std::fs::read_to_string(cfg.output_dir.join("experiments.jsonl")).unwrap();
-        // One cohort: the two edges as individuals, and no bundle that would
-        // cut both at once.
         assert!(
-            journal.contains(r#""individuals":2,"bundles":0"#),
-            "the two ranked edges are individuals, not a combined plan: {journal}"
+            journal.contains(r#""individuals":1,"bundles":0"#),
+            "one ranked edge per cohort, no combined plan: {journal}"
         );
-        assert_eq!(run.accepts, 0);
+        assert!(
+            !journal.contains(r#""individuals":2"#),
+            "two ranked edges shared a cohort: {journal}"
+        );
+        assert_eq!(run.accepts, 1, "the replayed edge is cut");
+        let known = store.load().unwrap();
+        assert!(
+            known.iter().all(|l| l.outcome != Outcome::Rejected),
+            "an edge that lost no cohort is not filed as a failure: {known:?}"
+        );
+        // The newest record replays first; the other is still a confirmed win.
+        let best: CreatureExport = serde_json::from_str(
+            &std::fs::read_to_string(cfg.output_dir.join("best.json")).unwrap(),
+        )
+        .unwrap();
+        let left: Vec<String> = crate::learnings::ranked_confirmed(&known, &best, 1e-6)
+            .into_iter()
+            .map(|c| c.uuid)
+            .collect();
+        assert_eq!(
+            left,
+            vec![crate::sweep::synapse_key("h1", "d")],
+            "the unchosen edge remains replayable"
+        );
     }
 
     /// Issue #308, coverage tail: the tail files screen records and full-scores
