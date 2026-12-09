@@ -17,7 +17,14 @@
 //!     P --> S[screen, score, report]
 //! ```
 //!
-//! There is **no second rewrite** here and no fallback to one: a candidate core
+//! The one edit Ockham makes itself is [`delete_synapse`] (Issue #309): a
+//! single-edge removal with no compensation, on a shape the eligibility rule
+//! (`crate::ordering::EdgeShape::bare_deletable`) guarantees leaves nothing for
+//! cleanup to do. It is still validated. Core has no uncompensated request:
+//! its `prune_synapse` folds a constant source's value even with no statistics,
+//! so a `None` source value is not a bare deletion.
+//!
+//! Apart from that, there is **no second rewrite** here and no fallback to one: a candidate core
 //! will not build is not a candidate. The [`validate_creature`] guard is not a
 //! repair path — it fails the visit loudly rather than letting a creature core
 //! promised was canonical reach the scorer unchecked.
@@ -98,7 +105,7 @@ pub struct UncompensatedRecord {
     pub weight_sum: f64,
     /// The target's squash, which is what makes an aggregate uncompensable.
     pub squash: String,
-    /// `no-statistics` or `aggregate-target`.
+    /// `no-statistics`, `aggregate-target` or `bare-deletion`.
     pub reason: String,
     /// Magnitude of the term the target lost, where a number proves one.
     ///
@@ -623,6 +630,67 @@ pub fn prune_edge(
         role,
     };
     prune_edge_by_key(incumbent, &key, source_value, source_stats)
+}
+
+/// Delete the one synapse on `from_uuid`→`to_uuid` and change nothing else (#309).
+///
+/// No bias moves, no neuron goes and no cleanup runs. The eligibility rule
+/// (`crate::ordering::EdgeShape::bare_deletable`) is the caller's to check; the
+/// [`validate_creature`] guard still fails the visit loudly if the result is not
+/// a valid creature. `source_value` only fills [`UncompensatedRecord::dropped_mean`]
+/// to report the term the target lost; it is never applied.
+///
+/// # Errors
+///
+/// [`PruneRefusal`] unless exactly one synapse sits on the pair, or when the
+/// result does not validate.
+pub fn delete_synapse(
+    incumbent: &CreatureExport,
+    from_uuid: &str,
+    to_uuid: &str,
+    source_value: Option<f64>,
+) -> Result<PrunedCandidate, PruneRefusal> {
+    let mut on_pair = incumbent
+        .synapses
+        .iter()
+        .filter(|s| s.from_uuid == from_uuid && s.to_uuid == to_uuid);
+    let (Some(edge), None) = (on_pair.next(), on_pair.next()) else {
+        return Err(PruneRefusal {
+            reason: BlockedReason::Other,
+            detail: format!("`{from_uuid}`→`{to_uuid}` is not a single synapse to delete"),
+        });
+    };
+    let role = parse_synapse_type(edge.synapse_type.as_deref());
+    let weight = edge.weight;
+    let squash = incumbent
+        .neurons
+        .iter()
+        .find(|n| n.uuid == to_uuid)
+        .and_then(|n| n.squash.clone())
+        .unwrap_or_else(|| "IDENTITY".to_string());
+    let before = StructureSnapshot::of(incumbent);
+    let mut creature = incumbent.clone();
+    creature
+        .synapses
+        .retain(|s| !(s.from_uuid == from_uuid && s.to_uuid == to_uuid));
+    let detail = PruneDetail {
+        transform_class: TransformClass::Approximate,
+        removed_synapses: vec![SynapseRef {
+            from_uuid: from_uuid.to_string(),
+            to_uuid: to_uuid.to_string(),
+            role: role_label(role).to_string(),
+        }],
+        uncompensated: vec![UncompensatedRecord {
+            target_uuid: to_uuid.to_string(),
+            role: role_label(role).to_string(),
+            weight_sum: weight,
+            squash,
+            reason: "bare-deletion".to_string(),
+            dropped_mean: source_value.map(|v| weight * v),
+        }],
+        ..PruneDetail::default()
+    };
+    candidate(before, detail, creature)
 }
 
 /// Prune the exact `(from, to, role)` edge through the canonical core engine.

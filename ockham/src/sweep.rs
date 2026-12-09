@@ -35,11 +35,12 @@ use crate::collapse::{CollapseOptions, CollapseSkip, collapse_identity};
 use crate::incumbent::sha256_hex;
 use crate::merge::{MergeSkip, merge_correlated};
 use crate::ordering::{
-    Ordering, OrderingConfig, RankedEdges, explore_key, hidden_order, synapse_order_parts,
+    EdgeShape, Ordering, OrderingConfig, RankedEdges, explore_key, hidden_order,
+    synapse_order_parts,
 };
 use crate::prune::{
-    GroupMember, PruneDetail, PrunedCandidate, prune_edge, prune_hidden_group, prune_hidden_neuron,
-    removed_weight,
+    GroupMember, PruneDetail, PrunedCandidate, delete_synapse, prune_edge, prune_hidden_group,
+    prune_hidden_neuron, removed_weight,
 };
 use crate::scorer::{DirectoryScorer, ScorerMode};
 use crate::signature::MergeIndex;
@@ -68,23 +69,85 @@ pub fn synapse_key(from_uuid: &str, to_uuid: &str) -> String {
     format!("{SYNAPSE_KEY_TAG}{SYNAPSE_KEY_SEPARATOR}{from_uuid}{SYNAPSE_KEY_SEPARATOR}{to_uuid}")
 }
 
+/// Trailing segment that marks a visit key as the bare deletion of an edge (Issue #309).
+pub const BARE_DELETION_KEY_SUFFIX: &str = "bare";
+
+/// The visit key for deleting the edge `from_uuid`→`to_uuid` alone (Issue #309).
+///
+/// The compensated [`synapse_key`] plus a trailing [`BARE_DELETION_KEY_SUFFIX`]
+/// segment. Because the key differs, a screen record or learning filed for the
+/// compensated cut never suppresses the bare deletion of the same pair, and the
+/// other way round: the two candidates are screened, scored and remembered
+/// separately.
+///
+/// Mixed-version fleets sharing one cache are safe: an older binary parses this
+/// key as `None` (its `to` segment contains the separator), so it reads it as a
+/// neuron uuid no creature carries and filters it out as not present.
+pub fn bare_deletion_key(from_uuid: &str, to_uuid: &str) -> String {
+    format!(
+        "{}{SYNAPSE_KEY_SEPARATOR}{BARE_DELETION_KEY_SUFFIX}",
+        synapse_key(from_uuid, to_uuid)
+    )
+}
+
+/// `true` only for a well-formed bare-deletion key (Issue #309).
+pub fn is_bare_deletion_key(key: &str) -> bool {
+    // Three separators, not two: a neuron that happens to be called `bare`
+    // makes a compensated key end in the suffix without carrying a segment for it.
+    parse_synapse_key(key).is_some()
+        && key.matches(SYNAPSE_KEY_SEPARATOR).count() == 3
+        && key
+            .strip_suffix(BARE_DELETION_KEY_SUFFIX)
+            .is_some_and(|head| head.ends_with(SYNAPSE_KEY_SEPARATOR))
+}
+
 /// The endpoints of a synapse visit key, or `None` when `key` is not one.
 ///
-/// Fails closed on anything that is not exactly three separated segments headed
-/// by [`SYNAPSE_KEY_TAG`] with two non-empty endpoints, so a neuron UUID — or a
-/// truncated key — never parses as an edge.
+/// Accepts both the compensated form ([`synapse_key`]) and the bare-deletion
+/// form ([`bare_deletion_key`], Issue #309), returning the same endpoints for
+/// either. Fails closed on anything else: a key that is not exactly three
+/// separated segments headed by [`SYNAPSE_KEY_TAG`] (optionally followed by the
+/// bare suffix) with two non-empty endpoints, so a neuron UUID, a truncated key
+/// or a key with some other extra segment never parses as an edge.
 pub fn parse_synapse_key(key: &str) -> Option<(&str, &str)> {
     let rest = key.strip_prefix(SYNAPSE_KEY_TAG)?;
     let rest = rest.strip_prefix(SYNAPSE_KEY_SEPARATOR)?;
     let (from_uuid, to_uuid) = rest.split_once(SYNAPSE_KEY_SEPARATOR)?;
+    let to_uuid = match to_uuid.split_once(SYNAPSE_KEY_SEPARATOR) {
+        Some((to, BARE_DELETION_KEY_SUFFIX)) => to,
+        _ => to_uuid,
+    };
     if from_uuid.is_empty() || to_uuid.is_empty() || to_uuid.contains(SYNAPSE_KEY_SEPARATOR) {
         return None;
     }
     Some((from_uuid, to_uuid))
 }
 
-/// Every visit `creature` carries: one entry per neuron UUID and one
-/// [`synapse_key`] per ordered endpoint pair (Issue #136).
+/// Every edge visit `creature` offers, in synapse order (Issue #309).
+///
+/// For each distinct ordered pair, its [`synapse_key`], and right after it the
+/// [`bare_deletion_key`] when [`EdgeShape::bare_deletable`] holds. The one owner
+/// of the edge visit set: presence, coverage and ordering all read it.
+pub fn edge_visits(creature: &CreatureExport) -> Vec<String> {
+    let shape = EdgeShape::new(creature);
+    let mut seen: HashSet<(&str, &str)> = HashSet::new();
+    let mut out = Vec::with_capacity(creature.synapses.len());
+    for syn in &creature.synapses {
+        let (from, to) = (syn.from_uuid.as_str(), syn.to_uuid.as_str());
+        if !seen.insert((from, to)) {
+            continue;
+        }
+        out.push(synapse_key(from, to));
+        if shape.bare_deletable(from, to) {
+            out.push(bare_deletion_key(from, to));
+        }
+    }
+    out
+}
+
+/// Every visit `creature` carries: one entry per neuron UUID, one
+/// [`synapse_key`] per ordered endpoint pair and one [`bare_deletion_key`] per
+/// bare-deletable pair (Issue #136, #309).
 ///
 /// The presence set every still-present filter in [`crate::learnings`] reads.
 /// A synapse visit is a visit like any other, so a record keyed by an edge the
@@ -100,12 +163,7 @@ pub fn present_visits(creature: &CreatureExport) -> HashSet<String> {
         .neurons
         .iter()
         .map(|n| n.uuid.clone())
-        .chain(
-            creature
-                .synapses
-                .iter()
-                .map(|s| synapse_key(&s.from_uuid, &s.to_uuid)),
-        )
+        .chain(edge_visits(creature))
         .collect()
 }
 
@@ -120,10 +178,14 @@ pub fn visit_present(creature: &CreatureExport, visit: &str) -> bool {
         return true;
     }
     parse_synapse_key(visit).is_some_and(|(from_uuid, to_uuid)| {
-        creature
+        let present = creature
             .synapses
             .iter()
-            .any(|s| s.from_uuid == from_uuid && s.to_uuid == to_uuid)
+            .any(|s| s.from_uuid == from_uuid && s.to_uuid == to_uuid);
+        // A bare deletion is only offered while the pair is still eligible.
+        present
+            && (!is_bare_deletion_key(visit)
+                || EdgeShape::new(creature).bare_deletable(from_uuid, to_uuid))
     })
 }
 
@@ -151,7 +213,8 @@ pub enum CandidateKind {
     /// Two hidden neurons behaved almost identically, so one of them goes and
     /// the other absorbs its downstream contribution.
     Merge,
-    /// Single-synapse ablation with bias compensation (#135).
+    /// Single-synapse ablation with bias compensation (#135), or, on a
+    /// bare-deletion key, the edge alone with the bias untouched (#309).
     ///
     /// The finest unit the razor cuts: one **edge** goes and the target's bias
     /// absorbs what the source contributed on average, so a candidate can leave
@@ -999,6 +1062,36 @@ fn propose_synapse(
     }
 }
 
+/// The candidate that deletes the edge `from_uuid`→`to_uuid` and nothing else (#309).
+///
+/// No bias change and no neuron removed. Blocked unless
+/// [`EdgeShape::bare_deletable`] holds, so the typed, discontinuous, aggregate,
+/// last-inward-synapse and last-outgoing-synapse shapes stay on the paths they
+/// already have.
+fn propose_bare_synapse(
+    incumbent: &CreatureExport,
+    stats: &ActivationStats,
+    from_uuid: &str,
+    to_uuid: &str,
+) -> Result<Proposed, Blocked> {
+    if !EdgeShape::new(incumbent).bare_deletable(from_uuid, to_uuid) {
+        return Err(Blocked::new(
+            BlockedReason::Other,
+            format!("{from_uuid} -> {to_uuid} is not a bare-deletable edge"),
+        ));
+    }
+    let source = source_value(incumbent, stats, from_uuid).map(|s| s.value);
+    match delete_synapse(incumbent, from_uuid, to_uuid, source) {
+        Ok(built) => Ok(Proposed {
+            from_uuid: Some(from_uuid.to_string()),
+            to_uuid: Some(to_uuid.to_string()),
+            weight: Some(removed_weight(incumbent, &built.detail.removed_synapses)),
+            ..Proposed::pruned(CandidateKind::Synapse, built)
+        }),
+        Err(e) => Err(Blocked::new(e.blocked_reason(), e.to_string())),
+    }
+}
+
 pub(crate) fn propose(
     incumbent: &CreatureExport,
     stats: &ActivationStats,
@@ -1015,6 +1108,9 @@ pub(crate) fn propose(
     if let Some((from_uuid, to_uuid)) = parse_synapse_key(uuid)
         && !incumbent.neurons.iter().any(|n| n.uuid == uuid)
     {
+        if is_bare_deletion_key(uuid) {
+            return propose_bare_synapse(incumbent, stats, from_uuid, to_uuid);
+        }
         return propose_synapse(incumbent, stats, from_uuid, to_uuid);
     }
     // The exact collapse is the best candidate where the shape allows it. A
@@ -1435,13 +1531,10 @@ mod tests {
         sweep.retain_neuron_visits();
     }
 
-    /// Every distinct synapse pair on `creature`, as visit keys.
+    /// Every edge visit on `creature`: one per distinct pair, and a bare deletion where eligible.
     fn expected_synapse_keys(creature: &CreatureExport) -> Vec<String> {
-        let mut keys: Vec<String> = creature
-            .synapses
-            .iter()
-            .map(|s| synapse_key(&s.from_uuid, &s.to_uuid))
-            .collect();
+        // Each pair's compensated key, plus a bare deletion per eligible pair (#309).
+        let mut keys = edge_visits(creature);
         keys.sort();
         keys.dedup();
         keys

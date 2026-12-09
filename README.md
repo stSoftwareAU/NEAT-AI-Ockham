@@ -37,6 +37,8 @@ The current Rust implementation includes:
   neuron** — 0.1 growth units — is accepted on the full-corpus scorer alone
   (#138), and the journal, `report`, the bundle plans and the candidate-log
   tally all account for it;
+- a **bare synapse deletion** (#309) as a second, uncompensated candidate for
+  each eligible pair, with no bias fold, scored and accepted on its own;
 - corpus-seeded, hash-keyed sweeps over every visit — hidden neurons and
   synapses alike; the seed is derived from the training corpus unless `--seed`
   is given, and the exploration order of each visit depends only on the seed
@@ -139,6 +141,7 @@ corpus-seeded, hash-keyed ordering of visits — hidden neurons and synapses (ra
         │
         ├── mean-activation bias compensation
         ├── single-synapse ablation with bias compensation
+        ├── bare synapse deletion (no compensation)
         ├── mean-valued constant substitution where the fold cannot reach
         ├── exact deterministic cleanup where possible
         ├── cascading dead-structure removal
@@ -313,7 +316,8 @@ one is the [synapse visit pool](#synapse-visits) below.
 
 `Sweep::order` is a permutation of **visits**, not of hidden neurons alone: it
 holds every hidden-neuron UUID *and* one visit key per distinct synapse pair the
-incumbent carries. The strategies in [candidate ordering](#candidate-ordering)
+incumbent carries, plus a second [bare-deletion key](#bare-synapse-deletions)
+for each eligible pair. The strategies in [candidate ordering](#candidate-ordering)
 go on ranking hidden neurons on their feature vectors; the synapse keys are
 ordered by `ordering::synapse_order` — [ranked edges](#ranked-edges) first, then
 the rest ordered by `explore_key(seed, visit key)` — and interleaved into that
@@ -339,7 +343,9 @@ visit is still coverage.
 A visit key is `synapse`, the source UUID and the destination UUID, joined by
 the ASCII UNIT SEPARATOR (`U+001F`). The separator is a control character
 precisely so that no neuron UUID — `input-N`, `output-N`, a generated id — can
-collide with a visit key or be mistaken for one by a keyed store.
+collide with a visit key or be mistaken for one by a keyed store. An eligible
+pair also has a bare-deletion key, `synapse`, source, destination and the
+literal `bare`, joined the same way (`sweep::bare_deletion_key`).
 
 ```mermaid
 flowchart LR
@@ -348,8 +354,10 @@ flowchart LR
     M --> O["Sweep::order<br/>one permutation of every visit"]
     O -->|neuron visit| N["identity → merge →<br/>ablation → constant"]
     O -->|synapse visit| E["source value → core prune_synapse"]
+    O -->|"bare-deletion visit"| B["delete_synapse<br/>no bias fold"]
     N --> C["candidate, or a skip with its blocked reason"]
     E --> C
+    B --> C
 ```
 
 A synapse visit resolves its
@@ -368,7 +376,8 @@ The pool is walked in full, and the **records** are ready for it: a screen
 record and a full-corpus verdict may both be keyed by a visit key, and every
 still-present filter in the learnings cache matches a synapse key against the
 creature's synapses (#136), and epoch coverage counts one (#137): a synapse
-visit is in the denominator, so an edge the run has not reached reads as
+visit is in the denominator (one per pair, plus one bare-deletion visit per
+eligible pair, both from `sweep::edge_visits`), so an edge the run has not reached reads as
 honestly unchecked.
 
 `Event::Start` still carries `synapse_visits_deferred`, beside the
@@ -395,7 +404,9 @@ wrapper): a distinct pair that
   min for a measured hidden neuron or input wire, `0` for a constant).
 
 Ranked edges sort by `|weight| × source range`, smallest first, ties broken by
-visit key, and take the first synapse slots of the even interleave with hidden
+visit key. A pair's [bare-deletion key](#bare-synapse-deletions) shares its
+product, so on a ranked pair it sits immediately after its compensated key; on
+any other pair it falls in the explore-key tail. Ranked edges take the first synapse slots of the even interleave with hidden
 neurons. Under a ranking strategy every other pair follows them in the
 remaining synapse slots, in explore-key order. Under the random control (the
 default) every slot the ranked edges do not take, neuron or synapse, is filled
@@ -422,6 +433,45 @@ A ranked edge is treated differently at three points:
   edge never joins a bundle, and a cohort whose winners are all ranked edges
   builds no bundles (the carried pool included), so one losing edge cannot hide
   the rest.
+
+### Bare synapse deletions
+
+Issue #309. Folding the source's mean into the target's bias is not bit-exact,
+so a compensated cut whose complexity saving is about `1e-8` can lose on the
+sampled screen, and because its visit key is just the pair, that loser verdict
+retired the pair without the plain deletion ever being scored. Each **eligible**
+pair therefore has a second visit key, `synapse␟from␟to␟bare`.
+
+Its candidate (`prune::delete_synapse`) removes only that synapse: the target's
+bias is unchanged, no neuron is removed and no cleanup runs. It still passes
+`validate_creature`, and its `PruneDetail` names the target under `uncompensated`
+with the reason `bare-deletion` and the transform as approximate. This is the
+one edit Ockham makes itself rather than through core, which has no
+uncompensated request (its `prune_synapse` still folds a constant source's value
+with no statistics).
+
+A pair is eligible (`ordering::EdgeShape::bare_deletable`) when
+
+- it carries exactly one synapse, untyped (standard role), so `IF`-role and
+  other typed edges are not eligible;
+- the destination has a smooth squash (the `has_smooth_squash` rule ranked edges
+  use: not an aggregate such as MINIMUM, MAXIMUM or IF, and not STEP, BIPOLAR or
+  another discontinuous squash);
+- the destination has at least three incoming synapses, so its fan stays at two
+  or more and the last inward synapse is never deleted; and
+- the source has at least two outgoing synapses, so the source neuron stays.
+
+The compensated visit is unchanged and stays its own candidate. The two are
+screened, scored and accepted separately: each key has its own screen record and
+cached verdict, and a verdict filed for one never suppresses the other. An older
+binary parses a bare key as no edge and filters it out of cache reads, so
+mixed-version hosts are unaffected.
+
+A ranked bare deletion is treated like any [ranked edge](#ranked-edges): the
+lenient ranked screen, its own cohort, and acceptance on any strictly higher
+paired full-corpus score. An unranked one keeps the ordinary screen threshold
+and `--min-improvement` floor. Either is accepted only on its own full-corpus
+score against the creature it was cut from.
 
 ### Accepting a pure synapse win
 

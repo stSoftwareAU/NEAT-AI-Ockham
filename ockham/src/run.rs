@@ -4830,12 +4830,13 @@ mod tests {
     /// the pool is already checked — otherwise the unchecked-first ordering is
     /// answering a different question.
     fn seed_synapse_screens(store: &LearningsStore, uuids: &[&str], unix_secs: u64) {
-        for syn in &hidden_creature(uuids).synapses {
+        // Every edge visit, bare deletions included (Issue #309).
+        for key in crate::sweep::edge_visits(&hidden_creature(uuids)) {
             store
                 .append_screen(&Screened {
                     blocked_reason: Default::default(),
                     version: crate::learnings::SCREENS_FORMAT_VERSION,
-                    uuid: crate::sweep::synapse_key(&syn.from_uuid, &syn.to_uuid),
+                    uuid: key,
                     kind: "synapse".into(),
                     outcome: ScreenOutcomeKind::Loser,
                     unix_secs,

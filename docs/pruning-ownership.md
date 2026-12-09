@@ -54,7 +54,8 @@ the issue thread that stated them:
 - invalid candidates never reach the scorer;
 - `validation-failed` after a supported prune is a rewrite-engine bug, not a
   normal outcome;
-- Ockham owns candidate choice/scoring, not structural-rewrite semantics.
+- Ockham owns candidate choice/scoring, not structural-rewrite semantics (one
+  exception: the bare synapse deletion below).
 
 Each one is enforced by named structure in core rather than by convention, and
 `ockham/tests/pruning_ownership.rs` asserts them against the neat-core release
@@ -81,6 +82,7 @@ implementation of each in the same migration:
 | Hidden-neuron prune | `prune::prune_hidden_neuron` → core `prune_neuron`. `ablation::ablate_mean` is gone. |
 | Neighbourhood group cut (#108) | `prune::prune_hidden_group` → core `prune_neuron`, one member at a time against the creature the last request returned. `ablation::ablate_group` is gone. |
 | Synapse prune (#133, #135) | `prune::prune_edge` → core `prune_synapse`, choosing the first listed role of a pair. `prune::prune_edge_by_key` requires the exact `(from, to, role)` for research allocation. Both use the same compensation, reporting and validation path. `ablation::ablate_synapse` is gone. |
+| Bare synapse deletion (#309) | `prune::delete_synapse`, **Ockham's own** — the one rewrite it keeps. It removes only the one synapse: no bias fold, no neuron removed, no cleanup. `validate_creature` still checks it and its `PruneDetail` names the target under `uncompensated` with reason `bare-deletion`, approximate. Core has no uncompensated request (`prune_synapse` still folds a constant source's value with no statistics), so the plain deletion cannot be asked of it. |
 
 Ockham keeps what core does not own: which candidate to try, the statistics it
 measures, the sampled screen, the full-corpus scoring, bundling and replay, the

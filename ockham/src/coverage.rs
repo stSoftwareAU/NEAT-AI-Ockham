@@ -1554,16 +1554,13 @@ fn hidden_uuids(creature: &CreatureExport) -> Vec<&str> {
         .collect()
 }
 
-/// One [`crate::sweep::synapse_key`] per ordered endpoint pair (Issue #137).
+/// The edge visits: one [`crate::sweep::synapse_key`] per ordered endpoint pair
+/// plus one bare deletion per eligible pair (Issue #137, #309).
 ///
 /// The edge half of the coverage population, deduplicated exactly as the sweep
 /// pool builds it (#135): a repeated pair is one visit, never two.
 fn synapse_visits(creature: &CreatureExport) -> HashSet<String> {
-    creature
-        .synapses
-        .iter()
-        .map(|s| crate::sweep::synapse_key(&s.from_uuid, &s.to_uuid))
-        .collect()
+    crate::sweep::edge_visits(creature).into_iter().collect()
 }
 
 /// Every visit `creature` puts in the coverage denominator (Issue #137).
