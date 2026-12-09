@@ -1000,9 +1000,16 @@ fn ockham_loop(
                     ));
                     screens = epoch;
                 }
-                Err(e) => log::warn(&format!(
-                    "screen coverage unreadable ({e}); continuing without it"
-                )),
+                Err(e) => {
+                    // The reason travels with the report, so the lifetime line
+                    // says why its figures are missing (Issue #317).
+                    screen_history = crate::coverage::ScreenHistory::unavailable(format!(
+                        "screen records unreadable: {e}"
+                    ));
+                    log::warn(&format!(
+                        "screen coverage unreadable ({e}); continuing without it"
+                    ));
+                }
             }
             // Completed passes over this epoch (Issue #140). Reporting only, so
             // an unreadable marker log costs the pass figures and nothing else
@@ -1114,7 +1121,9 @@ fn ockham_loop(
     // Coverage is fleet state, so it reprioritises the sweep one layer above
     // the ordering strategies — after the identity above is already fixed.
     let unchecked_first = config.unchecked_first_enabled();
-    let mut progress = crate::coverage::ScreenProgress::new(&screens);
+    // Classified against the store as read, before this run's own records are
+    // merged into it at report time (Issue #317).
+    let mut progress = crate::coverage::ScreenProgress::new(&screens).with_history(&screen_history);
     // How far each visit got, stage by stage (Issue #162). `progress` counts
     // the visits themselves, so the funnel head is taken from it at the end
     // rather than counted twice here.
@@ -2371,13 +2380,15 @@ fn ockham_loop(
                 }
             })
             .unwrap_or(epoch_passes_at_open + passes_filed);
-        let passes = crate::coverage::Passes::measured(
+        let mut passes = crate::coverage::Passes::measured(
             restarts,
             completed_epoch,
             progress.visit_counts(),
             progress.revisit_counts(),
             cov.checkable,
         );
+        // Where the attempts were first reached, when a store was read (#317).
+        passes.origins = progress.origins();
         // Rates over the run's **measured** wall clock (Issue #162), never the
         // configured timeout: a run that stopped on its experiment cap, lost a
         // cohort to the deadline or spent most of its budget in replay still
@@ -2420,20 +2431,28 @@ fn ockham_loop(
         // The GRQ-facing commit-description artefacts (Issues #40, #59). A
         // write fault warns rather than failing the run, matching the learnings
         // cache: coverage is reporting, and reporting must never lose pruning.
+        // The records this run filed are history too, and its own epoch must
+        // appear in its own history line (Issue #102) and in its lifetime
+        // figures (Issue #317).
+        screen_history.merge(&screens);
         let report = crate::coverage::CoverageReport {
             coverage: cov,
             newly_screened,
             winners: winners.has_any().then_some(winners),
             corpus_identity: Some(corpus.identity.clone()),
-            history: Some({
-                // The records this run filed are history too, and its own
-                // epoch must appear in its own history line (Issue #102).
-                screen_history.merge(&screens);
-                screen_history.over(&incumbent.creature)
-            })
-            .filter(crate::coverage::History::has_any),
+            history: Some(screen_history.over(&incumbent.creature))
+                .filter(crate::coverage::History::has_any),
             passes: Some(passes),
             throughput: Some(throughput),
+            // Lifetime coverage across every epoch, or why it is unavailable
+            // (Issue #317). Reporting only: nothing here reorders the sweep.
+            lifetime: Some(screen_history.lifetime(&incumbent.creature, &corpus.identity)),
+            // The ordering the sweep was actually built with (Issue #317).
+            ordering: Some(crate::coverage::OrderingReport {
+                strategy: ordering.effective_strategy().name().to_string(),
+                seed,
+                unchecked_first,
+            }),
             // The one snapshot every final figure is rendered from (#171):
             // `cov`, measured above over the creature the run finished on, and
             // the same value the re-stamped check-in subject carries.
