@@ -121,6 +121,7 @@ fn judge(
             sample_rate: spec.screen_rate,
             sample_phase: 0,
             threshold: 0.0,
+            ranked_threshold: 0.0,
             remaining_after: 0,
             dir: &screen_dir,
         },
@@ -323,6 +324,7 @@ pub fn search_one(
                                 })
                                 .map(|s| s.weight),
                             prune: Some(cut.detail),
+                            range_product: None,
                             stem: "c000".into(),
                             creature: cut.creature,
                         };

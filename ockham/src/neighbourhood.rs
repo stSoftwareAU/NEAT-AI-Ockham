@@ -325,6 +325,7 @@ pub fn group_batch(
                         to_uuid: None,
                         weight: None,
                         prune: Some(built.detail),
+                        range_product: None,
                         stem,
                         creature: built.creature,
                     },

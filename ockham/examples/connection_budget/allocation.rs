@@ -59,7 +59,7 @@ pub fn ranked_edges(
     seed: u64,
 ) -> Result<Vec<RankedEdge>, String> {
     let sensitivity = SensitivityIndex::new(creature);
-    let pair_order: HashMap<_, _> = synapse_order(creature, seed)
+    let pair_order: HashMap<_, _> = synapse_order(creature, stats, seed)
         .into_iter()
         .enumerate()
         .map(|(index, key)| (key, index))

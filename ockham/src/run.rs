@@ -3,7 +3,7 @@
 //! Pruning is not attempted. A later issue wires the 45-minute loop on top of
 //! this gate.
 
-use std::collections::HashSet;
+use std::collections::{HashMap, HashSet};
 use std::path::PathBuf;
 use std::time::Instant;
 
@@ -1334,12 +1334,54 @@ fn ockham_loop(
                 replay_done = true;
                 continue;
             }
+            // A replayed ranked edge (Issue #308) is judged as it was found: on
+            // its own, at the strictly-higher floor, never inside a combined
+            // plan. Rebuilt with `RankedEdges::product`, the same owner the
+            // search loop reads, so an accept below `--min-improvement` is not
+            // re-judged at the floor and filed as a seven-day failure.
+            let range_products: HashMap<String, f64> = {
+                let edges = crate::ordering::RankedEdges::new(&incumbent.creature, &activation);
+                applied
+                    .iter()
+                    .filter_map(|u| {
+                        let (from, to) = crate::sweep::parse_synapse_key(u)?;
+                        Some((u.clone(), edges.product(from, to)?))
+                    })
+                    .collect()
+            };
+            let (ranked_applied, plain_applied): (Vec<String>, Vec<String>) = applied
+                .iter()
+                .cloned()
+                .partition(|u| range_products.contains_key(u));
+            // The count covers every win that replays across the passes; a ranked edge is scored alone, so the rest wait for a later pass.
             log::info(&format!(
-                "replay: combining {} of {} known win(s) still on incumbent ({accepted_only} applied elsewhere, {confirmed_only} confirmed only, {from_history} from older corpus epochs — re-scored here)",
+                "replay: {} of {} known win(s) still on incumbent ({accepted_only} applied elsewhere, {confirmed_only} confirmed only, {from_history} from older corpus epochs — re-scored here)",
                 applied.len(),
                 wins.len()
             ));
-            let plans = replay_plans(&applied);
+            if !ranked_applied.is_empty() {
+                log::detail(&format!(
+                    "replay: {} ranked edge(s), each scored alone in its own cohort",
+                    ranked_applied.len()
+                ));
+            }
+            // One ranked edge per cohort, with nothing else beside it: a cohort
+            // names one winner and files every other individual `Rejected` with
+            // its own delta, so a second ranked edge that gained 1e-8 would be
+            // filed under the floor and suppressed for seven days, as would one
+            // that lost to a combined plan. The edges left over replay in the
+            // passes that follow, each in its own cohort.
+            let lone_ranked: Option<&String> = ranked_applied.first();
+            let plans = if lone_ranked.is_some() {
+                Vec::new()
+            } else {
+                replay_plans(&plain_applied)
+            };
+            let group_plans: Vec<Vec<String>> = if lone_ranked.is_some() {
+                Vec::new()
+            } else {
+                group_plans
+            };
             if plans.len() > 1 {
                 log::detail(&format!(
                     "replay: combined plan plus {} shrink step(s), smallest {} cut(s)",
@@ -1347,17 +1389,19 @@ fn ockham_loop(
                     plans.last().map_or(0, Vec::len)
                 ));
             }
-            let sampled: Vec<SampledWinner> = if plans.is_empty() && !applied.is_empty() {
-                match propose(
-                    &incumbent.creature,
-                    &activation,
-                    &replay_merges,
-                    &applied[0],
-                ) {
-                    Ok(proposed) => vec![SampledWinner {
+            // Scored as individuals: the lone ranked edge, or the one plain win
+            // when there is nothing to combine it with.
+            let mut singles: Vec<&String> = lone_ranked.into_iter().collect();
+            if plans.is_empty() && lone_ranked.is_none() {
+                singles.extend(plain_applied.iter());
+            }
+            let mut sampled: Vec<SampledWinner> = Vec::new();
+            for uuid in singles {
+                match propose(&incumbent.creature, &activation, &replay_merges, uuid) {
+                    Ok(proposed) => sampled.push(SampledWinner {
                         candidate: SweepCandidate {
-                            members: vec![applied[0].clone()],
-                            uuid: applied[0].clone(),
+                            members: vec![uuid.clone()],
+                            uuid: uuid.clone(),
                             permutation_index: 0,
                             kind: proposed.kind,
                             merged_with: proposed.merged_with,
@@ -1365,29 +1409,30 @@ fn ockham_loop(
                             to_uuid: proposed.to_uuid,
                             weight: proposed.weight,
                             prune: proposed.prune,
+                            range_product: range_products.get(uuid).copied(),
                             stem: "r000".into(),
                             creature: proposed.creature,
                         },
                         score: 0.0,
                         baseline_score: 0.0,
                         delta: 1.0,
-                    }],
+                    }),
                     Err(reason) => {
-                        log::detail(&format!("replay: skip {}: {reason}", applied[0]));
-                        replay_skipped.insert(applied[0].clone());
-                        continue;
+                        log::detail(&format!("replay: skip {uuid}: {reason}"));
+                        replay_skipped.insert(uuid.clone());
                     }
                 }
-            } else {
-                Vec::new()
-            };
+            }
+            if sampled.is_empty() && plans.is_empty() && group_plans.is_empty() {
+                continue;
+            }
             // Replay is not sized by `--max-full`: after Issue #54 that flag
             // caps individual scoring in the search loop, and using it for a
             // replay probe was always a conflation. Nor is the replay cohort
             // trimmed to the wall clock (Issue #58): it runs first, with the
             // whole budget in front of it, and `MAX_REPLAY_PLANS` plus
             // `REPLAY_PROBE_LIMIT` already bound it.
-            let probe_n = REPLAY_PROBE_LIMIT.min(applied.len());
+            let probe_n = REPLAY_PROBE_LIMIT.min(plain_applied.len());
             experiments += 1;
             let mut extra_plans = plans;
             if !group_plans.is_empty() {
@@ -1420,12 +1465,12 @@ fn ockham_loop(
                     cost.observe_full(full.full_ms, full.entries());
                     tally.observe(&full, config.min_improvement);
                     journal_full(&journal_path, &full, clock, started)?;
-                    if full.winner.is_none() && sampled.is_empty() && applied.len() > 1 {
+                    if full.winner.is_none() && sampled.is_empty() && plain_applied.len() > 1 {
                         log::info(&format!(
                             "replay: every plan missed; probing {probe_n} known win(s) individually"
                         ));
                         let mut probe = Vec::new();
-                        for uuid in applied.iter().take(probe_n) {
+                        for uuid in plain_applied.iter().take(probe_n) {
                             match propose(&incumbent.creature, &activation, &merges, uuid) {
                                 Ok(proposed) => probe.push(SampledWinner {
                                     candidate: SweepCandidate {
@@ -1438,6 +1483,7 @@ fn ockham_loop(
                                         to_uuid: proposed.to_uuid,
                                         weight: proposed.weight,
                                         prune: proposed.prune,
+                                        range_product: None,
                                         stem: "r000".into(),
                                         creature: proposed.creature,
                                     },
@@ -1672,13 +1718,26 @@ fn ockham_loop(
         }
         // Tagged neurons are candidates like any other (#63); `meta.neuron_tags`
         // is still read below for the informational coverage count.
-        let (mut candidates, skips) = sweep.fill_batch_avoiding(
-            &incumbent.creature,
-            &activation,
-            &merges,
-            config.candidates,
-            &avoid,
-        );
+        // A ranked edge (Issue #308) is a batch of its own, so its screen and
+        // full cohort carry nothing else. The coverage tail full-scores nothing,
+        // so a singleton batch there would only waste screen calls.
+        let (mut candidates, skips) = if coverage_tail {
+            sweep.fill_batch_avoiding(
+                &incumbent.creature,
+                &activation,
+                &merges,
+                config.candidates,
+                &avoid,
+            )
+        } else {
+            sweep.fill_batch_ranked_alone(
+                &incumbent.creature,
+                &activation,
+                &merges,
+                config.candidates,
+                &avoid,
+            )
+        };
         pass_candidates += candidates.len();
         // What the sweep reached, whatever came of it (Issue #140). Filing a
         // screen record is not the same as visiting: a revisit files nothing,
@@ -1720,7 +1779,8 @@ fn ockham_loop(
         // coverage it drives are untouched, because a group screen says nothing
         // about whether its members are removable one at a time.
         let mut group_candidates = 0usize;
-        if config.group_cuts {
+        // Never beside a ranked edge: it is scored alone (Issue #308).
+        if config.group_cuts && candidates.iter().all(|c| c.range_product.is_none()) {
             let groups = crate::neighbourhood::group_batch(
                 &incumbent.creature,
                 &activation,
@@ -3202,6 +3262,15 @@ mod tests {
     /// retire every relay at once; a test that counts one neuron per accept
     /// asks for a squash the splice leaves in place.
     fn hidden_creature_with(uuids: &[&str], squash: &str) -> CreatureExport {
+        // Inside the band that already lost (Issue #308), so no edge into the
+        // output is a ranked one: these fixtures are about batches of many
+        // candidates, and a ranked edge is a batch of its own.
+        hidden_creature_weighted(uuids, squash, crate::ordering::RANKED_EDGE_LOST_BAND.0)
+    }
+
+    /// [`hidden_creature_with`] with every hidden-to-output edge at `out_weight`.
+    /// At weight 1.0 those edges are ranked edges (Issue #308).
+    fn hidden_creature_weighted(uuids: &[&str], squash: &str, out_weight: f64) -> CreatureExport {
         let mut neurons: Vec<neat_core::NeuronExport> = uuids
             .iter()
             .map(|u| crate::fixtures::neuron("hidden", u, 0.0, Some(squash)))
@@ -3215,7 +3284,7 @@ mod tests {
         let mut synapses = Vec::new();
         for u in uuids {
             synapses.push(crate::fixtures::synapse("input-0", u, 1.0));
-            synapses.push(crate::fixtures::synapse(u, "output-0", 1.0));
+            synapses.push(crate::fixtures::synapse(u, "output-0", out_weight));
         }
         crate::fixtures::creature(1, 1, neurons, synapses)
     }
@@ -4995,6 +5064,321 @@ mod tests {
         }
     }
 
+    /// Issue #308: a ranked single-synapse edge gains one synapse of complexity
+    /// (~1e-8), far below the default `min_improvement` of 1e-6. It is screened
+    /// and full-scored alone and accepted on any strictly higher full score.
+    #[test]
+    fn a_ranked_edge_is_accepted_on_a_gain_below_min_improvement() {
+        use crate::fixtures::{creature, neuron, synapse};
+        let tmp = tempfile::tempdir().unwrap();
+        let incumbent = creature(
+            1,
+            1,
+            vec![
+                neuron("hidden", "h1", 0.0, Some("TANH")),
+                neuron("hidden", "h2", 0.0, Some("TANH")),
+                neuron("hidden", "h3", 0.0, Some("TANH")),
+                neuron("hidden", "d", 0.0, Some("TANH")),
+                neuron("output", "output-0", 0.0, Some("IDENTITY")),
+            ],
+            vec![
+                synapse("input-0", "h1", 1.0),
+                synapse("input-0", "h2", 1.0),
+                synapse("input-0", "h3", 1.0),
+                synapse("h1", "d", 0.5),
+                synapse("h2", "d", 0.5),
+                synapse("h3", "d", 0.5),
+                synapse("d", "output-0", 1.0),
+            ],
+        );
+        let creature_path = tmp.path().join("creature.json");
+        std::fs::write(
+            &creature_path,
+            neat_core::creature_to_json_pretty(&incumbent).unwrap(),
+        )
+        .unwrap();
+        let train = tmp.path().join("train");
+        std::fs::create_dir(&train).unwrap();
+        write_bin_file(
+            &train.join("0.bin"),
+            &[(vec![1.0f32], vec![1.0f32]), (vec![2.0], vec![2.0])],
+        )
+        .unwrap();
+        let cfg = OckhamConfig {
+            creature: creature_path,
+            training_data: train,
+            output_dir: tmp.path().join("out"),
+            timeout: Duration::from_secs(30),
+            max_experiments: Some(40),
+            seed: Some(1),
+            candidates: 4,
+            screen_sample_rate: Some(0.5),
+            ..test_defaults()
+        };
+        assert_eq!(cfg.min_improvement, crate::config::DEFAULT_MIN_IMPROVEMENT);
+        // Only the first full-scored entry gains, and by one synapse's worth.
+        // Every unranked candidate scores flat on the sample, so the screen
+        // drops it and only a ranked edge can reach the full corpus.
+        let mut stem_scores = std::collections::BTreeMap::new();
+        stem_scores.insert("i000".to_string(), 0.50 + 1e-8);
+        let scorer = ScriptedScorer {
+            stem_scores,
+            ..ScriptedScorer::ok(0.50, 0.50)
+        };
+        let run = establish_run(&cfg, &scorer).unwrap();
+        assert!(run.accepts >= 1, "accepts {}", run.accepts);
+        let best: CreatureExport = serde_json::from_str(
+            &std::fs::read_to_string(cfg.output_dir.join("best.json")).unwrap(),
+        )
+        .unwrap();
+        // The edge's source fed nothing else, so cleanup strands it with the edge.
+        assert_eq!(
+            best.neurons
+                .iter()
+                .filter(|n| n.neuron_type == "hidden")
+                .count(),
+            3,
+            "{:?}",
+            best.neurons
+        );
+        assert_eq!(
+            best.synapses.iter().filter(|s| s.to_uuid == "d").count(),
+            2,
+            "a ranked edge into d was cut: {:?}",
+            best.synapses
+        );
+    }
+
+    /// A creature where `h1`, `h2` and `h3` feed `d` and `d` feeds the output:
+    /// every edge into `d` is a ranked edge (Issue #308).
+    fn ranked_fan_paths(tmp: &std::path::Path) -> (std::path::PathBuf, std::path::PathBuf) {
+        use crate::fixtures::{creature, neuron, synapse};
+        let incumbent = creature(
+            1,
+            1,
+            vec![
+                neuron("hidden", "h1", 0.0, Some("TANH")),
+                neuron("hidden", "h2", 0.0, Some("TANH")),
+                neuron("hidden", "h3", 0.0, Some("TANH")),
+                neuron("hidden", "d", 0.0, Some("TANH")),
+                neuron("output", "output-0", 0.0, Some("IDENTITY")),
+            ],
+            vec![
+                synapse("input-0", "h1", 1.0),
+                synapse("input-0", "h2", 1.0),
+                synapse("input-0", "h3", 1.0),
+                synapse("h1", "d", 0.5),
+                synapse("h2", "d", 0.5),
+                synapse("h3", "d", 0.5),
+                synapse("d", "output-0", 1.0),
+            ],
+        );
+        let creature_path = tmp.join("creature.json");
+        std::fs::write(
+            &creature_path,
+            neat_core::creature_to_json_pretty(&incumbent).unwrap(),
+        )
+        .unwrap();
+        let train = tmp.join("train");
+        std::fs::create_dir(&train).unwrap();
+        write_bin_file(
+            &train.join("0.bin"),
+            &[(vec![1.0f32], vec![1.0f32]), (vec![2.0], vec![2.0])],
+        )
+        .unwrap();
+        (creature_path, train)
+    }
+
+    /// Issue #308, replay: a ranked edge an earlier run accepted on a one-synapse
+    /// gain (`full_delta` ~1e-8, under `--min-improvement`) is replayed on its
+    /// own at the strictly-higher floor. Rebuilt as an ordinary candidate it
+    /// would be re-judged at the 1e-6 floor and filed as a seven-day failure.
+    #[test]
+    fn a_replayed_ranked_edge_is_cut_again_not_filed_as_rejected() {
+        let tmp = tempfile::tempdir().unwrap();
+        let (creature, train) = ranked_fan_paths(tmp.path());
+        let learnings_dir = tmp.path().join("learnings");
+        let store = screens_store(&learnings_dir, &train);
+        let edge = crate::sweep::synapse_key("h1", "d");
+        store
+            .append(&crate::learnings::Learning {
+                version: crate::learnings::LEARNINGS_FORMAT_VERSION,
+                uuid: edge.clone(),
+                kind: "synapse".into(),
+                outcome: Outcome::Accepted,
+                unix_secs: 10,
+                host: "t".into(),
+                full_delta: Some(1e-8),
+                group: None,
+            })
+            .unwrap();
+        let cfg = OckhamConfig {
+            creature,
+            training_data: train,
+            output_dir: tmp.path().join("out"),
+            timeout: Duration::from_secs(30),
+            max_experiments: Some(1),
+            seed: Some(1),
+            candidates: 4,
+            learnings_dir: Some(learnings_dir),
+            learnings_host: Some("t".into()),
+            ..test_defaults()
+        };
+        assert_eq!(cfg.min_improvement, crate::config::DEFAULT_MIN_IMPROVEMENT);
+        let mut stem_scores = std::collections::BTreeMap::new();
+        stem_scores.insert("i000".to_string(), 0.50 + 1e-8);
+        let scorer = ScriptedScorer {
+            stem_scores,
+            ..ScriptedScorer::ok(0.50, 0.50)
+        };
+        let run = establish_run(&cfg, &scorer).unwrap();
+
+        assert_eq!(run.accepts, 1, "the replayed edge is cut again");
+        assert_eq!(run.stop_reason, "replay-accepts");
+        let best: CreatureExport = serde_json::from_str(
+            &std::fs::read_to_string(cfg.output_dir.join("best.json")).unwrap(),
+        )
+        .unwrap();
+        assert_eq!(
+            best.synapses.iter().filter(|s| s.to_uuid == "d").count(),
+            2,
+            "the ranked edge into d is gone: {:?}",
+            best.synapses
+        );
+        assert!(
+            store
+                .load()
+                .unwrap()
+                .iter()
+                .all(|l| l.outcome != Outcome::Rejected),
+            "an accept below --min-improvement must not be filed as a failure"
+        );
+    }
+
+    /// Issue #308, replay: two ranked edges that each gained 1e-8 are never swept
+    /// into one combined plan, and never share a cohort — the cohort's one
+    /// loser would be filed `Rejected` with a delta under the floor and so
+    /// suppressed for seven days. Each replays alone; the edge not chosen this
+    /// pass keeps its `Accepted` record and stays replayable.
+    #[test]
+    fn replayed_ranked_edges_are_scored_alone_not_in_a_combined_plan() {
+        let tmp = tempfile::tempdir().unwrap();
+        let (creature, train) = ranked_fan_paths(tmp.path());
+        let learnings_dir = tmp.path().join("learnings");
+        let store = screens_store(&learnings_dir, &train);
+        for (i, from) in ["h1", "h2"].into_iter().enumerate() {
+            store
+                .append(&crate::learnings::Learning {
+                    version: crate::learnings::LEARNINGS_FORMAT_VERSION,
+                    uuid: crate::sweep::synapse_key(from, "d"),
+                    kind: "synapse".into(),
+                    outcome: Outcome::Accepted,
+                    unix_secs: 10 + i as u64,
+                    host: "t".into(),
+                    full_delta: Some(1e-8),
+                    group: None,
+                })
+                .unwrap();
+        }
+        let cfg = OckhamConfig {
+            creature,
+            training_data: train,
+            output_dir: tmp.path().join("out"),
+            timeout: Duration::from_secs(30),
+            max_experiments: Some(1),
+            seed: Some(1),
+            candidates: 4,
+            learnings_dir: Some(learnings_dir),
+            learnings_host: Some("t".into()),
+            ..test_defaults()
+        };
+        // Every cohort's first individual gains 1e-8: with two ranked edges in
+        // one cohort the second would be filed `Rejected` at that delta.
+        let mut stem_scores = std::collections::BTreeMap::new();
+        stem_scores.insert("i000".to_string(), 0.50 + 1e-8);
+        stem_scores.insert("i001".to_string(), 0.50 + 1e-8);
+        let scorer = ScriptedScorer {
+            stem_scores,
+            ..ScriptedScorer::ok(0.50, 0.50)
+        };
+        let run = establish_run(&cfg, &scorer).unwrap();
+        let journal = std::fs::read_to_string(cfg.output_dir.join("experiments.jsonl")).unwrap();
+        assert!(
+            journal.contains(r#""individuals":1,"bundles":0"#),
+            "one ranked edge per cohort, no combined plan: {journal}"
+        );
+        assert!(
+            !journal.contains(r#""individuals":2"#),
+            "two ranked edges shared a cohort: {journal}"
+        );
+        assert_eq!(run.accepts, 1, "the replayed edge is cut");
+        let known = store.load().unwrap();
+        assert!(
+            known.iter().all(|l| l.outcome != Outcome::Rejected),
+            "an edge that lost no cohort is not filed as a failure: {known:?}"
+        );
+        // The newest record replays first; the other is still a confirmed win.
+        let best: CreatureExport = serde_json::from_str(
+            &std::fs::read_to_string(cfg.output_dir.join("best.json")).unwrap(),
+        )
+        .unwrap();
+        let left: Vec<String> = crate::learnings::ranked_confirmed(&known, &best, 1e-6)
+            .into_iter()
+            .map(|c| c.uuid)
+            .collect();
+        assert_eq!(
+            left,
+            vec![crate::sweep::synapse_key("h1", "d")],
+            "the unchosen edge remains replayable"
+        );
+    }
+
+    /// Issue #308, coverage tail: the tail files screen records and full-scores
+    /// nothing, so it screens a ranked edge like any other visit rather than at
+    /// the ranked threshold. On this creature every hidden-to-output edge ranks
+    /// and the tail still advances coverage over all of them, as before.
+    #[test]
+    fn the_coverage_tail_screens_ranked_edges_like_any_other_visit() {
+        let tmp = tempfile::tempdir().unwrap();
+        let uuids = ["h_a", "h_b", "h_c", "h_d", "h_e"];
+        let creature = tmp.path().join("creature.json");
+        // Weight 1.0 into the output: these edges rank.
+        let c = hidden_creature_weighted(&uuids, "IDENTITY", 1.0);
+        std::fs::write(&creature, neat_core::creature_to_json_pretty(&c).unwrap()).unwrap();
+        let train = tmp.path().join("train");
+        std::fs::create_dir(&train).unwrap();
+        write_bin_file(
+            &train.join("0.bin"),
+            &[(vec![1.0f32], vec![1.0f32]), (vec![2.0], vec![2.0])],
+        )
+        .unwrap();
+        let learnings_dir = tmp.path().join("learnings");
+        let store = screens_store(&learnings_dir, &train);
+        seed_verdicts(&store, &[("h_a", Outcome::Accepted, None, 10)]);
+        let cfg = coverage_tail_cfg(creature, train, tmp.path().join("out"), learnings_dir, 2, 4);
+        let scorer = ScriptedScorer {
+            baseline_score: 0.50,
+            candidate_score: Some(0.80),
+            ..ScriptedScorer::ok(0.50, 0.50)
+        };
+        let run = establish_run(&cfg, &scorer).unwrap();
+
+        assert_eq!(run.stop_reason, "replay-accepts");
+        let mut screened = screened_this_run(&store, 10);
+        screened.dedup();
+        assert_eq!(
+            screened.len(),
+            6,
+            "the tail files a record for every visit it reaches: {screened:?}"
+        );
+        assert!(
+            screened
+                .iter()
+                .any(|v| v.ends_with("output-0") && crate::sweep::parse_synapse_key(v).is_some()),
+            "an edge into the output is among the tail's visits: {screened:?}"
+        );
+    }
+
     /// Issue #91: an accept ended the run the moment it landed, so every run
     /// that replayed a known win screened nothing — nine consecutive
     /// GRQ-sampler check-ins reported `progress: 0 newly screened this run`
@@ -5075,7 +5459,15 @@ mod tests {
     ) -> (std::path::PathBuf, std::path::PathBuf) {
         use crate::fixtures::{neuron, synapse};
         let mut synapses: Vec<neat_core::SynapseExport> = (0..inputs)
-            .map(|i| synapse(&format!("input-{i}"), "h_a", 1.0))
+            // Inside the band that already lost (Issue #308): none of these is a
+            // ranked edge, which would be a batch of its own.
+            .map(|i| {
+                synapse(
+                    &format!("input-{i}"),
+                    "h_a",
+                    crate::ordering::RANKED_EDGE_LOST_BAND.0,
+                )
+            })
             .collect();
         synapses.push(synapse("h_a", "output-0", 1.0));
         let c = crate::fixtures::creature(
@@ -9123,13 +9515,25 @@ mod tests {
         swept.assert_nothing_blocked("aggregate_blocked_paths");
     }
 
+    /// `creature` with every edge into the output moved into the band that
+    /// already lost (Issue #308), so none is ranked: the sweep tests count
+    /// whole batches, and a ranked edge is a batch of its own.
+    fn without_ranked_edges(mut creature: CreatureExport) -> CreatureExport {
+        for s in &mut creature.synapses {
+            if s.to_uuid == "output-0" {
+                s.weight = crate::ordering::RANKED_EDGE_LOST_BAND.0;
+            }
+        }
+        creature
+    }
+
     /// `wide_creature` with an aggregate squash on every hidden neuron.
     #[test]
     fn the_wide_fixture_with_an_aggregate_squash_blocks_nothing() {
         let tmp = tempfile::tempdir().unwrap();
         let swept = sweep_fixture(
             tmp.path(),
-            &crate::fixtures::wide_creature(2, 3, "MEAN"),
+            &without_ranked_edges(crate::fixtures::wide_creature(2, 3, "MEAN")),
             Measurement::Measured,
         );
         swept.assert_nothing_blocked("wide_creature (MEAN)");
@@ -9141,7 +9545,7 @@ mod tests {
         let tmp = tempfile::tempdir().unwrap();
         let swept = sweep_fixture(
             tmp.path(),
-            &crate::fixtures::wide_creature(2, 3, "TANH"),
+            &without_ranked_edges(crate::fixtures::wide_creature(2, 3, "TANH")),
             Measurement::Measured,
         );
         swept.assert_nothing_blocked("wide_creature (TANH)");

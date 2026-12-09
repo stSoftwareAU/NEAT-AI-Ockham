@@ -20,6 +20,11 @@
 //!   rejects only when the sampled Δ is at or below `-reject_margin`; anything
 //!   uncertain — including a tiny improvement — is carried to the next, larger
 //!   sample. That is why a non-final margin must be strictly positive.
+//! * **A ranked edge is only ever rejected as clearly worse.** A single-synapse
+//!   cut [`crate::ordering::RankedEdges::product`] ranks (Issue #308) gains one
+//!   synapse of complexity, which no sample can see, so no stage promotes or
+//!   drops it on a small sampled Δ; it is rejected only at a sampled Δ of
+//!   `-reject_margin` or worse, and the full-corpus score decides the rest.
 //!
 //! Every stage scores the incumbent alongside its candidates in one scorer
 //! call, so the comparison stays apples-to-apples even though successive stages
@@ -58,7 +63,10 @@ pub struct ScreenStage {
     /// Sampled Δ at or below `-reject_margin` is rejected here.
     ///
     /// Ignored on the final stage, which promotes on `--screen-threshold`
-    /// exactly as the fixed-rate control does.
+    /// exactly as the fixed-rate control does. A ranked edge (Issue #308) is
+    /// the exception: it is rejected on every stage, the final one included,
+    /// only at a sampled Δ of `-reject_margin` or worse (the default margin
+    /// when this is `0.0`).
     pub reject_margin: f64,
 }
 
@@ -341,6 +349,15 @@ pub fn screen_progressive(
         } else {
             -stage.reject_margin
         };
+        // A ranked edge (Issue #308) is never promoted or dropped on a sampled
+        // gain it cannot see: it is rejected only when clearly worse, by the
+        // stage's margin, or the default one when the stage carries none.
+        let margin = if stage.reject_margin > 0.0 {
+            stage.reject_margin
+        } else {
+            DEFAULT_SCREEN_REJECT_MARGIN
+        };
+        let ranked_threshold = threshold.min(-margin);
         let phase = cfg.ladder.phase(cfg.batch, index);
         let outcome = screen_batch(
             clock,
@@ -352,6 +369,7 @@ pub fn screen_progressive(
                 sample_rate: stage.rate,
                 sample_phase: phase,
                 threshold,
+                ranked_threshold,
                 remaining_after: cfg.remaining_after,
                 dir: &cfg.ladder.stage_dir(cfg.workspace, cfg.batch, index),
             },
@@ -495,6 +513,7 @@ mod tests {
     fn candidate(stem: &str, uuid: &str) -> SweepCandidate {
         SweepCandidate {
             prune: None,
+            range_product: None,
             merged_with: None,
             from_uuid: None,
             to_uuid: None,
@@ -752,5 +771,57 @@ mod tests {
         )
         .unwrap_err();
         assert!(err.contains("scripted stage failure"), "{err}");
+    }
+
+    /// Issue #308: a ranked edge is only ever rejected as clearly worse, even on
+    /// the single-stage control whose margin is zero.
+    #[test]
+    fn a_ranked_edge_on_the_single_stage_control_is_rejected_only_when_clearly_worse() {
+        let tmp = tempfile::tempdir().unwrap();
+        let scorer = scorer_with(&[
+            ("baseline", 0.90),
+            ("c000", 0.899),
+            ("c001", 0.85),
+            ("c002", 0.899),
+        ]);
+        let l = ScreenLadder::single(0.05).unwrap();
+        let mut barely = candidate("c000", "h_a");
+        barely.range_product = Some(0.4);
+        let mut clearly = candidate("c001", "h_b");
+        clearly.range_product = Some(0.5);
+        let unranked = candidate("c002", "h_c");
+        let out = screen_progressive(
+            &SystemClock,
+            &scorer,
+            tmp.path(),
+            &incumbent(),
+            vec![barely, clearly, unranked],
+            ProgressiveConfig {
+                ladder: &l,
+                threshold: 0.0,
+                batch: 0,
+                remaining_after: 0,
+                workspace: tmp.path(),
+            },
+        )
+        .unwrap();
+        let won: Vec<&str> = out
+            .winners
+            .iter()
+            .map(|w| w.candidate.stem.as_str())
+            .collect();
+        assert_eq!(won, ["c000"], "only the ranked edge at -0.001 is promoted");
+        let lost: Vec<(&str, ScreenRejection)> = out
+            .losers
+            .iter()
+            .map(|l| (l.uuid.as_str(), l.reason))
+            .collect();
+        assert_eq!(
+            lost,
+            [
+                ("h_b", ScreenRejection::ClearlyWorse),
+                ("h_c", ScreenRejection::BelowThreshold)
+            ]
+        );
     }
 }
