@@ -25,7 +25,8 @@ use crate::coverage::VisitCounts;
 pub enum Lifetime {
     /// The screen store was read and the figures were measured from it.
     Available(LifetimeCoverage),
-    /// No figures: the store could not be read, or was never loaded.
+    /// No figures: the store could not be read, was never loaded, or was read
+    /// with part of it skipped, so a key without a record might have one there.
     Unavailable {
         /// Why the figures are missing; rendered beside the line.
         reason: String,
@@ -81,8 +82,8 @@ impl LifetimeCoverage {
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub struct Staleness {
-    /// Named epochs in the chronology, the current one included even when it
-    /// has no records yet.
+    /// Named epochs in the store, the current one included even when it has no
+    /// records yet.
     pub epochs_known: usize,
     /// Visits last checked in the current epoch (0 epochs since).
     pub current_epoch: usize,
@@ -92,8 +93,10 @@ pub struct Staleness {
     pub two_to_four_epochs: usize,
     /// Visits last checked five or more epochs ago.
     pub five_plus_epochs: usize,
-    /// Checked visits whose age cannot be established: a record under an
-    /// unnamed epoch, or a last check chronologically after the current epoch.
+    /// Checked visits whose age the chronology does not establish: a record
+    /// under an unnamed epoch, a last check after the current epoch, a current
+    /// epoch with no records of its own, or epochs first seen in the same
+    /// second that leave the count of epochs between unsettled.
     pub unknown: usize,
     /// The greatest epochs-since among dated visits; `None` when there is none.
     pub oldest_epochs: Option<usize>,

@@ -615,6 +615,17 @@ impl LearningsStore {
     /// record stays on disk — nothing rewrites these files — it simply is not
     /// coverage, and the visit goes back in front of the sweep.
     pub fn load_screens(&self) -> Result<Vec<Screened>, String> {
+        self.load_screens_reporting_gaps()
+            .map(|loaded| loaded.records)
+    }
+
+    /// [`Self::load_screens`], and which legacy directories it had to skip.
+    ///
+    /// A skipped directory still leaves the load `Ok`, so a caller that makes
+    /// claims about the **whole** history (Issue #317: never-checked, staleness
+    /// and visit origins) needs to know the records it holds are not all of
+    /// them.
+    pub fn load_screens_reporting_gaps(&self) -> Result<LoadedScreens, String> {
         let keep = |s: &Screened| {
             matches!(
                 s.version,
@@ -623,17 +634,24 @@ impl LearningsStore {
                     | SCREENS_VISIT_FORMAT_VERSION
             ) && !s.blocked_category().is_some_and(BlockedReason::is_retired)
         };
-        let mut out = load_jsonl(&self.screens_dir(), keep)?;
+        let mut records = load_jsonl(&self.screens_dir(), keep)?;
+        let mut skipped = Vec::new();
         for legacy in self.legacy_screens_dirs()? {
             match load_jsonl(&legacy, keep) {
-                Ok(records) => out.extend(stamp_legacy_identity(records, &legacy)),
-                Err(e) => crate::log::warn(&format!(
-                    "legacy screen coverage unreadable ({e}); skipping {}",
-                    legacy.display()
-                )),
+                Ok(found) => records.extend(stamp_legacy_identity(found, &legacy)),
+                Err(e) => {
+                    crate::log::warn(&format!(
+                        "legacy screen coverage unreadable ({e}); skipping {}",
+                        legacy.display()
+                    ));
+                    skipped.push(legacy.file_name().map_or_else(
+                        || legacy.display().to_string(),
+                        |n| n.to_string_lossy().into_owned(),
+                    ));
+                }
             }
         }
-        Ok(out)
+        Ok(LoadedScreens { records, skipped })
     }
 
     /// Append one screen record to this host's screen file.
@@ -683,6 +701,17 @@ impl LearningsStore {
             hidden,
         }
     }
+}
+
+/// The screen records [`LearningsStore::load_screens_reporting_gaps`] read, and
+/// the legacy directories it skipped because they were unreadable (Issue #317).
+#[derive(Debug, Clone, PartialEq)]
+pub struct LoadedScreens {
+    /// Every record that could be read.
+    pub records: Vec<Screened>,
+    /// Names of the legacy `screens-<identity>` directories that were skipped.
+    /// Empty when the history is complete.
+    pub skipped: Vec<String>,
 }
 
 /// One verdict an **older** corpus epoch established (Issue #101).
@@ -2265,6 +2294,41 @@ mod tests {
             screened_uuids(&loaded, &c),
             HashSet::from(["h_a".to_string(), "h_b".to_string()]),
             "a broken legacy directory must cost only its own records"
+        );
+    }
+
+    /// Issue #317: the skip is still nonfatal, and is now reported, so a
+    /// caller claiming something about the whole history can tell it is partial.
+    #[test]
+    fn a_skipped_legacy_screen_directory_is_reported_beside_the_records() {
+        let dir = tempfile::tempdir().unwrap();
+        write_legacy_screen(dir.path(), "corrupt-corpus", "GRQ-23", "{not json");
+        write_legacy_screen(
+            dir.path(),
+            "good-corpus",
+            "GRQ-24",
+            &legacy_screen_line("h_a", 5),
+        );
+        let store = LearningsStore::new(dir.path(), "new-corpus".into(), "host-a".into());
+        let loaded = store.load_screens_reporting_gaps().unwrap();
+        assert_eq!(loaded.skipped, vec!["screens-corrupt-corpus".to_string()]);
+        assert_eq!(loaded.records.len(), 1);
+        assert_eq!(loaded.records[0].uuid, "h_a");
+
+        let clean = tempfile::tempdir().unwrap();
+        write_legacy_screen(
+            clean.path(),
+            "good-corpus",
+            "GRQ-24",
+            &legacy_screen_line("h_a", 5),
+        );
+        let store = LearningsStore::new(clean.path(), "new-corpus".into(), "host-a".into());
+        assert!(
+            store
+                .load_screens_reporting_gaps()
+                .unwrap()
+                .skipped
+                .is_empty()
         );
     }
 

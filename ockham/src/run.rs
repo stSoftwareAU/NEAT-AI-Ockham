@@ -981,8 +981,8 @@ fn ockham_loop(
         }
         // Coverage only — a screens fault must never stop pruning.
         if let Some(s) = store.as_ref() {
-            match s.load_screens() {
-                Ok(records) => {
+            match s.load_screens_reporting_gaps() {
+                Ok(crate::learnings::LoadedScreens { records, skipped }) => {
                     // Coverage is authoritative only for the corpus it was
                     // measured against (#100): the whole history is read, and
                     // the epoch of the corpus in hand is what counts as
@@ -990,6 +990,16 @@ fn ockham_loop(
                     // fresh epoch at 0/hidden without losing a single record.
                     let history = records.len();
                     screen_history = crate::coverage::ScreenHistory::new(&records);
+                    // A skipped legacy directory leaves the load `Ok` with
+                    // records missing, so a visit with no record may have one
+                    // there. Current-epoch coverage and pruning carry on; only
+                    // the whole-history claims are withheld (Issue #317).
+                    if !skipped.is_empty() {
+                        screen_history = screen_history.with_gaps(format!(
+                            "screen history incomplete: unreadable legacy screen records skipped: {}",
+                            skipped.join(", ")
+                        ));
+                    }
                     let epoch = crate::learnings::current_epoch_screens(records, &corpus.identity);
                     log::info(&format!(
                         "screens: {} of {history} record(s) from {} are current-epoch \
@@ -6295,6 +6305,74 @@ mod tests {
                 },
             }),
             "the origins are classified against the store as the run opened"
+        );
+    }
+
+    /// Issue #317: a legacy screen directory that cannot be read is skipped
+    /// without failing the run, so its records are missing from the history.
+    /// The run carries on and prunes, but never claims what only the whole
+    /// history could establish: no never-checked or staleness figures, and no
+    /// visit origins, where a key with no record might simply have its record
+    /// in the directory that was skipped.
+    #[test]
+    fn a_corrupt_legacy_screen_directory_withholds_lifetime_claims_and_origins() {
+        let tmp = tempfile::tempdir().unwrap();
+        let (creature, train) = hidden_paths(tmp.path(), &["h_a", "h_b"]);
+        let learnings_dir = tmp.path().join("learnings");
+        let legacy = learnings_dir.join("screens-corrupt-corpus");
+        std::fs::create_dir_all(&legacy).unwrap();
+        std::fs::write(legacy.join("GRQ-23.jsonl"), "{not json\n").unwrap();
+
+        let cfg = OckhamConfig {
+            max_experiments: Some(2),
+            ..coverage_files_cfg(
+                creature,
+                train,
+                tmp.path().join("out"),
+                Some(learnings_dir.clone()),
+            )
+        };
+        establish_run(&cfg, &ScriptedScorer::ok(0.50, 0.50))
+            .expect("an unreadable legacy directory must not stop the run");
+
+        let text =
+            std::fs::read_to_string(cfg.output_dir.join(crate::coverage::COVERAGE_TEXT_FILE))
+                .unwrap();
+        assert!(
+            text.contains(
+                "lifetime:  unavailable (screen history incomplete: unreadable legacy screen \
+                 records skipped: screens-corrupt-corpus) — lifetime coverage, staleness and \
+                 visit origins unknown"
+            ),
+            "{text}"
+        );
+        for withheld in ["origin:", "never:", "staleness:"] {
+            assert!(
+                !text.contains(withheld),
+                "{withheld} must be omitted:\n{text}"
+            );
+        }
+        assert!(
+            !text.contains("progress:  0 newly checked"),
+            "the current-epoch sweep carries on: {text}"
+        );
+
+        let report = coverage_report_json(&cfg.output_dir);
+        assert!(
+            matches!(
+                report.lifetime,
+                Some(crate::lifetime::Lifetime::Unavailable { .. })
+            ),
+            "{:?}",
+            report.lifetime
+        );
+        assert_eq!(report.passes.expect("passes is present").origins, None);
+        assert!(report.newly_screened > 0, "{report:?}");
+        assert!(
+            screens_by_epoch(&learnings_dir)
+                .values()
+                .any(|uuids| !uuids.is_empty()),
+            "this run's own records are still filed"
         );
     }
 

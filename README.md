@@ -1659,12 +1659,17 @@ The `sweep:` percentage and strict pass semantics are unchanged.
   last month's training data counts here.
 - **Staleness** (`staleness:`) buckets each checked key by the corpus epochs
   since its last recorded visit: `0` for the current epoch, then `1`, `2-4` and
-  `5+`. Epochs are ordered by chronology. Each named epoch is placed by the
-  earliest record filed under it, and the current epoch takes its own place or,
-  with no records yet, is appended as the newest. A key whose last visit cannot
-  be placed is counted as `unknown` rather than guessed at. That covers a key
-  with a record under an unnamed epoch, and a key whose last epoch sorts after
-  the current one. `oldest` is the largest age among the dated keys.
+  `5+`. The only chronology the store records is the earliest record filed under
+  each named epoch, so an age is given only when that establishes it. An epoch
+  with no records yet has no place in the chronology, and its absence is not
+  evidence that it is the newest, so while the current epoch has no records every
+  checked key is `unknown`. Epochs first seen in the same second are tied, and
+  the corpus identity is never used to break the tie: a key whose newest epoch is
+  tied with an epoch the key was not checked in, and every key not checked in the
+  current epoch when the current epoch is itself tied, is `unknown`. A key
+  checked in the current epoch is `0` whatever else is tied. Also `unknown`: a
+  key with a record under an unnamed epoch, and a key whose last epoch sorts
+  after the current one. `oldest` is the largest age among the dated keys.
 - **Never-checked keys are never stale.** Topology added since the last epoch
   has no record, so it is counted only by `never:`.
 - **Visit origins** (`origin:`) split this run's visit attempts by the store as
@@ -1677,10 +1682,14 @@ The `sweep:` percentage and strict pass semantics are unchanged.
 - **Ordering** (`ordering:`) names the strategy, seed and unchecked-first flag
   the run actually used. It makes no claim about a corpus-seeded policy, which
   is Issue #316 and is still open.
-- **Unavailable.** If the screen log cannot be read, `lifetime:` renders
-  `unavailable (reason)` in place of the three lines, and the line says that
-  lifetime coverage, staleness and visit origins are unknown. The run carries on:
-  pruning and publication are unaffected.
+- **Unavailable.** If the screen log cannot be read, or an unreadable legacy
+  `screens-<identity>` directory had to be skipped so the history is incomplete,
+  `lifetime:` renders `unavailable (reason)` in place of the three lines, the
+  `origin:` line is omitted, and the line says that lifetime coverage, staleness
+  and visit origins are unknown. A key with no record in the records that were
+  read might have its record in the directory that was skipped, so neither
+  never-checked nor first-ever can be claimed. The run carries on with the
+  current-epoch coverage it could read: pruning and publication are unaffected.
 
 `coverage.txt` is pasted verbatim into the commit description, so these lines
 reach it without any change to GRQ. The fields are listed under

@@ -906,11 +906,12 @@ pub struct ScreenHistory {
     /// The earliest `unix_secs` of any record filed under each epoch (Issue
     /// #317). Orders the chronology [`Self::lifetime`] counts epochs along.
     first_seen: HashMap<Option<String>, u64>,
-    /// Why the store could not be read, when it could not (Issue #317).
+    /// Why the store's history cannot be relied on, when it cannot (Issue #317).
     ///
-    /// Set on a history that was never loaded or failed to load, so the
-    /// lifetime figures say so rather than reporting an empty store as
-    /// nothing ever checked.
+    /// Set on a history that was never loaded, failed to load, or was loaded
+    /// with part of it skipped (see [`Self::with_gaps`]), so the lifetime
+    /// figures and visit origins say so rather than reporting a store they
+    /// did not fully read as nothing ever checked.
     unavailable: Option<String>,
 }
 
@@ -951,7 +952,19 @@ impl ScreenHistory {
         }
     }
 
-    /// Whether the store was read, so its figures mean something.
+    /// Mark the history as incomplete: part of the store was skipped, so a
+    /// visit with no record here may have one in what was skipped (Issue #317).
+    ///
+    /// The records already indexed stay in place, so the current-epoch figures
+    /// and [`Self::over`] still work. Only the claims that depend on the whole
+    /// store — never-checked, staleness and visit origins — are withheld, with
+    /// `reason` saying why.
+    pub fn with_gaps(mut self, reason: impl Into<String>) -> Self {
+        self.unavailable = Some(reason.into());
+        self
+    }
+
+    /// Whether the whole store was read, so its lifetime figures mean something.
     pub(crate) fn is_available(&self) -> bool {
         self.unavailable.is_none()
     }
@@ -1017,56 +1030,70 @@ impl ScreenHistory {
 
     /// Lifetime coverage of `creature` across every epoch (Issue #317).
     ///
-    /// Epochs are ordered by the earliest record filed under each, and every
-    /// epoch in the store takes part, not only those that reached this creature.
-    /// The current epoch keeps its own place when it has records. When it has
-    /// none it is appended as the newest, since the store holds no earlier
-    /// record of it.
+    /// Epochs carry no clock of their own, so the only chronology the store
+    /// establishes is the earliest record filed under each. Two epochs with the
+    /// same earliest second are **tied**: second precision cannot say which came
+    /// first, and the opaque corpus identity is never used to break the tie. An
+    /// age is reported only when the chronology establishes it, and is
+    /// `unknown` otherwise.
     ///
-    /// A checked visit is aged by the newest epoch it was checked in. A visit
-    /// with a record under an unnamed epoch, or whose newest epoch comes after
-    /// the current one, cannot be placed in the chronology and is `unknown`
-    /// rather than guessed at. A visit never checked is counted only as never
-    /// checked, so new topology is never reported as stale. Records for visits
-    /// no longer on the creature are ignored.
+    /// A checked visit is aged by the newest epoch it was checked in, counted in
+    /// epochs up to the current one. That count is established only when the
+    /// current epoch has records of its own (an unrecorded epoch has no place in
+    /// the chronology, and its absence is not evidence that it is the newest),
+    /// is not tied with another epoch, and the visit's newest epoch is strictly
+    /// older and not tied with an epoch the visit was not checked in. A visit
+    /// checked in the current epoch is dated at zero. A visit with a record under
+    /// an unnamed epoch, or whose newest epoch comes after the current one, is
+    /// `unknown` too. A visit never checked is counted only as never checked, so
+    /// new topology is never reported as stale. Records for visits no longer on
+    /// the creature are ignored.
     pub fn lifetime(&self, creature: &CreatureExport, current_epoch: &str) -> Lifetime {
         if let Some(reason) = &self.unavailable {
             return Lifetime::Unavailable {
                 reason: reason.clone(),
             };
         }
-        // Named epochs by first record, then by identity. The current epoch is
-        // appended after them all when the store has none of its records.
-        let mut chronology: Vec<(u64, &str)> = self
+        // Named epochs, each with the earliest second it was seen, and how many
+        // epochs share each of those seconds.
+        let named: HashMap<&str, u64> = self
             .first_seen
             .iter()
-            .filter_map(|(epoch, first)| epoch.as_deref().map(|id| (*first, id)))
+            .filter_map(|(epoch, first)| epoch.as_deref().map(|id| (id, *first)))
             .collect();
-        if !chronology.iter().any(|(_, id)| *id == current_epoch) {
-            chronology.push((u64::MAX, current_epoch));
+        let mut tier_size: HashMap<u64, usize> = HashMap::new();
+        for first in named.values() {
+            *tier_size.entry(*first).or_default() += 1;
         }
-        chronology.sort();
-        let index: HashMap<&str, usize> = chronology
-            .iter()
-            .enumerate()
-            .map(|(i, (_, id))| (*id, i))
-            .collect();
-        let current = index[current_epoch];
+        // The current epoch is placed only by records of its own, and only when
+        // no other epoch shares its second.
+        let current_first = named.get(current_epoch).copied();
+        let current_placed = current_first.filter(|first| tier_size.get(first).copied() == Some(1));
+        // Epochs from `first` up to and including the current one, for a tier
+        // whose place in the chronology is established.
+        let age_of_tier = |first: u64| -> Option<usize> {
+            let current = current_placed?;
+            (first < current).then(|| {
+                1 + named
+                    .values()
+                    .filter(|other| **other > first && **other < current)
+                    .count()
+            })
+        };
 
         let hidden: HashSet<&str> = hidden_uuids(creature).into_iter().collect();
         let synapse_keys = synapse_visits(creature);
         let population = visit_population(creature);
 
         // Per population key: whether any record sits under an unnamed epoch,
-        // and the newest chronology index among its named epochs.
-        let mut placed: HashMap<&str, (bool, Option<usize>)> = HashMap::new();
+        // the named epochs it was checked in.
+        let mut placed: HashMap<&str, (bool, Vec<&str>)> = HashMap::new();
         for (epoch, uuids) in &self.by_epoch {
-            let slot = epoch.as_deref().map(|id| index[id]);
             for uuid in uuids.iter().filter(|u| population.contains(u.as_str())) {
-                let (unnamed, newest) = placed.entry(uuid.as_str()).or_insert((false, None));
-                match slot {
+                let (unnamed, epochs) = placed.entry(uuid.as_str()).or_default();
+                match epoch.as_deref() {
                     None => *unnamed = true,
-                    Some(i) => *newest = Some((*newest).map_or(i, |n| n.max(i))),
+                    Some(id) => epochs.push(id),
                 }
             }
         }
@@ -1078,12 +1105,12 @@ impl ScreenHistory {
             ..LifetimeCoverage::default()
         };
         let mut staleness = Staleness {
-            epochs_known: chronology.len(),
+            epochs_known: named.len() + usize::from(current_first.is_none()),
             ..Staleness::default()
         };
         for key in &population {
             let is_neuron = hidden.contains(key.as_str());
-            let Some(&(unnamed, newest)) = placed.get(key.as_str()) else {
+            let Some((unnamed, epochs)) = placed.get(key.as_str()) else {
                 figures.never_checked += 1;
                 if is_neuron {
                     figures.neurons_never_checked += 1;
@@ -1098,9 +1125,26 @@ impl ScreenHistory {
             } else {
                 figures.synapses_checked_ever += 1;
             }
-            match (unnamed, newest) {
-                (false, Some(last)) if last <= current => {
-                    let since = current - last;
+            // The newest second any epoch of this key was first seen, and how
+            // many of the key's epochs share it.
+            let newest = epochs.iter().map(|id| named[id]).max();
+            let age = match (*unnamed, newest) {
+                (false, Some(newest)) if current_first.is_none_or(|current| newest <= current) => {
+                    if epochs.contains(&current_epoch) {
+                        Some(0)
+                    } else {
+                        let at_newest = epochs.iter().filter(|id| named[*id] == newest).count();
+                        // A tie the key does not span leaves its newest epoch
+                        // unestablished, and so the count to the current one.
+                        (tier_size.get(&newest).copied() == Some(at_newest))
+                            .then(|| age_of_tier(newest))
+                            .flatten()
+                    }
+                }
+                _ => None,
+            };
+            match age {
+                Some(since) => {
                     staleness.oldest_epochs = Some(
                         staleness
                             .oldest_epochs
@@ -1113,7 +1157,7 @@ impl ScreenHistory {
                         _ => staleness.five_plus_epochs += 1,
                     }
                 }
-                _ => staleness.unknown += 1,
+                None => staleness.unknown += 1,
             }
         }
         figures.staleness = staleness;
@@ -3563,8 +3607,10 @@ mod tests {
             in_epoch("E3", screen("departed", 400)),
             in_epoch("E4", screen("h1", 500)),
             in_epoch("E5", screen(&edge("input-0", "h0"), 600)),
+            // E6 is the current epoch; it has a record of its own, which is
+            // what places it after E5 in the chronology.
+            in_epoch("E6", screen("departed", 700)),
         ]);
-        // E6 is the current epoch and has no records yet, so it is the newest.
         let figures = available(&history, &creature, "E6");
         assert_eq!(
             figures,
@@ -3628,12 +3674,12 @@ mod tests {
         );
     }
 
-    /// Issue #317: a current epoch the store has no records for is appended as
-    /// the newest epoch, so a visit last checked in the newest stored epoch is
-    /// one epoch stale.
+    /// Issue #317: a current epoch the store holds no records for has no place
+    /// in the chronology, and its absence does not make it the newest. Every
+    /// checked visit is `unknown`, while what was never checked is still counted.
     #[test]
-    fn an_epoch_with_no_records_yet_is_appended_as_the_newest() {
-        let creature = neurons_only(2);
+    fn an_unplaced_current_epoch_leaves_every_age_unknown() {
+        let creature = neurons_only(3);
         let history = ScreenHistory::new(&[
             in_epoch("A", screen("h0", 100)),
             in_epoch("B", screen("h1", 200)),
@@ -3644,15 +3690,115 @@ mod tests {
             Staleness {
                 epochs_known: 3,
                 current_epoch: 0,
-                one_epoch: 1,
-                two_to_four_epochs: 1,
+                one_epoch: 0,
+                two_to_four_epochs: 0,
                 five_plus_epochs: 0,
-                unknown: 0,
-                oldest_epochs: Some(2),
+                unknown: 2,
+                oldest_epochs: None,
             }
         );
-        assert_eq!(figures.never_checked, 0);
-        assert_eq!(format!("{:.1}", figures.percent()), "100.0");
+        assert_eq!(figures.checked_ever, 2);
+        assert_eq!(figures.never_checked, 1);
+
+        let report = CoverageReport {
+            lifetime: Some(Lifetime::Available(figures)),
+            ..CoverageReport::new(fleet_coverage())
+        };
+        assert_eq!(
+            report.description(100).lines().last(),
+            Some("staleness: epochs since last visit · 0: 0 · 1: 0 · 2-4: 0 · 5+: 0 · unknown: 2")
+        );
+        let json = serde_json::to_string(&report).unwrap();
+        assert!(json.contains("\"unknown\":2"), "{json}");
+        assert!(json.contains("\"oldestEpochs\":null"), "{json}");
+    }
+
+    /// Issue #317: two epochs first seen in the same second have no established
+    /// order, and the corpus identity is never evidence of one. Swapping the
+    /// identities must not change a single figure.
+    #[test]
+    fn epochs_first_seen_in_the_same_second_leave_ages_unknown() {
+        let creature = neurons_only(2);
+        for (older, current) in [("A", "B"), ("Z", "B"), ("B", "A")] {
+            let history = ScreenHistory::new(&[
+                in_epoch(older, screen("h0", 100)),
+                in_epoch(current, screen("h1", 100)),
+            ]);
+            let figures = available(&history, &creature, current);
+            assert_eq!(
+                figures.staleness,
+                Staleness {
+                    epochs_known: 2,
+                    current_epoch: 1,
+                    one_epoch: 0,
+                    two_to_four_epochs: 0,
+                    five_plus_epochs: 0,
+                    unknown: 1,
+                    oldest_epochs: Some(0),
+                },
+                "{older} vs current {current}: h0 is in a tied epoch, h1 is current"
+            );
+            let report = CoverageReport {
+                lifetime: Some(Lifetime::Available(figures)),
+                ..CoverageReport::new(fleet_coverage())
+            };
+            assert_eq!(
+                report.description(100).lines().last(),
+                Some(
+                    "staleness: epochs since last visit · 0: 1 · 1: 0 · 2-4: 0 · 5+: 0 · unknown: 1 · oldest 0"
+                )
+            );
+            let json = serde_json::to_string(&report).unwrap();
+            assert!(json.contains("\"unknown\":1"), "{json}");
+            assert!(json.contains("\"oneEpoch\":0"), "{json}");
+        }
+    }
+
+    /// Issue #317: a tie the visit does not span hides its newest epoch, but a
+    /// tie elsewhere in the chronology does not stop a strictly older visit
+    /// from being dated, and a tie the visit spans does not either.
+    #[test]
+    fn ties_only_blur_the_ages_that_depend_on_them() {
+        let creature = neurons_only(3);
+        let history = ScreenHistory::new(&[
+            // A, B tied at 100: h0 was checked in only one of them.
+            in_epoch("A", screen("h0", 100)),
+            in_epoch("B", screen("departed", 100)),
+            // h1 was checked in both tied epochs, so its newest tier is exact.
+            in_epoch("A", screen("h1", 100)),
+            in_epoch("B", screen("h1", 100)),
+            in_epoch("C", screen("h2", 300)),
+        ]);
+        let figures = available(&history, &creature, "C");
+        assert_eq!(
+            figures.staleness,
+            Staleness {
+                epochs_known: 3,
+                current_epoch: 1,
+                one_epoch: 1,
+                two_to_four_epochs: 0,
+                five_plus_epochs: 0,
+                unknown: 1,
+                oldest_epochs: Some(1),
+            },
+            "h2 current, h1 one epoch behind the tied pair's end, h0 unknown"
+        );
+    }
+
+    /// Issue #317: a current epoch that is itself tied with another epoch has
+    /// no established place, so only the visits checked in it are dated.
+    #[test]
+    fn a_current_epoch_tied_with_another_dates_only_its_own_visits() {
+        let creature = neurons_only(3);
+        let history = ScreenHistory::new(&[
+            in_epoch("A", screen("h0", 50)),
+            in_epoch("B", screen("h1", 100)),
+            in_epoch("C", screen("h2", 100)),
+        ]);
+        let figures = available(&history, &creature, "C");
+        assert_eq!(figures.staleness.current_epoch, 1);
+        assert_eq!(figures.staleness.unknown, 2);
+        assert_eq!(figures.staleness.oldest_epochs, Some(0));
     }
 
     /// Issue #317: an age that cannot be placed is `unknown`, never guessed.
@@ -3741,6 +3887,27 @@ mod tests {
         assert_eq!(empty.never_checked, 2);
         assert_eq!(empty.staleness.epochs_known, 1, "only the current epoch");
         assert_eq!(empty.staleness.oldest_epochs, None);
+    }
+
+    /// Issue #317: a history with part of the store skipped keeps the records it
+    /// read for the current-epoch figures but withholds the lifetime claims and
+    /// the origin classification, since a key with no record may have its record
+    /// in what was skipped.
+    #[test]
+    fn a_history_with_gaps_withholds_lifetime_claims_and_origins() {
+        let creature = neurons_only(2);
+        let records = [in_epoch("A", screen("h0", 100))];
+        let history = ScreenHistory::new(&records).with_gaps("part skipped");
+        assert_eq!(
+            history.lifetime(&creature, "A"),
+            Lifetime::Unavailable {
+                reason: "part skipped".into()
+            }
+        );
+        assert_eq!(history.over(&creature).checked_ever, 1, "still counted");
+        let mut progress = ScreenProgress::new(&[]).with_history(&history);
+        progress.visit("h1");
+        assert_eq!(progress.origins(), None, "no origin can be classified");
     }
 
     /// Issue #317: an unavailable lifetime renders one line, says why, and
