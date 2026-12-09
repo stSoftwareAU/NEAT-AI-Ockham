@@ -3325,7 +3325,6 @@ mod tests {
         };
         let run = establish_run(&cfg, &scorer).unwrap();
         assert!(run.accepts >= 1, "accepts={}", run.accepts);
-        eprintln!("DBG {:?}", std::process::Command::new("find").arg(&run.workspace).output().map(|o| String::from_utf8_lossy(&o.stdout).to_string()));
         assert!(run.cumulative_delta > 0.0);
         assert_eq!(std::fs::read(&creature).unwrap(), before);
         assert!(cfg.output_dir.join("experiments.jsonl").exists());
@@ -7259,7 +7258,6 @@ mod tests {
         };
         let run = establish_run(&cfg, &scorer).unwrap();
         assert!(run.accepts >= 1, "accepts={}", run.accepts);
-        eprintln!("DBG {:?}", std::process::Command::new("find").arg(&run.workspace).output().map(|o| String::from_utf8_lossy(&o.stdout).to_string()));
         let best = cfg.output_dir.join("best.json");
         let tag = ockham_tag(&best);
         assert!(tag.starts_with("🪒 Ockham"), "{tag}");
@@ -7300,7 +7298,6 @@ mod tests {
         };
         let run = establish_run(&cfg, &scorer).unwrap();
         assert!(run.accepts >= 1, "accepts={}", run.accepts);
-        eprintln!("DBG {:?}", std::process::Command::new("find").arg(&run.workspace).output().map(|o| String::from_utf8_lossy(&o.stdout).to_string()));
         let tag = ockham_tag(&cfg.output_dir.join("best.json"));
         assert!(tag.starts_with("🪒 Ockham"), "{tag}");
         assert!(
@@ -7900,7 +7897,9 @@ mod tests {
             output_dir: tmp.join("out"),
             timeout: Duration::from_secs(30),
             max_experiments: Some(2),
-            seed: Some(1),
+            // Chosen so batch two's own pair is not an overlapping node/edge cut
+            // of one neuron, which would leave no second bundle plan (#316).
+            seed: Some(5),
             candidates: 2,
             screen_sample_rate: None,
             ..test_defaults()
@@ -7919,7 +7918,6 @@ mod tests {
         let tmp = tempfile::tempdir().unwrap();
         let (cfg, run) = carried_winner_run(tmp.path());
         assert!(run.accepts >= 1, "accepts={}", run.accepts);
-        eprintln!("DBG {:?}", std::process::Command::new("find").arg(&run.workspace).output().map(|o| String::from_utf8_lossy(&o.stdout).to_string()));
 
         // A batch of `candidates` winners emits exactly **one** bundle plan of
         // its own — the pair. A second plan can only be built from a wider
