@@ -429,6 +429,12 @@ pub(crate) struct ScreenProgress {
     first_ever: VisitCounts,
     /// Attempts on keys checked in an older epoch but not this one (Issue #317).
     prior_epoch_revisits: VisitCounts,
+    /// Keys outside `opening` this run has already reached, so a repeat of one
+    /// is a current-epoch revisit rather than a fresh first attempt (Issue #317).
+    reached: HashSet<String>,
+    /// Attempts on keys already checked in the current epoch when the run
+    /// opened, plus repeats of keys this run reached (Issue #317).
+    current_epoch_revisits: VisitCounts,
 }
 
 impl ScreenProgress {
@@ -442,6 +448,8 @@ impl ScreenProgress {
             ever_checked: None,
             first_ever: VisitCounts::default(),
             prior_epoch_revisits: VisitCounts::default(),
+            reached: HashSet::new(),
+            current_epoch_revisits: VisitCounts::default(),
         }
     }
 
@@ -464,12 +472,17 @@ impl ScreenProgress {
     /// so without this the run's own re-screening work is invisible to every
     /// reporting surface, and a fully covered creature reads as idle.
     ///
-    /// An attempt not checked in the current epoch is also filed as first-ever
-    /// or as a prior-epoch revisit, when the store was read (Issue #317).
+    /// The first attempt on a key not checked in the current epoch is filed as
+    /// first-ever or as a prior-epoch revisit, when the store was read; every
+    /// later attempt on that key within this run is a current-epoch revisit
+    /// (Issue #317).
     pub(crate) fn visit(&mut self, uuid: &str) {
         self.visits.observe(uuid);
         if self.opening.contains(uuid) {
             self.revisits.observe(uuid);
+            self.current_epoch_revisits.observe(uuid);
+        } else if !self.reached.insert(uuid.to_string()) {
+            self.current_epoch_revisits.observe(uuid);
         } else if let Some(ever) = &self.ever_checked {
             if ever.contains(uuid) {
                 self.prior_epoch_revisits.observe(uuid);
@@ -479,12 +492,13 @@ impl ScreenProgress {
         }
     }
 
-    /// How the run's attempts split across first-ever and prior-epoch visits,
-    /// or `None` when no store was read (Issue #317).
+    /// How the run's attempts split by origin, or `None` when no store was
+    /// read (Issue #317).
     pub(crate) fn origins(&self) -> Option<VisitOrigins> {
         self.ever_checked.as_ref().map(|_| VisitOrigins {
             first_ever: self.first_ever,
             prior_epoch_revisits: self.prior_epoch_revisits,
+            current_epoch_revisits: self.current_epoch_revisits,
         })
     }
 
@@ -746,10 +760,12 @@ pub struct Passes {
     pub equivalent_passes_run: f64,
     /// Where this run's visit attempts were first reached (Issue #317).
     ///
-    /// Beside [`Self::revisit_attempts_run`] rather than inside it: first-ever
-    /// and prior-epoch attempts split the non-current share of the run's
-    /// attempts. `None` without a screen store to classify against, and absent
-    /// from `coverage.json` then, so an older artefact still deserialises.
+    /// Beside [`Self::revisit_attempts_run`] rather than inside it: the first
+    /// attempt on a key not checked in the current epoch is first-ever or
+    /// prior-epoch, and every other attempt is a current-epoch revisit, which
+    /// includes this run's repeats of keys it had already reached. `None`
+    /// without a screen store to classify against, and absent from
+    /// `coverage.json` then, so an older artefact still deserialises.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub origins: Option<VisitOrigins>,
 }
@@ -819,7 +835,8 @@ impl Passes {
     ///
     /// ```text
     /// passes:    3 complete this epoch · 1 this run · pass 4 in progress
-    /// visits:    120 hidden neurons visited this run · 40 revisited
+    /// rescan:    38.33 creature-equivalent this run · 460 visit attempts
+    /// visits:    neurons 400 (30 revisits) · synapses 60 (10 revisits)
     /// origin:    first-ever 120 · prior-epoch revisits 300 · current-epoch revisits 40
     /// ```
     ///
@@ -859,7 +876,7 @@ impl Passes {
                     "origin:",
                     origins.first_ever.total,
                     origins.prior_epoch_revisits.total,
-                    self.revisit_attempts_run
+                    origins.current_epoch_revisits.total
                 ));
             }
         } else if self.visited_run > 0 {
@@ -3750,9 +3767,10 @@ mod tests {
         );
     }
 
-    /// Issue #317: every attempt on a key the run did not find checked in the
-    /// current epoch is either first-ever or a prior-epoch revisit, and those
-    /// two together with the current-epoch revisits make the total.
+    /// Issue #317: the first attempt on a key not checked in the current epoch
+    /// is first-ever or a prior-epoch revisit. Every later attempt on that key
+    /// within the run, and every attempt on a key checked this epoch when the
+    /// run opened, is a current-epoch revisit. The three make the total.
     #[test]
     fn each_attempt_is_first_ever_or_a_prior_epoch_revisit() {
         let history = ScreenHistory::new(&[
@@ -3762,13 +3780,29 @@ mod tests {
         ]);
         let opening = [in_epoch("B", screen("h1", 200))];
         let mut progress = ScreenProgress::new(&opening).with_history(&history);
+        // An opening key: current-epoch.
         progress.visit("h1");
+        // A prior-epoch neuron, first attempt then a repeat.
         progress.visit("h0");
+        progress.visit("h0");
+        // A prior-epoch synapse, first attempt then a repeat.
         progress.visit(&edge("input-0", "h0"));
+        progress.visit(&edge("input-0", "h0"));
+        // A first-ever neuron, first attempt then a repeat.
         progress.visit("h2");
+        progress.visit("h2");
+        // A first-ever synapse, first attempt then a repeat.
         progress.visit(&edge("h2", "output-0"));
-        progress.visit("h0");
+        progress.visit(&edge("h2", "output-0"));
 
+        assert_eq!(
+            progress.visit_counts(),
+            VisitCounts {
+                total: 9,
+                neurons: 5,
+                synapses: 4,
+            }
+        );
         let origins = progress.origins().expect("a store was read");
         assert_eq!(
             origins,
@@ -3779,30 +3813,38 @@ mod tests {
                     synapses: 1,
                 },
                 prior_epoch_revisits: VisitCounts {
-                    total: 3,
-                    neurons: 2,
+                    total: 2,
+                    neurons: 1,
                     synapses: 1,
+                },
+                current_epoch_revisits: VisitCounts {
+                    total: 5,
+                    neurons: 3,
+                    synapses: 2,
                 },
             }
         );
         assert_eq!(
-            progress.visit_counts(),
+            progress.revisit_counts(),
             VisitCounts {
-                total: 6,
-                neurons: 4,
-                synapses: 2,
-            }
-        );
-        assert_eq!(
-            progress.revisit_counts().total,
-            1,
-            "h1 was already checked in the current epoch"
+                total: 1,
+                neurons: 1,
+                synapses: 0,
+            },
+            "only h1 was checked in the current epoch when the run opened"
         );
         assert_eq!(
             origins.first_ever.total
                 + origins.prior_epoch_revisits.total
-                + progress.revisit_counts().total,
-            progress.visit_counts().total
+                + origins.current_epoch_revisits.total,
+            9
+        );
+        assert_eq!(
+            origins.first_ever.total
+                + origins.prior_epoch_revisits.total
+                + origins.current_epoch_revisits.total,
+            progress.visit_counts().total,
+            "every attempt has exactly one origin"
         );
     }
 
@@ -3878,6 +3920,11 @@ mod tests {
                         neurons: 250,
                         synapses: 50,
                     },
+                    current_epoch_revisits: VisitCounts {
+                        total: 40,
+                        neurons: 30,
+                        synapses: 10,
+                    },
                 }),
                 ..Passes::measured(
                     0,
@@ -3921,7 +3968,7 @@ mod tests {
                 "origin:    first-ever {} · prior-epoch revisits {} · current-epoch revisits {}",
                 n(&origins["firstEver"]["total"]),
                 n(&origins["priorEpochRevisits"]["total"]),
-                n(&value["passes"]["revisitAttemptsRun"]),
+                n(&origins["currentEpochRevisits"]["total"]),
             ),
             format!(
                 "ordering:  {} · seed {} · unchecked-first {}",

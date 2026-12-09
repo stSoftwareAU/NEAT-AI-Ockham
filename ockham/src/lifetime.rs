@@ -101,9 +101,10 @@ pub struct Staleness {
 
 /// How the visits a run attempted were first reached (Issue #317).
 ///
-/// Only attempts on keys **not** checked in the current epoch when the run
-/// opened are counted here. Current-epoch revisits are
-/// [`crate::coverage::Passes::revisit_attempts_run`], unchanged, so the three
+/// The first attempt on a key **not** checked in the current epoch when the run
+/// opened is counted as first-ever or prior-epoch. Every other attempt is a
+/// current-epoch revisit: a key checked in the current epoch when the run
+/// opened, or a repeat of a key this run had already reached. The three
 /// figures sum to the run's total visit attempts.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
@@ -113,4 +114,9 @@ pub struct VisitOrigins {
     /// Attempts on keys with a record in some epoch, but none in the current
     /// epoch when the run opened.
     pub prior_epoch_revisits: VisitCounts,
+    /// Attempts on keys already checked in the current epoch when the run
+    /// opened ([`crate::coverage::Passes::revisit_attempts_run`]), plus repeat
+    /// attempts within this run on a key first reached as first-ever or
+    /// prior-epoch.
+    pub current_epoch_revisits: VisitCounts,
 }
