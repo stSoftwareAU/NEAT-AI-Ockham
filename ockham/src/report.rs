@@ -542,7 +542,7 @@ pub fn summarise(paths: &[impl AsRef<Path>]) -> Result<Report, String> {
                     // carries no counters is a run that reported none, and
                     // holding an older run's pass count beside newer coverage
                     // figures is the disagreement this field exists to prevent.
-                    report.passes = passes;
+                    report.passes = passes.map(|p| *p);
                     // The rates belong to the same snapshot (#162) — replaced
                     // with it, absence included, for the same reason.
                     report.throughput = throughput.map(|t| *t);
@@ -920,7 +920,7 @@ mod tests {
                 blocked_by_reason: BlockedBreakdown::default(),
                 cut: 1,
                 corpus_identity: Some("corp-aaaa1111".into()),
-                passes: Some(passes),
+                passes: Some(Box::new(passes)),
                 throughput: None,
             },
         )
@@ -952,7 +952,7 @@ mod tests {
             blocked_by_reason: BlockedBreakdown::default(),
             cut: 0,
             corpus_identity: Some("corp-aaaa1111".into()),
-            passes,
+            passes: passes.map(Box::new),
             throughput: None,
         };
         journal::append(&with_passes, &coverage(Some(Passes::new(2, 9, 40, 30)))).unwrap();

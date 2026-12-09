@@ -2424,7 +2424,7 @@ fn ockham_loop(
                 blocked_by_reason: cov.blocked_by_reason,
                 cut: cov.cut,
                 corpus_identity: Some(corpus.identity.clone()),
-                passes: Some(passes),
+                passes: Some(Box::new(passes)),
                 throughput: Some(Box::new(throughput)),
             },
         )?;
@@ -6156,6 +6156,15 @@ mod tests {
             complete.contains("unchecked: 0 remaining — sweep complete for this epoch"),
             "{complete}"
         );
+        // Issue #317: nothing was checked before this run, so each of its four
+        // neuron attempts is first-ever. The run reached no synapse, so there
+        // is no revisit to count.
+        assert!(
+            complete.contains(
+                "origin:    first-ever 4 · prior-epoch revisits 0 · current-epoch revisits 0"
+            ),
+            "{complete}"
+        );
 
         let extended = extended_corpus(tmp.path());
         let second = coverage_files_cfg(
@@ -6254,6 +6263,38 @@ mod tests {
                 seed: 1,
                 unchecked_first: true,
             })
+        );
+        // Issue #317: every key was checked in the previous epoch, so nothing
+        // is first-ever and the two keys reached are prior-epoch revisits on
+        // their first attempt. The run reached each once, so none is a
+        // current-epoch revisit. The store was read before this run's records
+        // were merged in, so the origins describe the store as the run opened.
+        assert!(
+            fresh.contains(
+                "origin:    first-ever 0 · prior-epoch revisits 2 · current-epoch revisits 0"
+            ),
+            "{fresh}"
+        );
+        assert_eq!(
+            report.passes.expect("passes is present").origins,
+            Some(crate::lifetime::VisitOrigins {
+                first_ever: crate::coverage::VisitCounts {
+                    total: 0,
+                    neurons: 0,
+                    synapses: 0,
+                },
+                prior_epoch_revisits: crate::coverage::VisitCounts {
+                    total: 2,
+                    neurons: 1,
+                    synapses: 1,
+                },
+                current_epoch_revisits: crate::coverage::VisitCounts {
+                    total: 0,
+                    neurons: 0,
+                    synapses: 0,
+                },
+            }),
+            "the origins are classified against the store as the run opened"
         );
     }
 

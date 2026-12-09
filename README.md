@@ -1346,7 +1346,7 @@ questions and are reported side by side, never merged (#140):
 | `progress: N newly checked this run` | How many uuids did this run visit for the **first** time? | `newlyScreened` |
 | `passes: N complete this epoch · M this run · pass K in progress` | How many times has the razor been all the way **round** the creature? | `passes` |
 | `visits: N hidden neurons visited this run · K revisited` | How many did this run's sweep reach, and how many of those had the fleet already checked? | `passes.visitedRun` / `revisitedRun` |
-| `origin: first-ever N · prior-epoch revisits K · current-epoch revisits M` | Of this run's visit attempts, how many were on keys the store had never recorded, how many on keys recorded only in earlier epochs, and how many were current-epoch revisits? | `passes.origins` / `revisitAttemptsRun` (#317) |
+| `origin: first-ever N · prior-epoch revisits K · current-epoch revisits M` | Of this run's visit attempts, how many were on keys the store had never recorded, how many on keys recorded only in earlier epochs, and how many were current-epoch revisits, repeat visits within this run included? | `passes.origins` (`currentEpochRevisits`) (#317) |
 
 A **pass** is one complete sweep: the run visited every hidden neuron on the
 incumbent, the sweep was exhausted, and it was rebuilt to re-screen the stalest
@@ -1515,7 +1515,8 @@ tagged:    42 carry tags, screened like any other
 snapshot:  final · creature 4b1d90c7 · 3013 hidden + 2000 synapses = 5013 visits
 progress:  100 newly checked this run
 passes:    7 complete this epoch · 1 this run · pass 8 in progress
-visits:    120 hidden neurons visited this run · 118 revisited
+rescan:    0.02 creature-equivalent this run · 120 visit attempts
+visits:    neurons 120 (118 revisits)
 origin:    first-ever 2 · prior-epoch revisits 0 · current-epoch revisits 118
 ordering:  composite · seed 42 · unchecked-first on
 history:   4802 of 5013 ever checked across 3 corpus epochs
@@ -1613,7 +1614,7 @@ eta:       visit rescan ~0.2h · scored rescan ~0.8h · 5013 neurons + 2000 edge
   additive `history` key, the pass counters under an additive `passes` key
   (`sweepRestartsRun`, `sweepsCompletedEpoch`, `currentPass`, `visitedRun`,
   `revisitedRun`), the visit origins under `passes.origins` (`firstEver`,
-  `priorEpochRevisits`) (#317), the winner figures under an additive
+  `priorEpochRevisits`, `currentEpochRevisits`) (#317), the winner figures under an additive
   `winners` key and the funnel, rates and ETAs under an additive `throughput`
   key (`elapsedMs`, `funnel`, `hidden`, `synapses`, `visitsPerHour`,
   `proposedPerHour`, `screenedPerHour`, `fullScoredPerHour`,
@@ -1667,10 +1668,12 @@ The `sweep:` percentage and strict pass semantics are unchanged.
 - **Never-checked keys are never stale.** Topology added since the last epoch
   has no record, so it is counted only by `never:`.
 - **Visit origins** (`origin:`) split this run's visit attempts by the store as
-  it stood when the run opened. `first-ever` counts keys with no record in any
-  epoch. `prior-epoch revisits` counts keys with a record in an earlier epoch but
-  none in the current one. `current-epoch revisits` is the existing revisit
-  figure. The three sum to the run's visit attempts.
+  it stood when the run opened. `first-ever` counts first attempts on keys with
+  no record in any epoch. `prior-epoch revisits` counts first attempts on keys
+  with a record in an earlier epoch but none in the current one. `current-epoch
+  revisits` counts attempts on keys checked in the current epoch when the run
+  opened (the existing revisit figure), plus repeat attempts within this run on
+  a key it had already reached. The three sum to the run's visit attempts.
 - **Ordering** (`ordering:`) names the strategy, seed and unchecked-first flag
   the run actually used. It makes no claim about a corpus-seeded policy, which
   is Issue #316 and is still open.
