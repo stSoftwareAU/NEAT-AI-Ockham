@@ -20,7 +20,7 @@ use serde::Serialize;
 use crate::ablation::StructureSnapshot;
 use crate::clock::Clock;
 use crate::incumbent::{sha256_hex, validate_creature};
-use crate::ordering::ranked_edge_product;
+use crate::ordering::RankedEdges;
 use crate::scorer::{DirectoryScorer, ScoreResult, ScorerMode};
 use crate::signature::MergeIndex;
 use crate::stats::ActivationStats;
@@ -480,9 +480,10 @@ pub fn evaluate_full(
     //
     // A ranked edge (Issue #308) never joins a bundle: it is judged alone, on
     // its own full score, and a bundle would hide it behind other members.
+    let edges = RankedEdges::new(incumbent, stats);
     let not_ranked = |m: &BundleMember| {
         crate::sweep::parse_synapse_key(&m.uuid)
-            .is_none_or(|(from, to)| ranked_edge_product(incumbent, stats, from, to).is_none())
+            .is_none_or(|(from, to)| edges.product(from, to).is_none())
     };
     let mut members = members_of(sampled);
     members.retain(&not_ranked);
@@ -1806,7 +1807,8 @@ mod tests {
             stem_scores,
             ..ScriptedScorer::ok(0.50, 0.50)
         };
-        let mut cfg = FullConfig::new(1e-6, &tmp.path().join("full"), None);
+        let full_dir = tmp.path().join("full");
+        let mut cfg = FullConfig::new(1e-6, &full_dir, None);
         cfg.pool = pool;
         evaluate_full(
             &SystemClock,
@@ -1905,10 +1907,8 @@ mod tests {
         let batch = built(&incumbent, &stats, &visits);
         assert!(batch[0].range_product.is_some());
         assert!(batch[1..].iter().all(|c| c.range_product.is_none()));
-        let winners: Vec<SampledWinner> = batch
-            .into_iter()
-            .map(|c| sampled(c, 0.51, 0.50))
-            .collect();
+        let winners: Vec<SampledWinner> =
+            batch.into_iter().map(|c| sampled(c, 0.51, 0.50)).collect();
         // A carried ranked edge must be left out of the pool's bundles too.
         let pool = [BundleMember {
             uuid: crate::sweep::synapse_key("h2", "d"),
@@ -1919,9 +1919,10 @@ mod tests {
         assert!(!out.bundles.is_empty(), "the two neurons still bundle");
         for bundle in &out.bundles {
             assert!(
-                bundle.uuids.iter().all(|u| {
-                    *u != edge && *u != crate::sweep::synapse_key("h2", "d")
-                }),
+                bundle
+                    .uuids
+                    .iter()
+                    .all(|u| { *u != edge && *u != crate::sweep::synapse_key("h2", "d") }),
                 "{:?}",
                 bundle.uuids
             );

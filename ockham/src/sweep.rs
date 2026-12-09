@@ -34,9 +34,7 @@ use crate::clock::Clock;
 use crate::collapse::{CollapseOptions, CollapseSkip, collapse_identity};
 use crate::incumbent::sha256_hex;
 use crate::merge::{MergeSkip, merge_correlated};
-use crate::ordering::{
-    Ordering, OrderingConfig, hidden_order, ranked_edge_product, synapse_order,
-};
+use crate::ordering::{Ordering, OrderingConfig, RankedEdges, hidden_order, synapse_order};
 use crate::prune::{
     GroupMember, PruneDetail, PrunedCandidate, prune_edge, prune_hidden_group, prune_hidden_neuron,
     removed_weight,
@@ -239,7 +237,7 @@ pub struct SweepCandidate {
     pub prune: Option<PruneDetail>,
     /// `|weight| × source range` when this is a ranked edge (Issue #308).
     ///
-    /// `Some` for a synapse candidate [`crate::ordering::ranked_edge_product`]
+    /// `Some` for a synapse candidate [`crate::ordering::RankedEdges::product`]
     /// ranks on the incumbent it was built from; `None` for every other
     /// candidate. A ranked candidate is screened, scored and accepted alone: the
     /// sampled screen may only reject it as clearly worse, and the full-corpus
@@ -537,7 +535,7 @@ impl Sweep {
 
     /// [`Self::fill_batch_avoiding`], but a ranked edge is a batch of its own.
     ///
-    /// A visit that is a synapse key [`ranked_edge_product`] ranks on the
+    /// A visit that is a synapse key [`RankedEdges::product`] ranks on the
     /// incumbent is never batched with anything else (Issue #308): when the
     /// batch already holds a candidate the walk stops **without consuming** that
     /// visit, so it heads the next batch; when the batch is empty the edge is
@@ -572,10 +570,16 @@ impl Sweep {
     ) -> (Vec<SweepCandidate>, Vec<SweepSkip>) {
         let mut candidates = Vec::new();
         let mut skips = Vec::new();
+        // Built on the first synapse visit only, then reused for the whole call.
+        let mut edges: Option<RankedEdges> = None;
         while candidates.len() < size && !self.exhausted() {
             let permutation_index = self.next;
             let uuid = self.order[permutation_index].clone();
-            let ranked = ranked_product(incumbent, stats, &uuid);
+            let ranked = parse_synapse_key(&uuid).and_then(|(from, to)| {
+                edges
+                    .get_or_insert_with(|| RankedEdges::new(incumbent, stats))
+                    .product(from, to)
+            });
             let alone = ranked_alone && ranked.is_some() && !avoid.contains(&uuid);
             if alone && !candidates.is_empty() {
                 // It heads the next batch, so the visit is not consumed.
@@ -622,12 +626,6 @@ impl Sweep {
         }
         (candidates, skips)
     }
-}
-
-/// The ranked product of a synapse visit key on `incumbent`, else `None` (Issue #308).
-fn ranked_product(incumbent: &CreatureExport, stats: &ActivationStats, visit: &str) -> Option<f64> {
-    let (from, to) = parse_synapse_key(visit)?;
-    ranked_edge_product(incumbent, stats, from, to)
 }
 
 /// The seed's offset into the interleave pattern, a fraction in `[0, 1)` (#135).
@@ -2757,5 +2755,197 @@ mod tests {
             crate::learnings::kind_label(CandidateKind::Synapse),
             "synapse"
         );
+    }
+
+    // ---------------------------------------------------------------------
+    // Ranked single-synapse edges (Issue #308)
+    // ---------------------------------------------------------------------
+
+    /// `h1`..`h3` (TANH) feed `d` (TANH) through untyped 0.5 edges, each source
+    /// spanning a range of 1.0: every `hN → d` edge is a ranked edge.
+    fn ranked_creature() -> (CreatureExport, ActivationStats) {
+        let creature = creature(
+            1,
+            1,
+            vec![
+                neuron("hidden", "h1", 0.0, Some("TANH")),
+                neuron("hidden", "h2", 0.0, Some("TANH")),
+                neuron("hidden", "h3", 0.0, Some("TANH")),
+                neuron("hidden", "d", 0.0, Some("TANH")),
+                neuron("output", "output-0", 0.0, Some("IDENTITY")),
+            ],
+            vec![
+                synapse("input-0", "h1", 1.0),
+                synapse("input-0", "h2", 1.0),
+                synapse("input-0", "h3", 1.0),
+                synapse("h1", "d", 0.5),
+                synapse("h2", "d", 0.5),
+                synapse("h3", "d", 0.5),
+                synapse("d", "output-0", 1.0),
+            ],
+        );
+        let mut stats = stats_for(&creature);
+        for n in &mut stats.neurons {
+            n.min = -0.5;
+            n.max = 0.5;
+        }
+        (creature, stats)
+    }
+
+    /// A sweep that visits exactly `order`, from the start.
+    fn walk(creature: &CreatureExport, order: &[String]) -> Sweep {
+        let mut sweep = Sweep::new(creature, 1);
+        sweep.order = order.to_vec();
+        sweep.next = 0;
+        sweep
+    }
+
+    #[test]
+    fn a_candidate_carries_the_range_product_only_for_a_ranked_edge() {
+        let (creature, stats) = ranked_creature();
+        let edge = synapse_key("h1", "d");
+        let order = vec![edge.clone(), "h2".to_string(), synapse_key("input-0", "h1")];
+        let (batch, skips) = walk(&creature, &order).fill_batch(&creature, &stats, 8);
+        assert!(skips.is_empty(), "{skips:?}");
+        let product = |uuid: &str| batch.iter().find(|c| c.uuid == uuid).unwrap().range_product;
+        assert_eq!(product(&edge), Some(0.5));
+        assert_eq!(product("h2"), None);
+        // `h1` has a fan of one, so its input edge is not ranked.
+        assert_eq!(product(&synapse_key("input-0", "h1")), None);
+    }
+
+    #[test]
+    fn a_ranked_edge_is_never_batched_with_another_candidate() {
+        let (creature, stats) = ranked_creature();
+        let edge = synapse_key("h1", "d");
+        let order = vec!["h2".to_string(), edge.clone(), "h3".to_string()];
+        let mut sweep = walk(&creature, &order);
+        let avoid = HashSet::new();
+
+        let (first, _) =
+            sweep.fill_batch_ranked_alone(&creature, &stats, MergeIndex::empty(), 8, &avoid);
+        assert_eq!(
+            first.iter().map(|c| c.uuid.as_str()).collect::<Vec<_>>(),
+            ["h2"]
+        );
+        assert_eq!(sweep.next, 1, "the ranked visit is not consumed");
+
+        let (second, _) =
+            sweep.fill_batch_ranked_alone(&creature, &stats, MergeIndex::empty(), 8, &avoid);
+        assert_eq!(
+            second.iter().map(|c| c.uuid.as_str()).collect::<Vec<_>>(),
+            [edge.as_str()]
+        );
+        assert_eq!(second[0].stem, "c000");
+        assert_eq!(sweep.next, 2);
+
+        let (third, _) =
+            sweep.fill_batch_ranked_alone(&creature, &stats, MergeIndex::empty(), 8, &avoid);
+        assert_eq!(
+            third.iter().map(|c| c.uuid.as_str()).collect::<Vec<_>>(),
+            ["h3"]
+        );
+        assert!(sweep.exhausted());
+    }
+
+    #[test]
+    fn a_ranked_edge_at_the_head_is_a_batch_of_one_while_the_plain_fill_batches_all() {
+        let (creature, stats) = ranked_creature();
+        let order = vec![
+            synapse_key("h1", "d"),
+            "h2".to_string(),
+            synapse_key("h3", "d"),
+        ];
+        let avoid = HashSet::new();
+        let (alone, _) = walk(&creature, &order).fill_batch_ranked_alone(
+            &creature,
+            &stats,
+            MergeIndex::empty(),
+            8,
+            &avoid,
+        );
+        assert_eq!(alone.len(), 1);
+        assert_eq!(alone[0].uuid, order[0]);
+
+        let (together, _) = walk(&creature, &order).fill_batch_avoiding(
+            &creature,
+            &stats,
+            MergeIndex::empty(),
+            8,
+            &avoid,
+        );
+        assert_eq!(
+            together.iter().map(|c| c.uuid.clone()).collect::<Vec<_>>(),
+            order
+        );
+    }
+
+    #[test]
+    fn a_blocked_ranked_visit_files_its_skip_and_the_walk_continues() {
+        let (creature, stats) = ranked_creature();
+        let edge = synapse_key("h1", "d");
+        let order = vec![edge.clone(), "h2".to_string()];
+        let avoid: HashSet<String> = std::iter::once(edge.clone()).collect();
+        let mut sweep = walk(&creature, &order);
+        let (batch, skips) =
+            sweep.fill_batch_ranked_alone(&creature, &stats, MergeIndex::empty(), 8, &avoid);
+        assert_eq!(skips.len(), 1);
+        assert_eq!(skips[0].uuid, edge);
+        assert_eq!(
+            batch.iter().map(|c| c.uuid.as_str()).collect::<Vec<_>>(),
+            ["h2"]
+        );
+    }
+
+    /// Screens one ranked and one unranked candidate at the sampled gap `gap`.
+    fn screen_at(gap: f64, ranked: bool) -> ScreenOutcome {
+        let (creature, stats) = ranked_creature();
+        let order = vec![synapse_key("h1", "d")];
+        let (mut batch, _) = walk(&creature, &order).fill_batch(&creature, &stats, 1);
+        if !ranked {
+            batch[0].range_product = None;
+        }
+        let tmp = tempfile::tempdir().unwrap();
+        let scorer = ScriptedScorer {
+            baseline_score: 0.50,
+            candidate_score: Some(0.50 + gap),
+            ..ScriptedScorer::ok(0.50, 0.50)
+        };
+        screen_batch(
+            &SystemClock,
+            &scorer,
+            tmp.path(),
+            &creature,
+            batch,
+            ScreenConfig {
+                sample_rate: 0.05,
+                sample_phase: 0,
+                threshold: 0.0,
+                ranked_threshold: -0.01,
+                remaining_after: 0,
+                dir: &tmp.path().join("screen"),
+            },
+        )
+        .unwrap()
+    }
+
+    #[test]
+    fn the_screen_rejects_a_ranked_edge_only_when_clearly_worse() {
+        let near = screen_at(-0.005, true);
+        assert_eq!(
+            near.winners.len(),
+            1,
+            "a small sampled loss is not a verdict"
+        );
+        assert!(near.losers.is_empty());
+
+        let far = screen_at(-0.02, true);
+        assert!(far.winners.is_empty());
+        assert_eq!(far.losers.len(), 1);
+        assert_eq!(far.losers[0].reason, ScreenRejection::ClearlyWorse);
+
+        let plain = screen_at(-0.005, false);
+        assert!(plain.winners.is_empty());
+        assert_eq!(plain.losers[0].reason, ScreenRejection::BelowThreshold);
     }
 }

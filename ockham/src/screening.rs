@@ -21,7 +21,7 @@
 //!   uncertain — including a tiny improvement — is carried to the next, larger
 //!   sample. That is why a non-final margin must be strictly positive.
 //! * **A ranked edge is only ever rejected as clearly worse.** A single-synapse
-//!   cut [`crate::ordering::ranked_edge_product`] ranks (Issue #308) gains one
+//!   cut [`crate::ordering::RankedEdges::product`] ranks (Issue #308) gains one
 //!   synapse of complexity, which no sample can see, so no stage promotes or
 //!   drops it on a small sampled Δ; it is rejected only at a sampled Δ of
 //!   `-reject_margin` or worse, and the full-corpus score decides the rest.

@@ -1674,13 +1674,26 @@ fn ockham_loop(
         }
         // Tagged neurons are candidates like any other (#63); `meta.neuron_tags`
         // is still read below for the informational coverage count.
-        let (mut candidates, skips) = sweep.fill_batch_avoiding(
-            &incumbent.creature,
-            &activation,
-            &merges,
-            config.candidates,
-            &avoid,
-        );
+        // A ranked edge (Issue #308) is a batch of its own, so its screen and
+        // full cohort carry nothing else. The coverage tail full-scores nothing,
+        // so a singleton batch there would only waste screen calls.
+        let (mut candidates, skips) = if coverage_tail {
+            sweep.fill_batch_avoiding(
+                &incumbent.creature,
+                &activation,
+                &merges,
+                config.candidates,
+                &avoid,
+            )
+        } else {
+            sweep.fill_batch_ranked_alone(
+                &incumbent.creature,
+                &activation,
+                &merges,
+                config.candidates,
+                &avoid,
+            )
+        };
         pass_candidates += candidates.len();
         // What the sweep reached, whatever came of it (Issue #140). Filing a
         // screen record is not the same as visiting: a revisit files nothing,
@@ -1722,7 +1735,8 @@ fn ockham_loop(
         // coverage it drives are untouched, because a group screen says nothing
         // about whether its members are removable one at a time.
         let mut group_candidates = 0usize;
-        if config.group_cuts {
+        // Never beside a ranked edge: it is scored alone (Issue #308).
+        if config.group_cuts && candidates.iter().all(|c| c.range_product.is_none()) {
             let groups = crate::neighbourhood::group_batch(
                 &incumbent.creature,
                 &activation,
@@ -3217,7 +3231,14 @@ mod tests {
         let mut synapses = Vec::new();
         for u in uuids {
             synapses.push(crate::fixtures::synapse("input-0", u, 1.0));
-            synapses.push(crate::fixtures::synapse(u, "output-0", 1.0));
+            // Inside the band that already lost (Issue #308), so no edge into
+            // the output is a ranked one: these fixtures are about batches of
+            // many candidates, and a ranked edge is a batch of its own.
+            synapses.push(crate::fixtures::synapse(
+                u,
+                "output-0",
+                crate::ordering::RANKED_EDGE_LOST_BAND.0,
+            ));
         }
         crate::fixtures::creature(1, 1, neurons, synapses)
     }
@@ -4997,6 +5018,91 @@ mod tests {
         }
     }
 
+    /// Issue #308: a ranked single-synapse edge gains one synapse of complexity
+    /// (~1e-8), far below the default `min_improvement` of 1e-6. It is screened
+    /// and full-scored alone and accepted on any strictly higher full score.
+    #[test]
+    fn a_ranked_edge_is_accepted_on_a_gain_below_min_improvement() {
+        use crate::fixtures::{creature, neuron, synapse};
+        let tmp = tempfile::tempdir().unwrap();
+        let incumbent = creature(
+            1,
+            1,
+            vec![
+                neuron("hidden", "h1", 0.0, Some("TANH")),
+                neuron("hidden", "h2", 0.0, Some("TANH")),
+                neuron("hidden", "h3", 0.0, Some("TANH")),
+                neuron("hidden", "d", 0.0, Some("TANH")),
+                neuron("output", "output-0", 0.0, Some("IDENTITY")),
+            ],
+            vec![
+                synapse("input-0", "h1", 1.0),
+                synapse("input-0", "h2", 1.0),
+                synapse("input-0", "h3", 1.0),
+                synapse("h1", "d", 0.5),
+                synapse("h2", "d", 0.5),
+                synapse("h3", "d", 0.5),
+                synapse("d", "output-0", 1.0),
+            ],
+        );
+        let creature_path = tmp.path().join("creature.json");
+        std::fs::write(
+            &creature_path,
+            neat_core::creature_to_json_pretty(&incumbent).unwrap(),
+        )
+        .unwrap();
+        let train = tmp.path().join("train");
+        std::fs::create_dir(&train).unwrap();
+        write_bin_file(
+            &train.join("0.bin"),
+            &[(vec![1.0f32], vec![1.0f32]), (vec![2.0], vec![2.0])],
+        )
+        .unwrap();
+        let cfg = OckhamConfig {
+            creature: creature_path,
+            training_data: train,
+            output_dir: tmp.path().join("out"),
+            timeout: Duration::from_secs(30),
+            max_experiments: Some(40),
+            seed: Some(1),
+            candidates: 4,
+            screen_sample_rate: Some(0.5),
+            ..test_defaults()
+        };
+        assert_eq!(cfg.min_improvement, crate::config::DEFAULT_MIN_IMPROVEMENT);
+        // Only the first full-scored entry gains, and by one synapse's worth.
+        // Every unranked candidate scores flat on the sample, so the screen
+        // drops it and only a ranked edge can reach the full corpus.
+        let mut stem_scores = std::collections::BTreeMap::new();
+        stem_scores.insert("i000".to_string(), 0.50 + 1e-8);
+        let scorer = ScriptedScorer {
+            stem_scores,
+            ..ScriptedScorer::ok(0.50, 0.50)
+        };
+        let run = establish_run(&cfg, &scorer).unwrap();
+        assert!(run.accepts >= 1, "accepts {}", run.accepts);
+        let best: CreatureExport = serde_json::from_str(
+            &std::fs::read_to_string(cfg.output_dir.join("best.json")).unwrap(),
+        )
+        .unwrap();
+        // The edge's source fed nothing else, so cleanup strands it with the edge.
+        assert_eq!(
+            best.neurons
+                .iter()
+                .filter(|n| n.neuron_type == "hidden")
+                .count(),
+            3,
+            "{:?}",
+            best.neurons
+        );
+        assert_eq!(
+            best.synapses.iter().filter(|s| s.to_uuid == "d").count(),
+            2,
+            "a ranked edge into d was cut: {:?}",
+            best.synapses
+        );
+    }
+
     /// Issue #91: an accept ended the run the moment it landed, so every run
     /// that replayed a known win screened nothing — nine consecutive
     /// GRQ-sampler check-ins reported `progress: 0 newly screened this run`
@@ -5077,7 +5183,15 @@ mod tests {
     ) -> (std::path::PathBuf, std::path::PathBuf) {
         use crate::fixtures::{neuron, synapse};
         let mut synapses: Vec<neat_core::SynapseExport> = (0..inputs)
-            .map(|i| synapse(&format!("input-{i}"), "h_a", 1.0))
+            // Inside the band that already lost (Issue #308): none of these is a
+            // ranked edge, which would be a batch of its own.
+            .map(|i| {
+                synapse(
+                    &format!("input-{i}"),
+                    "h_a",
+                    crate::ordering::RANKED_EDGE_LOST_BAND.0,
+                )
+            })
             .collect();
         synapses.push(synapse("h_a", "output-0", 1.0));
         let c = crate::fixtures::creature(
@@ -9125,13 +9239,25 @@ mod tests {
         swept.assert_nothing_blocked("aggregate_blocked_paths");
     }
 
+    /// `creature` with every edge into the output moved into the band that
+    /// already lost (Issue #308), so none is ranked: the sweep tests count
+    /// whole batches, and a ranked edge is a batch of its own.
+    fn without_ranked_edges(mut creature: CreatureExport) -> CreatureExport {
+        for s in &mut creature.synapses {
+            if s.to_uuid == "output-0" {
+                s.weight = crate::ordering::RANKED_EDGE_LOST_BAND.0;
+            }
+        }
+        creature
+    }
+
     /// `wide_creature` with an aggregate squash on every hidden neuron.
     #[test]
     fn the_wide_fixture_with_an_aggregate_squash_blocks_nothing() {
         let tmp = tempfile::tempdir().unwrap();
         let swept = sweep_fixture(
             tmp.path(),
-            &crate::fixtures::wide_creature(2, 3, "MEAN"),
+            &without_ranked_edges(crate::fixtures::wide_creature(2, 3, "MEAN")),
             Measurement::Measured,
         );
         swept.assert_nothing_blocked("wide_creature (MEAN)");
@@ -9143,7 +9269,7 @@ mod tests {
         let tmp = tempfile::tempdir().unwrap();
         let swept = sweep_fixture(
             tmp.path(),
-            &crate::fixtures::wide_creature(2, 3, "TANH"),
+            &without_ranked_edges(crate::fixtures::wide_creature(2, 3, "TANH")),
             Measurement::Measured,
         );
         swept.assert_nothing_blocked("wide_creature (TANH)");

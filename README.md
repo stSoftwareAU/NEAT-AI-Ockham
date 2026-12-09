@@ -372,7 +372,8 @@ walk — and a non-zero figure names a journal written before it.
 Issue #308. A single-synapse cut costs about one synapse of complexity
 (roughly `1e-8` of score), which a 1% sample cannot see, so the cuts most likely
 to win are walked first. A **ranked edge** is defined once, by
-`ordering::ranked_edge_product`: a distinct pair that
+`ordering::RankedEdges::product` (`ordering::ranked_edge_product` is its one-off
+wrapper): a distinct pair that
 
 - carries exactly one synapse, untyped;
 - feeds a destination with a smooth squash (it parses, is not an aggregate, and
@@ -381,7 +382,7 @@ to win are walked first. A **ranked edge** is defined once, by
 - sits in an incoming fan of at least 3, so at least 2 remain after the cut;
 - has `|weight|` outside the closed band `[1e-6, 3e-6]`, which already lost on
   the full corpus; and
-- has a source with an observed activation range (`stats::source_range`: max −
+- has a source with an observed activation range (`stats::SourceRanges::get`: max −
   min for a measured hidden neuron or input wire, `0` for a constant).
 
 Ranked edges sort by `|weight| × source range`, smallest first, ties broken by
@@ -1413,7 +1414,7 @@ separately and none of them is a synonym for another:
 | sample-screened | Candidates that entered the sampled screen | `throughput.funnel.sampleScreened` |
 | sample winners | Candidates the sampled screen promoted | `throughput.funnel.sampleWinners` |
 | full-scored | Candidates the full corpus scored individually | `throughput.funnel.fullScored` |
-| confirmed | Full-scored candidates whose own Δ beat `--min-improvement` (a ranked edge: Δ > 0) | `throughput.funnel.confirmed` |
+| confirmed | Full-scored candidates whose own Δ beat `--min-improvement` (a ranked edge applied on a smaller gain counts under applied, not here) | `throughput.funnel.confirmed` |
 | applied | Candidates an accepted winner applied | `throughput.funnel.applied` |
 
 Every stage carries `neurons`, `synapses` and `total`, so a neuron rate and an

@@ -18,7 +18,8 @@ use std::collections::{HashMap, HashSet};
 use std::fmt;
 
 use neat_core::{
-    CreatureExport, NeuronExport, SquashType, SynapseType, parse_squash_name, parse_synapse_type,
+    CreatureExport, NeuronExport, SquashType, SynapseExport, SynapseType, parse_squash_name,
+    parse_synapse_type,
 };
 use serde::{Deserialize, Serialize};
 
@@ -27,7 +28,7 @@ use crate::cascade::{CascadeEstimate, CascadeIndex};
 use crate::features::CandidateFeatures;
 use crate::priority::PriorityContext;
 use crate::sensitivity::SensitivityIndex;
-use crate::stats::{ActivationStats, source_range};
+use crate::stats::{ActivationStats, SourceRanges};
 
 /// Ranking strategy for the pruning sweep.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize, Default)]
@@ -313,7 +314,7 @@ pub fn random_order(creature: &CreatureExport, seed: u64) -> Vec<String> {
 /// scorer accepts.
 ///
 /// What weight × range now decides is the **order of a ranked prefix** (Issue
-/// #308). An edge [`ranked_edge_product`] returns a product for — untyped, into
+/// #308). An edge [`RankedEdges::product`] returns a product for — untyped, into
 /// a smooth squash, destination fan left at two or more, weight outside the
 /// band that already lost — is visited ahead of the shuffle, smallest
 /// `|weight| × source range` first, ties by visit key. Paired full-corpus runs
@@ -326,6 +327,7 @@ pub fn random_order(creature: &CreatureExport, seed: u64) -> Vec<String> {
 /// that (#107). The sweep applies a deterministic interleave to this order, so
 /// the same seed reproduces the same mixed order.
 pub fn synapse_order(creature: &CreatureExport, stats: &ActivationStats, seed: u64) -> Vec<String> {
+    let edges = RankedEdges::new(creature, stats);
     let mut seen: HashSet<(&str, &str)> = HashSet::new();
     let mut ranked: Vec<(f64, String)> = Vec::new();
     let mut rest: Vec<String> = Vec::new();
@@ -334,7 +336,7 @@ pub fn synapse_order(creature: &CreatureExport, stats: &ActivationStats, seed: u
             continue;
         }
         let key = crate::sweep::synapse_key(&syn.from_uuid, &syn.to_uuid);
-        match ranked_edge_product(creature, stats, &syn.from_uuid, &syn.to_uuid) {
+        match edges.product(&syn.from_uuid, &syn.to_uuid) {
             Some(product) => ranked.push((product, key)),
             None => rest.push(key),
         }
@@ -372,55 +374,96 @@ fn has_smooth_squash(neuron: &NeuronExport) -> bool {
     })
 }
 
-/// `|weight| × the source's observed activation range` for a rankable edge, or
-/// `None` (Issue #308). The one owner of the rule.
+/// The ranked-edge rule over one creature, indexed once (Issue #308).
 ///
-/// `Some` only when all of these hold:
-///
-/// - exactly one synapse sits on the ordered pair `(from, to)`;
-/// - it is untyped (no type, or one that parses to the standard role);
-/// - its weight is finite and `|weight|` is outside [`RANKED_EDGE_LOST_BAND`];
-/// - the destination exists and has a smooth squash (see `has_smooth_squash`);
-/// - the destination has at least three incoming synapses, so its fan stays at
-///   two or more once this one is cut;
-/// - [`source_range`] resolves the source and the product is finite.
-///
-/// A small product means the source barely moves the destination's
-/// pre-activation, so the cut is nearly free — yet saves a synapse of
-/// complexity, a gain a sampled screen cannot see.
+/// Built in O(synapses + neurons) so a loop over every synapse asks
+/// [`Self::product`] in O(1); rebuilding per edge is quadratic on a production
+/// creature. The incumbent and statistics must not change while it is in use.
+#[derive(Debug)]
+pub struct RankedEdges<'a> {
+    /// Synapse count and the first synapse per ordered `(from, to)` pair.
+    pairs: HashMap<(&'a str, &'a str), (usize, &'a SynapseExport)>,
+    /// Incoming synapse count per destination.
+    fan_in: HashMap<&'a str, usize>,
+    neurons: HashMap<&'a str, &'a NeuronExport>,
+    ranges: SourceRanges<'a>,
+}
+
+impl<'a> RankedEdges<'a> {
+    /// Index `creature`'s edges and `stats`' source ranges.
+    pub fn new(creature: &'a CreatureExport, stats: &'a ActivationStats) -> Self {
+        let mut pairs: HashMap<(&str, &str), (usize, &SynapseExport)> =
+            HashMap::with_capacity(creature.synapses.len());
+        let mut fan_in: HashMap<&str, usize> = HashMap::new();
+        for syn in &creature.synapses {
+            pairs
+                .entry((syn.from_uuid.as_str(), syn.to_uuid.as_str()))
+                .and_modify(|(count, _)| *count += 1)
+                .or_insert((1, syn));
+            *fan_in.entry(syn.to_uuid.as_str()).or_insert(0) += 1;
+        }
+        let mut neurons = HashMap::with_capacity(creature.neurons.len());
+        for n in &creature.neurons {
+            neurons.entry(n.uuid.as_str()).or_insert(n);
+        }
+        Self {
+            pairs,
+            fan_in,
+            neurons,
+            ranges: SourceRanges::new(creature, stats),
+        }
+    }
+
+    /// `|weight| × the source's observed activation range` for a rankable edge,
+    /// or `None`. The one owner of the rule.
+    ///
+    /// `Some` only when all of these hold:
+    ///
+    /// - exactly one synapse sits on the ordered pair `(from, to)`;
+    /// - it is untyped (no type, or one that parses to the standard role);
+    /// - its weight is finite and `|weight|` is outside [`RANKED_EDGE_LOST_BAND`];
+    /// - the destination exists and has a smooth squash (see `has_smooth_squash`);
+    /// - the destination has at least three incoming synapses, so its fan stays
+    ///   at two or more once this one is cut;
+    /// - [`SourceRanges::get`] resolves the source and the product is finite.
+    ///
+    /// A small product means the source barely moves the destination's
+    /// pre-activation, so the cut is nearly free, yet saves a synapse of
+    /// complexity, a gain a sampled screen cannot see.
+    pub fn product(&self, from: &str, to: &str) -> Option<f64> {
+        let &(count, edge) = self.pairs.get(&(from, to))?;
+        if count != 1 {
+            return None;
+        }
+        if parse_synapse_type(edge.synapse_type.as_deref()) != SynapseType::Standard {
+            return None;
+        }
+        let magnitude = edge.weight.abs();
+        if !magnitude.is_finite()
+            || (RANKED_EDGE_LOST_BAND.0..=RANKED_EDGE_LOST_BAND.1).contains(&magnitude)
+        {
+            return None;
+        }
+        let destination = self.neurons.get(to)?;
+        if !has_smooth_squash(destination) {
+            return None;
+        }
+        if self.fan_in.get(to).copied().unwrap_or(0) < 3 {
+            return None;
+        }
+        let product = magnitude * self.ranges.get(from)?;
+        product.is_finite().then_some(product)
+    }
+}
+
+/// One-off [`RankedEdges::product`]. Loops must build [`RankedEdges`] once instead.
 pub fn ranked_edge_product(
     creature: &CreatureExport,
     stats: &ActivationStats,
     from: &str,
     to: &str,
 ) -> Option<f64> {
-    let mut on_pair = creature
-        .synapses
-        .iter()
-        .filter(|s| s.from_uuid == from && s.to_uuid == to);
-    let edge = on_pair.next()?;
-    if on_pair.next().is_some() {
-        return None;
-    }
-    if parse_synapse_type(edge.synapse_type.as_deref()) != SynapseType::Standard {
-        return None;
-    }
-    let magnitude = edge.weight.abs();
-    if !magnitude.is_finite()
-        || (RANKED_EDGE_LOST_BAND.0..=RANKED_EDGE_LOST_BAND.1).contains(&magnitude)
-    {
-        return None;
-    }
-    let destination = creature.neurons.iter().find(|n| n.uuid == to)?;
-    if !has_smooth_squash(destination) {
-        return None;
-    }
-    let fan_in = creature.synapses.iter().filter(|s| s.to_uuid == to).count();
-    if fan_in < 3 {
-        return None;
-    }
-    let product = magnitude * source_range(creature, stats, from)?;
-    product.is_finite().then_some(product)
+    RankedEdges::new(creature, stats).product(from, to)
 }
 
 /// Stream separator between the neuron shuffle and the synapse shuffle (#135).
@@ -1595,6 +1638,63 @@ mod tests {
         order[..n].to_vec()
     }
 
+    /// A production-shaped creature (thousands of neurons and synapses) orders
+    /// as a permutation whose ranked prefix is sorted by product. No timing is
+    /// asserted: the index keeps this linear, and the test only pins the result.
+    #[test]
+    fn synapse_order_on_a_large_creature_is_a_permutation_with_a_sorted_ranked_prefix() {
+        const HIDDEN: usize = 2_000;
+        let mut neurons = Vec::with_capacity(HIDDEN + 1);
+        let mut synapses = Vec::new();
+        let mut stats = ActivationStats::empty();
+        for i in 0..HIDDEN {
+            let uuid = format!("h{i}");
+            neurons.push(neuron("hidden", &uuid, 0.0, Some("TANH")));
+            stats
+                .neurons
+                .push(measured(&uuid, i, 0.0, 0.1 + (i % 17) as f64 * 0.1));
+            synapses.push(synapse("input-0", &uuid, 0.3));
+            for k in 1..10 {
+                if i >= k {
+                    let weight = 0.05 + ((i * 7 + k * 13) % 29) as f64 * 0.03;
+                    synapses.push(synapse(&format!("h{}", i - k), &uuid, weight));
+                }
+            }
+        }
+        neurons.push(neuron("output", "output-0", 0.0, Some("IDENTITY")));
+        synapses.push(synapse(&format!("h{}", HIDDEN - 1), "output-0", 1.0));
+        let creature = creature(1, 1, neurons, synapses);
+        assert!(creature.synapses.len() > 17_000);
+
+        let order = synapse_order(&creature, &stats, 5);
+        assert_eq!(order.len(), creature.synapses.len());
+        let mut unique = order.clone();
+        unique.sort();
+        unique.dedup();
+        assert_eq!(unique.len(), order.len(), "a pair must not repeat");
+
+        let edges = RankedEdges::new(&creature, &stats);
+        let products: Vec<Option<f64>> = order
+            .iter()
+            .map(|key| {
+                let (from, to) = crate::sweep::parse_synapse_key(key).unwrap();
+                edges.product(from, to)
+            })
+            .collect();
+        let ranked = products.iter().take_while(|p| p.is_some()).count();
+        assert!(ranked > 1_000, "most edges rank: {ranked}");
+        assert!(
+            products[ranked..].iter().all(Option::is_none),
+            "ranked edges form one prefix"
+        );
+        assert!(
+            products[..ranked]
+                .windows(2)
+                .all(|w| w[0].unwrap() <= w[1].unwrap()),
+            "ranked prefix sorted by product"
+        );
+    }
+
     #[test]
     fn ranked_edges_lead_the_order_smallest_product_first() {
         let (mut creature, mut stats) = ranked_fixture("TANH");
@@ -1603,10 +1703,10 @@ mod tests {
         stats.neurons[0].max = 1.0;
         stats.neurons[2].min = 0.0;
         stats.neurons[2].max = 0.5;
-        let want = vec![lit("h3", "d"), lit("h2", "d"), lit("h1", "d")];
+        let want = [lit("h3", "d"), lit("h2", "d"), lit("h1", "d")];
         for seed in [1, 2, 3, 99] {
             let order = synapse_order(&creature, &stats, seed);
-            assert_eq!(order[..3], want[..], "seed {seed}: {order:?}");
+            assert_eq!(order[..3], want, "seed {seed}: {order:?}");
             assert_eq!(order.len(), 7);
         }
         // Weight, not just range, decides: shrinking h1's weight moves it first.
