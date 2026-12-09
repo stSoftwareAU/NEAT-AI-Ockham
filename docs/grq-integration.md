@@ -148,7 +148,8 @@ Notes that matter to anyone changing Ockham's CLI:
   land **before** the fleet builds an Ockham that rejects it.
 - **`--max-full` caps individual scoring only.** Since Issue #54 it no longer
   gates bundle construction: every screened winner reaches `bundle_plans`
-  whatever the cap, so setting `GRQ_OCKHAM_MAX_FULL` again cannot re-create the
+  whatever the cap (bar a ranked single-synapse edge, which never joins a
+  bundle; Issue #308), so setting `GRQ_OCKHAM_MAX_FULL` again cannot re-create the
   state Issue #45 was raised about, where 30 of 38 winners were discarded before
   any combination was built. The companion GRQ change unsets the variable, so
   production runs with no cap at all.

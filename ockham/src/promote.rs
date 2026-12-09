@@ -8,6 +8,8 @@
 //!
 //! The highest full-corpus score strictly above the incumbent by
 //! `min_improvement` wins. A sampled win is never enough to update `best.json`.
+//! A ranked single-synapse edge (Issue #308) is the one exception to the floor:
+//! it is scored alone and wins on any strictly higher full-corpus score.
 
 use std::collections::HashSet;
 use std::path::Path;
@@ -18,6 +20,7 @@ use serde::Serialize;
 use crate::ablation::StructureSnapshot;
 use crate::clock::Clock;
 use crate::incumbent::{sha256_hex, validate_creature};
+use crate::ordering::ranked_edge_product;
 use crate::scorer::{DirectoryScorer, ScoreResult, ScorerMode};
 use crate::signature::MergeIndex;
 use crate::stats::ActivationStats;
@@ -431,6 +434,14 @@ pub fn replay_plans(applied: &[String]) -> Vec<Vec<String>> {
 /// wall clock, keeping the structurally distinct plans and the strongest
 /// individuals and dropping nested prefixes first (Issue #58).
 ///
+/// A ranked edge (Issue #308 — a candidate whose
+/// [`SweepCandidate::range_product`] is `Some`) is judged on its own terms: it
+/// never joins a bundle, a cohort whose sampled winners are all ranked edges
+/// carries no bundle plans at all, and it is accepted on any strictly higher
+/// full-corpus score (`delta > 0.0`) rather than by
+/// [`FullConfig::min_improvement`], which would refuse every one-synapse gain.
+/// Every other entry keeps `min_improvement`.
+///
 /// Scorer failure means no winner. A sampled win cannot update `best.json`.
 ///
 /// `clock` times the cohort: `full_ms` is what the run's cohort sizing of
@@ -466,16 +477,32 @@ pub fn evaluate_full(
 
     // Bundle membership is the union of this batch's winners and the confirmed
     // winners carried forward; a fresh sample delta wins a uuid collision.
+    //
+    // A ranked edge (Issue #308) never joins a bundle: it is judged alone, on
+    // its own full score, and a bundle would hide it behind other members.
+    let not_ranked = |m: &BundleMember| {
+        crate::sweep::parse_synapse_key(&m.uuid)
+            .is_none_or(|(from, to)| ranked_edge_product(incumbent, stats, from, to).is_none())
+    };
     let mut members = members_of(sampled);
+    members.retain(&not_ranked);
     let fresh: HashSet<&str> = members.iter().map(|m| m.uuid.as_str()).collect();
     let carried: Vec<BundleMember> = cfg
         .pool
         .iter()
-        .filter(|m| !fresh.contains(m.uuid.as_str()))
+        .filter(|m| !fresh.contains(m.uuid.as_str()) && not_ranked(m))
         .cloned()
         .collect();
     members.extend(carried);
-    let plans = bundle_plans(&members);
+    // When every sampled winner is a ranked edge the cohort is the baseline
+    // plus the edge(s) alone: no bundle, pool bundle included, may share it.
+    let only_ranked =
+        !sampled.is_empty() && sampled.iter().all(|w| w.candidate.range_product.is_some());
+    let plans = if only_ranked {
+        BundlePlans::default()
+    } else {
+        bundle_plans(&members)
+    };
 
     // Trim priority: structurally distinct plans, then the strongest
     // individuals, then the nested prefixes that add the least.
@@ -511,7 +538,7 @@ pub fn evaluate_full(
     // Trim priority decided which entries survive; the cohort is still written
     // individuals-first, in the order each group was ranked, so stems and the
     // first-strictly-better winner rule keep the meaning they always had.
-    let mut pending: Vec<(String, &'static str, Vec<String>, CreatureExport)> = Vec::new();
+    let mut pending: Vec<(String, &'static str, Vec<String>, CreatureExport, f64)> = Vec::new();
     let mut skipped_bundles = 0usize;
     for (i, w) in ordered
         .iter()
@@ -534,11 +561,20 @@ pub fn evaluate_full(
             CandidateKind::Synapse => "synapse",
             _ => "individual",
         };
+        // A ranked edge gains one synapse of complexity, a score step far below
+        // `min_improvement`, so it is accepted on any strictly higher full
+        // score; every other entry keeps the configured floor (Issue #308).
+        let floor = if w.candidate.range_product.is_some() {
+            0.0
+        } else {
+            cfg.min_improvement
+        };
         pending.push((
             stem,
             kind,
             w.candidate.cuts().to_vec(),
             w.candidate.creature.clone(),
+            floor,
         ));
     }
     let mut bundle_i = 0usize;
@@ -580,7 +616,7 @@ pub fn evaluate_full(
                     stem
                 };
                 write_creature(cfg.dir, &stem, &creature)?;
-                pending.push((stem, kind, plan, creature));
+                pending.push((stem, kind, plan, creature, cfg.min_improvement));
             }
             Err(_) => skipped_bundles += 1,
         }
@@ -601,7 +637,7 @@ pub fn evaluate_full(
     let mut sample_false_positives = Vec::new();
     let mut best: Option<(f64, LocalWinner, CreatureExport)> = None;
 
-    for (stem, kind, uuids, creature) in pending {
+    for (stem, kind, uuids, creature, floor) in pending {
         let result = results
             .get(&stem)
             .ok_or_else(|| format!("full: scorer returned no entry for `{stem}`"))?;
@@ -609,10 +645,10 @@ pub fn evaluate_full(
         // A synapse candidate is an individual verdict on one visit, so a
         // sampled win the full corpus does not confirm is a false positive
         // exactly as a neuron's is (#138).
-        if is_solo(kind) && cand.delta <= cfg.min_improvement {
+        if is_solo(kind) && cand.delta <= floor {
             sample_false_positives.push(cand.uuids[0].clone());
         }
-        if let Some(winner) = local_winner(&cand, &creature, cfg.min_improvement)? {
+        if let Some(winner) = local_winner(&cand, &creature, floor)? {
             let take = match &best {
                 None => true,
                 Some((score, _, _)) => cand.score > *score,
@@ -1681,5 +1717,214 @@ mod tests {
         .unwrap();
         assert_eq!(out.skipped_bundles, 1);
         assert!(out.bundles.is_empty());
+    }
+
+    // ---------------------------------------------------------------------
+    // Ranked single-synapse edges (Issue #308)
+    // ---------------------------------------------------------------------
+
+    /// `h1`, `h2`, `h3` (TANH) feed `d` (TANH), each with an observed range of 1.0.
+    ///
+    /// Every `hN → d` edge is untyped, weighs 0.5 and leaves `d` a fan of two,
+    /// so each is a ranked edge.
+    fn ranked_incumbent() -> (CreatureExport, ActivationStats) {
+        let incumbent = creature(
+            1,
+            1,
+            vec![
+                neuron("hidden", "h1", 0.0, Some("TANH")),
+                neuron("hidden", "h2", 0.0, Some("TANH")),
+                neuron("hidden", "h3", 0.0, Some("TANH")),
+                neuron("hidden", "d", 0.0, Some("TANH")),
+                neuron("output", "output-0", 0.0, Some("IDENTITY")),
+            ],
+            vec![
+                synapse("input-0", "h1", 1.0),
+                synapse("input-0", "h2", 1.0),
+                synapse("input-0", "h3", 1.0),
+                synapse("h1", "d", 0.5),
+                synapse("h2", "d", 0.5),
+                synapse("h3", "d", 0.5),
+                synapse("d", "output-0", 1.0),
+            ],
+        );
+        validate_creature(&incumbent).unwrap();
+        let mut stats = stats_for(&incumbent);
+        for n in &mut stats.neurons {
+            n.min = -0.5;
+            n.max = 0.5;
+        }
+        (incumbent, stats)
+    }
+
+    /// The candidates the sweep builds for `visits`, in that order.
+    fn built(
+        incumbent: &CreatureExport,
+        stats: &ActivationStats,
+        visits: &[String],
+    ) -> Vec<SweepCandidate> {
+        let mut sweep = Sweep::new(incumbent, 1);
+        sweep.prefer(visits);
+        let (batch, skips) = sweep.fill_batch(incumbent, stats, visits.len());
+        assert!(skips.is_empty(), "{skips:?}");
+        visits
+            .iter()
+            .map(|v| {
+                batch
+                    .iter()
+                    .find(|c| &c.uuid == v)
+                    .unwrap_or_else(|| panic!("`{v}` was not proposed"))
+                    .clone()
+            })
+            .collect()
+    }
+
+    fn ranked_edge() -> (CreatureExport, ActivationStats, SweepCandidate) {
+        let (incumbent, stats) = ranked_incumbent();
+        let key = crate::sweep::synapse_key("h1", "d");
+        let candidate = built(&incumbent, &stats, &[key]).remove(0);
+        assert_eq!(candidate.kind, CandidateKind::Synapse);
+        assert_eq!(candidate.range_product, Some(0.5));
+        (incumbent, stats, candidate)
+    }
+
+    /// Full-score `winners` with the scripted per-stem scores; baseline is 0.5.
+    fn full_with(
+        incumbent: &CreatureExport,
+        stats: &ActivationStats,
+        winners: &[SampledWinner],
+        scores: &[(&str, f64)],
+        pool: &[BundleMember],
+    ) -> FullOutcome {
+        let tmp = tempfile::tempdir().unwrap();
+        let mut stem_scores = BTreeMap::new();
+        stem_scores.insert("baseline".into(), 0.50);
+        for (stem, score) in scores {
+            stem_scores.insert((*stem).to_string(), *score);
+        }
+        let scorer = ScriptedScorer {
+            stem_scores,
+            ..ScriptedScorer::ok(0.50, 0.50)
+        };
+        let mut cfg = FullConfig::new(1e-6, &tmp.path().join("full"), None);
+        cfg.pool = pool;
+        evaluate_full(
+            &SystemClock,
+            &scorer,
+            tmp.path(),
+            incumbent,
+            stats,
+            winners,
+            cfg,
+        )
+        .unwrap()
+    }
+
+    #[test]
+    fn a_ranked_edge_is_accepted_on_a_one_synapse_gain_below_min_improvement() {
+        let (incumbent, stats, candidate) = ranked_edge();
+        let out = full_with(
+            &incumbent,
+            &stats,
+            &[sampled(candidate, 0.499, 0.50)],
+            &[("i000", 0.50 + 1e-8)],
+            &[],
+        );
+        let win = out.winner.expect("a strictly higher score accepts it");
+        assert_eq!(win.candidate.kind, "synapse");
+        assert!(win.candidate.delta > 0.0 && win.candidate.delta < 1e-6);
+        assert!(out.sample_false_positives.is_empty());
+    }
+
+    #[test]
+    fn the_same_gain_on_an_unranked_candidate_is_not_accepted() {
+        let (incumbent, stats, mut candidate) = ranked_edge();
+        candidate.range_product = None;
+        let out = full_with(
+            &incumbent,
+            &stats,
+            &[sampled(candidate, 0.51, 0.50)],
+            &[("i000", 0.50 + 1e-8)],
+            &[],
+        );
+        assert!(out.winner.is_none(), "min_improvement still gates it");
+        assert_eq!(out.sample_false_positives.len(), 1);
+    }
+
+    #[test]
+    fn a_ranked_edge_at_no_gain_or_a_loss_is_not_accepted() {
+        for score in [0.50, 0.50 - 1e-9] {
+            let (incumbent, stats, candidate) = ranked_edge();
+            let out = full_with(
+                &incumbent,
+                &stats,
+                &[sampled(candidate, 0.50, 0.50)],
+                &[("i000", score)],
+                &[],
+            );
+            assert!(out.winner.is_none(), "score {score}");
+            assert_eq!(out.sample_false_positives.len(), 1, "score {score}");
+        }
+    }
+
+    #[test]
+    fn winners_that_are_all_ranked_edges_build_no_bundle_even_with_a_pool() {
+        let (incumbent, stats) = ranked_incumbent();
+        let keys: Vec<String> = ["h1", "h2"]
+            .iter()
+            .map(|f| crate::sweep::synapse_key(f, "d"))
+            .collect();
+        let winners: Vec<SampledWinner> = built(&incumbent, &stats, &keys)
+            .into_iter()
+            .map(|c| sampled(c, 0.50, 0.50))
+            .collect();
+        assert!(winners.iter().all(|w| w.candidate.range_product.is_some()));
+        let pool = [
+            BundleMember {
+                uuid: "h3".into(),
+                kind: CandidateKind::Ablation,
+                delta: 0.1,
+            },
+            BundleMember {
+                uuid: crate::sweep::synapse_key("h3", "d"),
+                kind: CandidateKind::Synapse,
+                delta: 0.1,
+            },
+        ];
+        let out = full_with(&incumbent, &stats, &winners, &[("i000", 0.50)], &pool);
+        assert_eq!(out.individuals.len(), 2, "each edge is scored on its own");
+        assert!(out.bundles.is_empty(), "{:?}", out.bundles);
+        assert_eq!(out.capped_plans, 0);
+    }
+
+    #[test]
+    fn a_ranked_edge_in_a_mixed_cohort_is_in_no_bundle() {
+        let (incumbent, stats) = ranked_incumbent();
+        let edge = crate::sweep::synapse_key("h1", "d");
+        let visits = vec![edge.clone(), "h2".to_string(), "h3".to_string()];
+        let batch = built(&incumbent, &stats, &visits);
+        assert!(batch[0].range_product.is_some());
+        assert!(batch[1..].iter().all(|c| c.range_product.is_none()));
+        let winners: Vec<SampledWinner> = batch
+            .into_iter()
+            .map(|c| sampled(c, 0.51, 0.50))
+            .collect();
+        // A carried ranked edge must be left out of the pool's bundles too.
+        let pool = [BundleMember {
+            uuid: crate::sweep::synapse_key("h2", "d"),
+            kind: CandidateKind::Synapse,
+            delta: 0.1,
+        }];
+        let out = full_with(&incumbent, &stats, &winners, &[], &pool);
+        assert!(!out.bundles.is_empty(), "the two neurons still bundle");
+        for bundle in &out.bundles {
+            assert!(
+                bundle.uuids.iter().all(|u| {
+                    *u != edge && *u != crate::sweep::synapse_key("h2", "d")
+                }),
+                "{:?}",
+                bundle.uuids
+            );
+        }
     }
 }

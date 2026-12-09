@@ -34,7 +34,9 @@ use crate::clock::Clock;
 use crate::collapse::{CollapseOptions, CollapseSkip, collapse_identity};
 use crate::incumbent::sha256_hex;
 use crate::merge::{MergeSkip, merge_correlated};
-use crate::ordering::{Ordering, OrderingConfig, hidden_order, synapse_order};
+use crate::ordering::{
+    Ordering, OrderingConfig, hidden_order, ranked_edge_product, synapse_order,
+};
 use crate::prune::{
     GroupMember, PruneDetail, PrunedCandidate, prune_edge, prune_hidden_group, prune_hidden_neuron,
     removed_weight,
@@ -235,6 +237,15 @@ pub struct SweepCandidate {
     /// tell a core rewrite from an Ockham one without guessing at the kind.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub prune: Option<PruneDetail>,
+    /// `|weight| × source range` when this is a ranked edge (Issue #308).
+    ///
+    /// `Some` for a synapse candidate [`crate::ordering::ranked_edge_product`]
+    /// ranks on the incumbent it was built from; `None` for every other
+    /// candidate. A ranked candidate is screened, scored and accepted alone: the
+    /// sampled screen may only reject it as clearly worse, and the full-corpus
+    /// score accepts it on any strictly higher score.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub range_product: Option<f64>,
     /// Cohort file stem (`c000`, …).
     pub stem: String,
     /// Candidate creature.
@@ -370,9 +381,10 @@ impl Sweep {
     /// The order is always a permutation of every hidden UUID **and** every
     /// synapse visit key: an ordering reprioritises the sweep, it never shrinks
     /// it. The strategies rank the hidden neurons ([`hidden_order`]); the
-    /// synapse keys are shuffled from the same `seed` ([`synapse_order`]) and
-    /// interleaved deterministically, so no strategy needs a per-synapse
-    /// feature vector to mix edges into the walk.
+    /// synapse keys come from [`synapse_order`] — the edges ranked by
+    /// `|weight| × source range` first (Issue #308), the rest shuffled from the
+    /// same `seed` — and are interleaved deterministically, so no strategy needs
+    /// a per-synapse feature vector to mix edges into the walk.
     pub fn with_ordering(
         creature: &CreatureExport,
         stats: &ActivationStats,
@@ -380,7 +392,7 @@ impl Sweep {
         cfg: OrderingConfig<'_>,
     ) -> Self {
         let neurons = hidden_order(creature, stats, cfg, seed);
-        let synapses = synapse_order(creature, seed);
+        let synapses = synapse_order(creature, stats, seed);
         let order = interleave_visits(neurons, synapses, interleave_phase(seed));
         // The strategy that actually ranked, so a permutation identity always
         // names the ranking behind it (#107).
@@ -520,11 +532,55 @@ impl Sweep {
         size: usize,
         avoid: &HashSet<String>,
     ) -> (Vec<SweepCandidate>, Vec<SweepSkip>) {
+        self.fill(incumbent, stats, merges, size, avoid, false)
+    }
+
+    /// [`Self::fill_batch_avoiding`], but a ranked edge is a batch of its own.
+    ///
+    /// A visit that is a synapse key [`ranked_edge_product`] ranks on the
+    /// incumbent is never batched with anything else (Issue #308): when the
+    /// batch already holds a candidate the walk stops **without consuming** that
+    /// visit, so it heads the next batch; when the batch is empty the edge is
+    /// proposed and, if that produced a candidate, the batch ends there — one
+    /// candidate. A ranked visit that is blocked files its skip and the walk
+    /// continues as usual.
+    ///
+    /// One edge at a time means its own screen and its own full cohort: no other
+    /// candidate competes with it for a slot, and no losing edge hides behind a
+    /// winner. That matters because its gain is one synapse of complexity, which
+    /// only an uncrowded full-corpus score can see.
+    pub fn fill_batch_ranked_alone(
+        &mut self,
+        incumbent: &CreatureExport,
+        stats: &ActivationStats,
+        merges: &MergeIndex,
+        size: usize,
+        avoid: &HashSet<String>,
+    ) -> (Vec<SweepCandidate>, Vec<SweepSkip>) {
+        self.fill(incumbent, stats, merges, size, avoid, true)
+    }
+
+    /// The one loop behind both fill methods; see [`Self::fill_batch_ranked_alone`].
+    fn fill(
+        &mut self,
+        incumbent: &CreatureExport,
+        stats: &ActivationStats,
+        merges: &MergeIndex,
+        size: usize,
+        avoid: &HashSet<String>,
+        ranked_alone: bool,
+    ) -> (Vec<SweepCandidate>, Vec<SweepSkip>) {
         let mut candidates = Vec::new();
         let mut skips = Vec::new();
         while candidates.len() < size && !self.exhausted() {
             let permutation_index = self.next;
             let uuid = self.order[permutation_index].clone();
+            let ranked = ranked_product(incumbent, stats, &uuid);
+            let alone = ranked_alone && ranked.is_some() && !avoid.contains(&uuid);
+            if alone && !candidates.is_empty() {
+                // It heads the next batch, so the visit is not consumed.
+                break;
+            }
             self.next += 1;
             if avoid.contains(&uuid) {
                 skips.push(SweepSkip {
@@ -548,9 +604,13 @@ impl Sweep {
                         to_uuid: proposed.to_uuid,
                         weight: proposed.weight,
                         prune: proposed.prune,
+                        range_product: ranked,
                         stem,
                         creature: proposed.creature,
                     });
+                    if alone {
+                        break;
+                    }
                 }
                 Err(blocked) => skips.push(SweepSkip {
                     uuid,
@@ -562,6 +622,12 @@ impl Sweep {
         }
         (candidates, skips)
     }
+}
+
+/// The ranked product of a synapse visit key on `incumbent`, else `None` (Issue #308).
+fn ranked_product(incumbent: &CreatureExport, stats: &ActivationStats, visit: &str) -> Option<f64> {
+    let (from, to) = parse_synapse_key(visit)?;
+    ranked_edge_product(incumbent, stats, from, to)
 }
 
 /// The seed's offset into the interleave pattern, a fraction in `[0, 1)` (#135).
@@ -1013,6 +1079,13 @@ pub struct ScreenConfig<'a> {
     pub sample_phase: u64,
     /// Sampled Δscore required to promote (`delta > threshold`).
     pub threshold: f64,
+    /// Sampled Δscore a ranked edge must exceed (`delta > ranked_threshold`).
+    ///
+    /// Applies to a candidate whose [`SweepCandidate::range_product`] is `Some`
+    /// (Issue #308). Its gain is one synapse of complexity, which a sample
+    /// cannot see, so this sits below zero: the screen only rejects an edge the
+    /// sample shows clearly worse.
+    pub ranked_threshold: f64,
     /// Unvisited neurons remaining after this batch (for sweep ETA).
     pub remaining_after: usize,
     /// Directory that receives `baseline.json` and candidate files.
@@ -1085,7 +1158,13 @@ pub fn screen_batch(
         })?;
         records_scored = records_scored.saturating_add(result.record_count);
         let delta = result.score - baseline.score;
-        if delta > cfg.threshold {
+        let ranked = c.range_product.is_some();
+        let floor = if ranked {
+            cfg.ranked_threshold
+        } else {
+            cfg.threshold
+        };
+        if delta > floor {
             winners.push(SampledWinner {
                 candidate: c,
                 score: result.score,
@@ -1100,7 +1179,11 @@ pub fn screen_batch(
                 prune: c.prune,
                 delta,
                 stage: 0,
-                reason: ScreenRejection::BelowThreshold,
+                reason: if ranked {
+                    ScreenRejection::ClearlyWorse
+                } else {
+                    ScreenRejection::BelowThreshold
+                },
             });
         }
     }
@@ -1278,6 +1361,7 @@ mod tests {
                 sample_rate: 0.05,
                 sample_phase: 3,
                 threshold: 0.0,
+                ranked_threshold: 0.0,
                 remaining_after: sweep.remaining(),
                 dir: &tmp.path().join("screen"),
             },
@@ -1321,6 +1405,7 @@ mod tests {
                 sample_rate: 0.05,
                 sample_phase: 0,
                 threshold: 0.0,
+                ranked_threshold: 0.0,
                 remaining_after: 0,
                 dir: &tmp.path().join("screen"),
             },

@@ -778,6 +778,34 @@ pub fn source_value(
         .flatten()
 }
 
+/// The observed activation range (`max - min`) of `uuid`, or `None` (Issue #308).
+///
+/// Resolves a source exactly as [`source_value`] does:
+///
+/// - **hidden** — `max - min` from [`ActivationStats::by_uuid`];
+/// - **input** — `max - min` from [`ActivationStats::input_by_uuid`];
+/// - **`constant`** — `Some(0.0)` when [`constant_value`] resolves, because a
+///   constant emits one value and so never varies;
+/// - **output**, an unknown uuid, an unmeasured neuron, or a range that is
+///   not finite or is negative — `None`.
+///
+/// It fails closed: a source this run did not measure has no range to rank on.
+pub fn source_range(creature: &CreatureExport, stats: &ActivationStats, uuid: &str) -> Option<f64> {
+    let measured = if let Some(neuron) = creature.neurons.iter().find(|n| n.uuid == uuid) {
+        match neuron.neuron_type.as_str() {
+            "hidden" => stats.by_uuid(uuid),
+            "constant" => return constant_value(neuron).map(|_| 0.0),
+            _ => return None,
+        }
+    } else if is_input_uuid(creature, uuid) {
+        stats.input_by_uuid(uuid)
+    } else {
+        None
+    }?;
+    let range = measured.max - measured.min;
+    (range.is_finite() && range >= 0.0).then_some(range)
+}
+
 /// A measured mean, once it is finite — a mean that is not is no fold value.
 fn sampled(measured: Option<&NeuronStats>) -> Option<SourceValue> {
     measured
@@ -1477,5 +1505,60 @@ mod tests {
         assert_eq!(probed.probes.len(), 2, "one probe vector per hidden neuron");
         assert!(probed.probes_of("h1").is_some());
         assert!(probed.probes_of("input-0").is_none());
+    }
+
+    /// Issue #308: a source's observed range resolves the way its fold value does.
+    #[test]
+    fn source_range_is_max_minus_min_for_hidden_and_input_sources() {
+        let (_tmp, stats) = scan_mixed(&[
+            ([1.0, -1.0], 0.0),
+            ([2.0, 0.0], 0.0),
+            ([3.0, 1.0], 0.0),
+            ([4.0, 4.0], 0.0),
+        ]);
+        let creature = mixed_source_creature();
+        // input-0 spans 1..4 and input-1 spans -1..4.
+        assert!(close(
+            source_range(&creature, &stats, "input-0").unwrap(),
+            3.0
+        ));
+        assert!(close(
+            source_range(&creature, &stats, "input-1").unwrap(),
+            5.0
+        ));
+        // h1 = IDENTITY(0.5 + input-0), so it spans 1.5..4.5.
+        assert!(close(source_range(&creature, &stats, "h1").unwrap(), 3.0));
+    }
+
+    /// Issue #308: a constant emits one value, so its range is exactly zero.
+    #[test]
+    fn source_range_of_a_constant_is_zero_without_any_measurement() {
+        let creature = mixed_source_creature();
+        assert_eq!(
+            source_range(&creature, &ActivationStats::empty(), "c1"),
+            Some(0.0)
+        );
+        let mut aggregate = creature.clone();
+        aggregate.neurons[0].squash = Some("MINIMUM".into());
+        assert_eq!(
+            source_range(&aggregate, &ActivationStats::empty(), "c1"),
+            None
+        );
+    }
+
+    /// Issue #308: every source it cannot value fails closed.
+    #[test]
+    fn source_range_of_an_output_unknown_or_unmeasured_source_is_none() {
+        let creature = mixed_source_creature();
+        let unmeasured = ActivationStats::empty();
+        for uuid in ["output-0", "nope", "input-0", "input-2", "h1"] {
+            assert_eq!(source_range(&creature, &unmeasured, uuid), None, "{uuid}");
+        }
+        // A non-finite or negative range is no range.
+        let (_tmp, mut stats) = scan_mixed(&[([1.0, -1.0], 0.0), ([3.0, 1.0], 0.0)]);
+        stats.neurons[0].max = f64::NAN;
+        assert_eq!(source_range(&creature, &stats, "h1"), None);
+        stats.neurons[0].max = stats.neurons[0].min - 1.0;
+        assert_eq!(source_range(&creature, &stats, "h1"), None);
     }
 }

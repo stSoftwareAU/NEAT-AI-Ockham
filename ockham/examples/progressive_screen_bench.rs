@@ -283,6 +283,7 @@ fn run_arm(name: &'static str, ladder: &ScreenLadder, workspace: &Path) -> Arm {
             stems.insert(stem.clone(), *id);
             candidates.push(SweepCandidate {
                 prune: None,
+                range_product: None,
                 merged_with: None,
                 from_uuid: None,
                 to_uuid: None,

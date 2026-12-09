@@ -313,14 +313,17 @@ one is the [synapse visit pool](#synapse-visits) below.
 holds every hidden-neuron UUID *and* one visit key per distinct synapse pair the
 incumbent carries. The strategies in [candidate ordering](#candidate-ordering)
 go on ranking hidden neurons on their feature vectors; the synapse keys are
-shuffled from the same seed and interleaved into that ranking at an even rate,
-so no ordering strategy needs a per-synapse feature vector, and the same
-`(creature, statistics, seed)` reproduces the same mixed order and the same
+ordered by `ordering::synapse_order` — [ranked edges](#ranked-edges) first, then
+the rest shuffled from the same seed — and interleaved into that ranking at an
+even rate, so no ordering strategy needs a per-synapse feature vector, and the
+same `(creature, statistics, seed)` reproduces the same mixed order and the same
 `permutationIdentity`.
 
 No threshold decides which edges enter the pool. Every ordinary synapse is a
 visit, whatever its weight or contribution, because the full-corpus scorer is
-the sole acceptance gate — and a **typed** synapse is a visit too. It is walked
+the sole acceptance gate — and a **typed** synapse is a visit too. Weight and
+source range decide only the *order* of the ranked prefix (Issue #308), never
+membership. It is walked
 and it fails closed rather than being filtered out silently, because a blocked
 visit is still coverage.
 
@@ -332,7 +335,7 @@ collide with a visit key or be mistaken for one by a keyed store.
 ```mermaid
 flowchart LR
     H["hidden UUIDs<br/>ranked by the ordering"] --> M["interleave<br/>even rate, order-preserving"]
-    S["synapse visit keys<br/>shuffled from the seed"] --> M
+    S["synapse visit keys<br/>ranked prefix, then seeded shuffle"] --> M
     M --> O["Sweep::order<br/>one permutation of every visit"]
     O -->|neuron visit| N["identity → merge →<br/>ablation → constant"]
     O -->|synapse visit| E["source value → core prune_synapse"]
@@ -364,12 +367,52 @@ honestly unchecked.
 reorderings. Since #138 it is `0` on every run — nothing is dropped from the
 walk — and a non-zero figure names a journal written before it.
 
+### Ranked edges
+
+Issue #308. A single-synapse cut costs about one synapse of complexity
+(roughly `1e-8` of score), which a 1% sample cannot see, so the cuts most likely
+to win are walked first. A **ranked edge** is defined once, by
+`ordering::ranked_edge_product`: a distinct pair that
+
+- carries exactly one synapse, untyped;
+- feeds a destination with a smooth squash (it parses, is not an aggregate, and
+  is not a jump squash: Step, Bipolar, StdInverse, Exponential, LogSigmoid or
+  Tan);
+- sits in an incoming fan of at least 3, so at least 2 remain after the cut;
+- has `|weight|` outside the closed band `[1e-6, 3e-6]`, which already lost on
+  the full corpus; and
+- has a source with an observed activation range (`stats::source_range`: max −
+  min for a measured hidden neuron or input wire, `0` for a constant).
+
+Ranked edges sort by `|weight| × source range`, smallest first, ties broken by
+visit key, and sit ahead of the seeded shuffle within the synapse half of the
+walk. Every other pair keeps the shuffle behind them. The interleave with hidden
+neurons is unchanged.
+
+A ranked edge is treated differently at three points:
+
+- **Its own batch.** In the search loop a batch in progress stops before a ranked
+  edge (`Sweep::fill_batch_ranked_alone`), so it gets its own screen and its own
+  full-corpus cohort. In the coverage tail, where nothing is full-scored,
+  batches are filled as before.
+- **Screening.** The sample rejects it only when clearly worse: sampled Δ at or
+  below `-margin`, where margin is the stage's reject margin, or
+  `DEFAULT_SCREEN_REJECT_MARGIN` (`0.01`) on a stage with none (the fixed-rate
+  single-stage control has none). Otherwise it is promoted whatever
+  `--screen-threshold` says; if `--screen-threshold` is laxer, that applies.
+- **Full scoring.** It is accepted only on a strictly higher full-corpus score
+  (Δ > 0), not on `--min-improvement`, which every such win would fail. A ranked
+  edge never joins a bundle, and a cohort whose winners are all ranked edges
+  builds no bundles (the carried pool included), so one losing edge cannot hide
+  the rest.
+
 ### Accepting a pure synapse win
 
 A candidate that removes **one synapse and no hidden neuron** is accepted on the
 full-corpus scorer alone (#138). Nothing in the accept path asks for a hidden
 removal, a minimum growth-unit saving, or any threshold beyond the
-`--min-improvement` the scorer comparison already applies; the sampled screen
+`--min-improvement` the scorer comparison already applies (a [ranked
+edge](#ranked-edges) needs only a strictly higher score); the sampled screen
 stays a cheap pre-filter and the full-corpus scorer stays the sole acceptance
 authority. `growth_units` is `hidden + synapses / 10`, so a lone edge is worth
 **0.1 units** — small enough that any incidental minimum-saving gate would
@@ -805,7 +848,9 @@ Two rules hold at every rung:
 
 - **Sampling may reject or propose; only the full-corpus scorer accepts.** The
   ladder ends at the promotion stage; the cohort and `--min-improvement` decide
-  the rest, exactly as they always have.
+  the rest, exactly as they always have. The exception is a
+  [ranked edge](#ranked-edges): the sample rejects it only at Δ ≤ `-margin`, and
+  the full corpus accepts it on any strictly higher score.
 - **A borderline candidate collects more evidence.** A non-final stage rejects
   only when the sampled Δ is at or below `-margin`; anything uncertain — a tiny
   loss, a tiny gain — is carried to the next, larger sample. A non-final margin
@@ -1368,7 +1413,7 @@ separately and none of them is a synonym for another:
 | sample-screened | Candidates that entered the sampled screen | `throughput.funnel.sampleScreened` |
 | sample winners | Candidates the sampled screen promoted | `throughput.funnel.sampleWinners` |
 | full-scored | Candidates the full corpus scored individually | `throughput.funnel.fullScored` |
-| confirmed | Full-scored candidates whose own Δ beat `--min-improvement` | `throughput.funnel.confirmed` |
+| confirmed | Full-scored candidates whose own Δ beat `--min-improvement` (a ranked edge: Δ > 0) | `throughput.funnel.confirmed` |
 | applied | Candidates an accepted winner applied | `throughput.funnel.applied` |
 
 Every stage carries `neurons`, `synapses` and `total`, so a neuron rate and an
@@ -1890,7 +1935,7 @@ Common options:
 | `--screen-sample-rate` | `0.05` | Sample rate used only for screening; `0` disables it. |
 | `--screen-stages` | none | Progressive screening ladder: ascending `rate[:margin]` stages, e.g. `0.0025:0.02,0.01,0.05`. Omitted, the screen is one stage at `--screen-sample-rate` — the control. See [Progressive screening](#progressive-screening). |
 | `--screen-reject-margin` | `0.01` | Early-rejection margin for a ladder stage that names none: a sampled Δ at or below its negation is rejected there instead of re-tested. Refused without `--screen-stages`, where it would do nothing. |
-| `--screen-threshold` | `0` | Sampled Δscore required for promotion. |
+| `--screen-threshold` | `0` | Sampled Δscore required for promotion. A [ranked edge](#ranked-edges) is promoted unless its Δ is at or below `-margin` (the stage's reject margin, or `0.01`); a laxer threshold still applies. |
 | `--stats-sample-records` | `100000` | Records sampled for hidden-neuron and input activation statistics; `0` scans the whole corpus. See [Activation statistics](#activation-statistics). |
 | `--merge-correlation` | none | Propose removing one of two hidden neurons whose sampled behaviour correlates at least this strongly, compensating through the survivor; see [Correlated-neuron merging](#correlated-neuron-merging). Omitted: merging is off and no probes are retained. A threshold only proposes — the full scorer still decides. |
 | `--merge-probes` | `64` | Probe activations retained per hidden neuron for merge signatures. |
@@ -1902,7 +1947,7 @@ Common options:
 | `--learnings-host` | hostname | Per-host jsonl label (unqualified `$HOSTNAME` / `$HOST` / `hostname`). |
 | `--learnings-replay` | `0` | Max known-win UUIDs to replay before the random sweep; `0` = all still present on the incumbent. |
 | `--max-consecutive-scorer-failures` | `3` | Abort after this many consecutive scorer failures. |
-| `--min-improvement` | `1e-6` | Strict authoritative improvement required locally. |
+| `--min-improvement` | `1e-6` | Strict authoritative improvement required locally. A [ranked edge](#ranked-edges) needs only a strictly higher full-corpus score. |
 | `--seed` | drawn | Reproducible random sweep seed. |
 | `--unchecked-first` | on with `--learnings-dir`, off without | Screen never-checked neurons first, then recycle the stalest; see [Unchecked-first selection](#unchecked-first-selection). Set `--unchecked-first=false` to keep the raw seeded permutation. |
 | `--old-corpus-first` | on with `--learnings-dir`, off without | Read what older corpus epochs learnt: check the hidden neurons they once removed before the rest, and replay their confirmed winners early as hypotheses; see [Old-corpus priority](#old-corpus-priority). Evidence only — every one is re-scored against the current corpus, and no historical record can suppress or accept a cut. Set `--old-corpus-first=false` to disable. |
