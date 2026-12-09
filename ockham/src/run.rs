@@ -6188,6 +6188,31 @@ mod tests {
             "the previous epoch's work stays available, beside the percentage \
              rather than inside it: {fresh}"
         );
+        // Issue #317: every visit has been checked in some epoch, and the
+        // staleness figures place each by the last epoch it was checked in.
+        // The first epoch's synapse records carry unix_secs 1, so it precedes
+        // this one whatever the clock says. The two visits re-checked in this
+        // epoch are current; the other ten were last checked one epoch ago.
+        assert!(
+            fresh.contains(
+                "lifetime:  100.0% ever checked (all epochs, not a current-corpus score) · neurons 4 of 4 · synapses 8 of 8"
+            ),
+            "{fresh}"
+        );
+        assert!(
+            fresh.contains("never:     0 never checked · neurons 0 · synapses 0"),
+            "{fresh}"
+        );
+        assert!(
+            fresh.contains(
+                "staleness: epochs since last visit · 0: 2 · 1: 10 · 2-4: 0 · 5+: 0 · unknown: 0 · oldest 1"
+            ),
+            "{fresh}"
+        );
+        assert!(
+            fresh.contains("ordering:  random · seed 1 · unchecked-first on"),
+            "{fresh}"
+        );
 
         let report = coverage_report_json(&second.output_dir);
         assert_eq!(report.coverage.percent(), 2.0f64 / 12.0 * 100.0);
@@ -6195,6 +6220,40 @@ mod tests {
             report.history.expect("cumulative figures").checked_ever,
             12,
             "history is cumulative across epochs, synapse visits included (#137)"
+        );
+        assert_eq!(
+            report.lifetime,
+            Some(crate::lifetime::Lifetime::Available(
+                crate::lifetime::LifetimeCoverage {
+                    population: 12,
+                    checked_ever: 12,
+                    neurons: 4,
+                    neurons_checked_ever: 4,
+                    synapses: 8,
+                    synapses_checked_ever: 8,
+                    never_checked: 0,
+                    neurons_never_checked: 0,
+                    synapses_never_checked: 0,
+                    staleness: crate::lifetime::Staleness {
+                        epochs_known: 2,
+                        current_epoch: 2,
+                        one_epoch: 10,
+                        two_to_four_epochs: 0,
+                        five_plus_epochs: 0,
+                        unknown: 0,
+                        oldest_epochs: Some(1),
+                    },
+                }
+            )),
+            "lifetime coverage reads the same store the text above was rendered from"
+        );
+        assert_eq!(
+            report.ordering,
+            Some(crate::coverage::OrderingReport {
+                strategy: "random".into(),
+                seed: 1,
+                unchecked_first: true,
+            })
         );
     }
 
