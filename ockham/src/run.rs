@@ -1152,6 +1152,9 @@ fn ockham_loop(
     // Classified against the store as read, before this run's own records are
     // merged into it at report time (Issue #317).
     let mut progress = crate::coverage::ScreenProgress::new(&screens).with_history(&screen_history);
+    // Every visit this run's sweeps reached, for rebuilds with unchecked-first
+    // off (Issue #316).
+    let mut run_visited: HashSet<String> = HashSet::new();
     // How far each visit got, stage by stage (Issue #162). `progress` counts
     // the visits themselves, so the funnel head is taken from it at the end
     // rather than counted twice here.
@@ -1165,6 +1168,7 @@ fn ockham_loop(
         &screens,
         &prior,
         &lifetime_last_seen,
+        &HashSet::new(),
     );
     journal::append(
         &journal_path,
@@ -1603,6 +1607,7 @@ fn ockham_loop(
                                         &screens,
                                         &prior,
                                         &lifetime_last_seen,
+                                        &run_visited,
                                         clock,
                                         deadline,
                                         store.is_some(),
@@ -1659,6 +1664,7 @@ fn ockham_loop(
                             &screens,
                             &prior,
                             &lifetime_last_seen,
+                            &run_visited,
                             clock,
                             deadline,
                             store.is_some(),
@@ -1722,6 +1728,7 @@ fn ockham_loop(
                 &screens,
                 &prior,
                 &lifetime_last_seen,
+                &run_visited,
             );
             log::info(&format!(
                 "sweep exhausted over {} hidden neuron(s); restart {restarts}, {} newly screened so far",
@@ -1798,6 +1805,7 @@ fn ockham_loop(
             .chain(skips.iter().map(|s| s.uuid.as_str()))
         {
             progress.visit(uuid);
+            run_visited.insert(uuid.to_string());
         }
         // The same walk, split by how far it got (Issue #162): a visit the
         // razor could build nothing from cost no scorer time and is counted
@@ -2277,6 +2285,7 @@ fn ockham_loop(
                         &screens,
                         &prior,
                         &lifetime_last_seen,
+                        &run_visited,
                         &mut sweep,
                         &mut pool,
                         &mut pass_candidates,
@@ -2576,6 +2585,7 @@ fn open_coverage_tail(
     screens: &[Screened],
     prior: &PriorHint<'_>,
     last_seen: &HashMap<String, u64>,
+    run_visited: &HashSet<String>,
     clock: &dyn Clock,
     deadline: Instant,
     has_store: bool,
@@ -2599,6 +2609,7 @@ fn open_coverage_tail(
         screens,
         prior,
         last_seen,
+        run_visited,
         sweep,
         pool,
         pass_candidates,
@@ -2628,6 +2639,7 @@ fn restart_after_accept(
     screens: &[Screened],
     prior: &PriorHint<'_>,
     last_seen: &HashMap<String, u64>,
+    run_visited: &HashSet<String>,
     sweep: &mut Sweep,
     pool: &mut Vec<BundleMember>,
     pass_candidates: &mut usize,
@@ -2641,6 +2653,7 @@ fn restart_after_accept(
         screens,
         prior,
         last_seen,
+        run_visited,
     );
     *pass_candidates = 0;
     *pool = standing_pool(pool, &incumbent.creature, activation, merges);
@@ -2654,8 +2667,10 @@ fn restart_after_accept(
 /// coverage-driven selection the run started with.
 ///
 /// The seed is passed through unchanged on every restart (Issue #316), so a
-/// restart never reorders the survivors; in-run coverage still advances because
-/// `screens` grows and block B holds what was screened. `last_seen` is the
+/// restart never reorders the survivors. With unchecked-first on, in-run
+/// coverage still advances because `screens` grows and block B holds what this
+/// run screened; with it off, `defer_visited` moves what this run already
+/// reached (`run_visited`) behind the unvisited ones. `last_seen` is the
 /// lifetime screen time per visit, scheduling evidence for the age stream only.
 #[allow(clippy::too_many_arguments)]
 fn fresh_sweep(
@@ -2667,6 +2682,7 @@ fn fresh_sweep(
     screens: &[Screened],
     prior: &PriorHint<'_>,
     last_seen: &HashMap<String, u64>,
+    run_visited: &HashSet<String>,
 ) -> Sweep {
     // The seeded pool holds every synapse visit (#135) and the run now walks
     // them: a pure edge cut is screened, scored and accepted exactly as a
@@ -2680,6 +2696,8 @@ fn fresh_sweep(
     prefer_prior_corpus(&mut sweep, prior, screens, creature);
     if unchecked_first {
         prefer_unchecked(&mut sweep, screens, creature, last_seen);
+    } else {
+        sweep.defer_visited(run_visited);
     }
     sweep
 }
@@ -3307,6 +3325,7 @@ mod tests {
         };
         let run = establish_run(&cfg, &scorer).unwrap();
         assert!(run.accepts >= 1, "accepts={}", run.accepts);
+        eprintln!("DBG {:?}", std::process::Command::new("find").arg(&run.workspace).output().map(|o| String::from_utf8_lossy(&o.stdout).to_string()));
         assert!(run.cumulative_delta > 0.0);
         assert_eq!(std::fs::read(&creature).unwrap(), before);
         assert!(cfg.output_dir.join("experiments.jsonl").exists());
@@ -7240,6 +7259,7 @@ mod tests {
         };
         let run = establish_run(&cfg, &scorer).unwrap();
         assert!(run.accepts >= 1, "accepts={}", run.accepts);
+        eprintln!("DBG {:?}", std::process::Command::new("find").arg(&run.workspace).output().map(|o| String::from_utf8_lossy(&o.stdout).to_string()));
         let best = cfg.output_dir.join("best.json");
         let tag = ockham_tag(&best);
         assert!(tag.starts_with("🪒 Ockham"), "{tag}");
@@ -7280,6 +7300,7 @@ mod tests {
         };
         let run = establish_run(&cfg, &scorer).unwrap();
         assert!(run.accepts >= 1, "accepts={}", run.accepts);
+        eprintln!("DBG {:?}", std::process::Command::new("find").arg(&run.workspace).output().map(|o| String::from_utf8_lossy(&o.stdout).to_string()));
         let tag = ockham_tag(&cfg.output_dir.join("best.json"));
         assert!(tag.starts_with("🪒 Ockham"), "{tag}");
         assert!(
@@ -7311,6 +7332,59 @@ mod tests {
             report.coverage_percent, None,
             "no screen store means no coverage state, not 0%"
         );
+    }
+
+    /// With unchecked-first off nothing else separates a rebuilt sweep from the
+    /// walk the run just made, so the visits the run reached go to the back.
+    #[test]
+    fn a_rebuild_without_a_store_does_not_rewalk_what_the_run_reached() {
+        let creature = crate::fixtures::creature(
+            1,
+            1,
+            vec![
+                crate::fixtures::neuron("hidden", "h_a", 0.0, Some("IDENTITY")),
+                crate::fixtures::neuron("hidden", "h_b", 0.0, Some("IDENTITY")),
+                crate::fixtures::neuron("hidden", "h_c", 0.0, Some("IDENTITY")),
+                crate::fixtures::neuron("output", "output-0", 0.0, Some("IDENTITY")),
+            ],
+            vec![
+                crate::fixtures::synapse("input-0", "h_a", 1.0),
+                crate::fixtures::synapse("input-0", "h_b", 1.0),
+                crate::fixtures::synapse("input-0", "h_c", 1.0),
+                crate::fixtures::synapse("h_a", "output-0", 1.0),
+                crate::fixtures::synapse("h_b", "output-0", 1.0),
+                crate::fixtures::synapse("h_c", "output-0", 1.0),
+            ],
+        );
+        let stats = crate::stats::ActivationStats::empty();
+        let build = |visited: &HashSet<String>| {
+            fresh_sweep(
+                &creature,
+                &stats,
+                9,
+                crate::ordering::OrderingConfig::default(),
+                false,
+                &[],
+                &PriorHint::none(),
+                &HashMap::new(),
+                visited,
+            )
+        };
+        let plain = build(&HashSet::new()).order;
+        assert!(plain.len() > 3);
+        let k = 3;
+        let visited: HashSet<String> = plain[..k].iter().cloned().collect();
+        let rebuilt = build(&visited).order;
+        assert_eq!(
+            rebuilt[0], plain[k],
+            "the rebuild starts past what was reached"
+        );
+        assert_eq!(&rebuilt[rebuilt.len() - k..], &plain[..k]);
+        let mut a = rebuilt.clone();
+        let mut b = plain.clone();
+        a.sort();
+        b.sort();
+        assert_eq!(a, b, "nothing is dropped");
     }
 
     /// Issue #135 puts every synapse in the seeded pool and Issue #138 walks
@@ -7355,6 +7429,7 @@ mod tests {
             &[],
             &PriorHint::none(),
             &HashMap::new(),
+            &HashSet::new(),
         );
         assert_eq!(
             walked.order, pooled.order,
@@ -7815,20 +7890,6 @@ mod tests {
 
     /// Two batches over parallel hidden neurons, one accept per batch.
     fn carried_winner_run(tmp: &std::path::Path) -> (OckhamConfig, BaselineRun) {
-        carried_winner_run_with(tmp, false)
-    }
-
-    /// [`carried_winner_run`], optionally with a learnings store.
-    ///
-    /// Since Issue #316 a restart keeps the seed, so without a screen store the
-    /// confirmed winner the accept left behind is the first survivor of the new
-    /// walk and batch two simply re-proposes it. With a store, batch one's
-    /// screen records put it in the screened block and batch two cannot reach it
-    /// except through the carried pool.
-    fn carried_winner_run_with(
-        tmp: &std::path::Path,
-        with_store: bool,
-    ) -> (OckhamConfig, BaselineRun) {
         // `TANH` relays: the tests below count cuts per bundle, so one accept
         // must remove one neuron rather than splice every relay away.
         let (creature, train) =
@@ -7842,8 +7903,6 @@ mod tests {
             seed: Some(1),
             candidates: 2,
             screen_sample_rate: None,
-            learnings_dir: with_store.then(|| tmp.join("learnings")),
-            learnings_host: with_store.then(|| "t".to_string()),
             ..test_defaults()
         };
         let scorer = ScriptedScorer {
@@ -7858,8 +7917,9 @@ mod tests {
     #[test]
     fn a_confirmed_winner_from_batch_one_joins_batch_twos_bundles() {
         let tmp = tempfile::tempdir().unwrap();
-        let (cfg, run) = carried_winner_run_with(tmp.path(), true);
+        let (cfg, run) = carried_winner_run(tmp.path());
         assert!(run.accepts >= 1, "accepts={}", run.accepts);
+        eprintln!("DBG {:?}", std::process::Command::new("find").arg(&run.workspace).output().map(|o| String::from_utf8_lossy(&o.stdout).to_string()));
 
         // A batch of `candidates` winners emits exactly **one** bundle plan of
         // its own — the pair. A second plan can only be built from a wider
@@ -8775,6 +8835,7 @@ mod tests {
             &screens,
             &PriorHint::none(),
             &HashMap::new(),
+            &HashSet::new(),
         );
         // Only the neurons carry screen records here, so the never-checked edge
         // visits (#138) lead the walk and the neurons follow, stalest first —
@@ -10194,6 +10255,7 @@ mod tests {
                     &[],
                     &prior,
                     &last_seen,
+                    &HashSet::new(),
                 );
                 assert_eq!(sweep.old_corpus_first, wins.len());
                 let before = union.len();

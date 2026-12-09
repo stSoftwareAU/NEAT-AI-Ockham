@@ -1193,9 +1193,7 @@ stalest neurons. Four rules hold it up.
   The reserve is claimed inside the budget: the batch starts before the
   deadline and no scorer call is started after it, so the soft-budget contract
   is untouched — the reserved screen may finish past the deadline exactly as any
-  other in-flight call does. Separately, after each replay pass that does not finish the replay stage, the
-  run fills and screens one sweep batch before the next replay pass (see
-  [Corpus-seeded exploration](#corpus-seeded-exploration)). Its size is deliberately
+  other in-flight call does. Its size is deliberately
   the smallest that can exist, exactly one batch, because the cost falls on
   full-corpus scoring, which is where accepts actually come from — reserve too
   much and the fleet screens diligently while pruning nothing, which looks like
@@ -1203,7 +1201,10 @@ stalest neurons. Four rules hold it up.
   is a measured screen where one exists, otherwise the full-corpus cost scaled
   by `--screen-sample-rate` (by 1 when screening is disabled, where the batch
   *is* a cohort). A batch that would cost more than half the run budget is not a
-  reserve but the whole plan, and none is taken.
+  reserve but the whole plan, and none is taken. Separately, after each replay
+  pass that does not finish the replay stage, the run fills and screens one
+  sweep batch before the next replay pass (see
+  [Corpus-seeded exploration](#corpus-seeded-exploration)).
 - **A run that advanced nothing says so.** The distinct UUIDs a run moved from
   unscreened to screened are counted, reported in the `stop` journal record
   (`newly_screened`), in the run summary (`newlyScreened`) and on the
@@ -1819,7 +1820,8 @@ even rate from the counts, phase from the seed).
 
 A sweep rebuilt after an accept or after exhausting the walk keeps the same
 seed, so the survivors keep their order; coverage still advances because what
-this run screened moves to the recycled block.
+this run screened moves to the recycled block. With unchecked-first off, the
+visits this run already reached move behind the unvisited ones instead.
 
 Between replay passes the run yields to the sweep: after each replay pass that
 does not finish the replay stage, it fills and screens one sweep batch before

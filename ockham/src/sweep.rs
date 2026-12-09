@@ -522,6 +522,26 @@ impl Sweep {
         self.order.append(&mut deferred);
     }
 
+    /// Move the unvisited tail's entries that `visited` holds behind the rest.
+    ///
+    /// Selection only; used when unchecked-first is off so a rebuilt sweep does
+    /// not re-walk what this run already reached (Issue #316). A stable
+    /// partition of `order[next..]`: keys not in `visited` come first, keys in
+    /// it after, each group keeping its current relative order. It is a
+    /// permutation and never drops a visit. Returns how many were deferred.
+    pub fn defer_visited(&mut self, visited: &HashSet<String>) -> usize {
+        if self.next >= self.order.len() || visited.is_empty() {
+            return 0;
+        }
+        let tail = self.order.split_off(self.next);
+        let (mut fresh, mut seen): (Vec<String>, Vec<String>) =
+            tail.into_iter().partition(|uuid| !visited.contains(uuid));
+        let deferred = seen.len();
+        self.order.append(&mut fresh);
+        self.order.append(&mut seen);
+        deferred
+    }
+
     /// Build up to `size` valid candidates, refilling past skips.
     ///
     /// The merge-free control: correlated-neuron merging (#109) proposes
@@ -1587,6 +1607,57 @@ mod tests {
             }
         }
         cfgs
+    }
+
+    #[test]
+    fn defer_visited_keeps_both_groups_in_order_and_is_a_permutation() {
+        let creature = six_hidden();
+        let mut sweep = Sweep::new(&creature, 3);
+        let before = sweep.order.clone();
+        sweep.next = 1;
+        let visited: HashSet<String> = [before[0].clone(), before[2].clone(), before[4].clone()]
+            .into_iter()
+            .collect();
+        let deferred = sweep.defer_visited(&visited);
+        // `before[0]` is already behind `next`, so only two tail entries move.
+        assert_eq!(deferred, 2);
+        let mut expected = vec![before[0].clone()];
+        expected.extend(
+            before[1..]
+                .iter()
+                .filter(|u| !visited.contains(*u))
+                .cloned(),
+        );
+        expected.extend(before[1..].iter().filter(|u| visited.contains(*u)).cloned());
+        assert_eq!(sweep.order, expected);
+        let mut a = sweep.order.clone();
+        let mut b = before;
+        a.sort();
+        b.sort();
+        assert_eq!(a, b, "a permutation, nothing dropped");
+    }
+
+    #[test]
+    fn defer_visited_with_an_empty_set_leaves_the_order_unchanged() {
+        let creature = six_hidden();
+        let mut sweep = Sweep::new(&creature, 3);
+        let before = sweep.order.clone();
+        assert_eq!(sweep.defer_visited(&HashSet::new()), 0);
+        assert_eq!(sweep.order, before);
+    }
+
+    #[test]
+    fn defer_visited_leaves_already_visited_entries_untouched() {
+        let creature = six_hidden();
+        let mut sweep = Sweep::new(&creature, 3);
+        let before = sweep.order.clone();
+        sweep.next = 3;
+        let visited: HashSet<String> = before.iter().cloned().collect();
+        assert_eq!(sweep.defer_visited(&visited), before.len() - 3);
+        assert_eq!(sweep.order, before, "an all-visited tail keeps its order");
+        let visited: HashSet<String> = [before[1].clone()].into_iter().collect();
+        assert_eq!(sweep.defer_visited(&visited), 0);
+        assert_eq!(&sweep.order[..3], &before[..3]);
     }
 
     #[test]
