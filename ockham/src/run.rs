@@ -981,8 +981,8 @@ fn ockham_loop(
         }
         // Coverage only — a screens fault must never stop pruning.
         if let Some(s) = store.as_ref() {
-            match s.load_screens() {
-                Ok(records) => {
+            match s.load_screens_reporting_gaps() {
+                Ok(crate::learnings::LoadedScreens { records, skipped }) => {
                     // Coverage is authoritative only for the corpus it was
                     // measured against (#100): the whole history is read, and
                     // the epoch of the corpus in hand is what counts as
@@ -990,6 +990,16 @@ fn ockham_loop(
                     // fresh epoch at 0/hidden without losing a single record.
                     let history = records.len();
                     screen_history = crate::coverage::ScreenHistory::new(&records);
+                    // A skipped legacy directory leaves the load `Ok` with
+                    // records missing, so a visit with no record may have one
+                    // there. Current-epoch coverage and pruning carry on; only
+                    // the whole-history claims are withheld (Issue #317).
+                    if !skipped.is_empty() {
+                        screen_history = screen_history.with_gaps(format!(
+                            "screen history incomplete: unreadable legacy screen records skipped: {}",
+                            skipped.join(", ")
+                        ));
+                    }
                     let epoch = crate::learnings::current_epoch_screens(records, &corpus.identity);
                     log::info(&format!(
                         "screens: {} of {history} record(s) from {} are current-epoch \
@@ -1000,9 +1010,16 @@ fn ockham_loop(
                     ));
                     screens = epoch;
                 }
-                Err(e) => log::warn(&format!(
-                    "screen coverage unreadable ({e}); continuing without it"
-                )),
+                Err(e) => {
+                    // The reason travels with the report, so the lifetime line
+                    // says why its figures are missing (Issue #317).
+                    screen_history = crate::coverage::ScreenHistory::unavailable(format!(
+                        "screen records unreadable: {e}"
+                    ));
+                    log::warn(&format!(
+                        "screen coverage unreadable ({e}); continuing without it"
+                    ));
+                }
             }
             // Completed passes over this epoch (Issue #140). Reporting only, so
             // an unreadable marker log costs the pass figures and nothing else
@@ -1114,7 +1131,9 @@ fn ockham_loop(
     // Coverage is fleet state, so it reprioritises the sweep one layer above
     // the ordering strategies — after the identity above is already fixed.
     let unchecked_first = config.unchecked_first_enabled();
-    let mut progress = crate::coverage::ScreenProgress::new(&screens);
+    // Classified against the store as read, before this run's own records are
+    // merged into it at report time (Issue #317).
+    let mut progress = crate::coverage::ScreenProgress::new(&screens).with_history(&screen_history);
     // How far each visit got, stage by stage (Issue #162). `progress` counts
     // the visits themselves, so the funnel head is taken from it at the end
     // rather than counted twice here.
@@ -2371,13 +2390,15 @@ fn ockham_loop(
                 }
             })
             .unwrap_or(epoch_passes_at_open + passes_filed);
-        let passes = crate::coverage::Passes::measured(
+        let mut passes = crate::coverage::Passes::measured(
             restarts,
             completed_epoch,
             progress.visit_counts(),
             progress.revisit_counts(),
             cov.checkable,
         );
+        // Where the attempts were first reached, when a store was read (#317).
+        passes.origins = progress.origins();
         // Rates over the run's **measured** wall clock (Issue #162), never the
         // configured timeout: a run that stopped on its experiment cap, lost a
         // cohort to the deadline or spent most of its budget in replay still
@@ -2413,27 +2434,35 @@ fn ockham_loop(
                 blocked_by_reason: cov.blocked_by_reason,
                 cut: cov.cut,
                 corpus_identity: Some(corpus.identity.clone()),
-                passes: Some(passes),
+                passes: Some(Box::new(passes)),
                 throughput: Some(Box::new(throughput)),
             },
         )?;
         // The GRQ-facing commit-description artefacts (Issues #40, #59). A
         // write fault warns rather than failing the run, matching the learnings
         // cache: coverage is reporting, and reporting must never lose pruning.
+        // The records this run filed are history too, and its own epoch must
+        // appear in its own history line (Issue #102) and in its lifetime
+        // figures (Issue #317).
+        screen_history.merge(&screens);
         let report = crate::coverage::CoverageReport {
             coverage: cov,
             newly_screened,
             winners: winners.has_any().then_some(winners),
             corpus_identity: Some(corpus.identity.clone()),
-            history: Some({
-                // The records this run filed are history too, and its own
-                // epoch must appear in its own history line (Issue #102).
-                screen_history.merge(&screens);
-                screen_history.over(&incumbent.creature)
-            })
-            .filter(crate::coverage::History::has_any),
+            history: Some(screen_history.over(&incumbent.creature))
+                .filter(crate::coverage::History::has_any),
             passes: Some(passes),
             throughput: Some(throughput),
+            // Lifetime coverage across every epoch, or why it is unavailable
+            // (Issue #317). Reporting only: nothing here reorders the sweep.
+            lifetime: Some(screen_history.lifetime(&incumbent.creature, &corpus.identity)),
+            // The ordering the sweep was actually built with (Issue #317).
+            ordering: Some(crate::coverage::OrderingReport {
+                strategy: ordering.effective_strategy().name().to_string(),
+                seed,
+                unchecked_first,
+            }),
             // The one snapshot every final figure is rendered from (#171):
             // `cov`, measured above over the creature the run finished on, and
             // the same value the re-stamped check-in subject carries.
@@ -6137,6 +6166,15 @@ mod tests {
             complete.contains("unchecked: 0 remaining — sweep complete for this epoch"),
             "{complete}"
         );
+        // Issue #317: nothing was checked before this run, so each of its four
+        // neuron attempts is first-ever. The run reached no synapse, so there
+        // is no revisit to count.
+        assert!(
+            complete.contains(
+                "origin:    first-ever 4 · prior-epoch revisits 0 · current-epoch revisits 0"
+            ),
+            "{complete}"
+        );
 
         let extended = extended_corpus(tmp.path());
         let second = coverage_files_cfg(
@@ -6169,6 +6207,31 @@ mod tests {
             "the previous epoch's work stays available, beside the percentage \
              rather than inside it: {fresh}"
         );
+        // Issue #317: every visit has been checked in some epoch, and the
+        // staleness figures place each by the last epoch it was checked in.
+        // The first epoch's synapse records carry unix_secs 1, so it precedes
+        // this one whatever the clock says. The two visits re-checked in this
+        // epoch are current; the other ten were last checked one epoch ago.
+        assert!(
+            fresh.contains(
+                "lifetime:  100.0% ever checked (all epochs, not a current-corpus score) · neurons 4 of 4 · synapses 8 of 8"
+            ),
+            "{fresh}"
+        );
+        assert!(
+            fresh.contains("never:     0 never checked · neurons 0 · synapses 0"),
+            "{fresh}"
+        );
+        assert!(
+            fresh.contains(
+                "staleness: epochs since last visit · 0: 2 · 1: 10 · 2-4: 0 · 5+: 0 · unknown: 0 · oldest 1"
+            ),
+            "{fresh}"
+        );
+        assert!(
+            fresh.contains("ordering:  random · seed 1 · unchecked-first on"),
+            "{fresh}"
+        );
 
         let report = coverage_report_json(&second.output_dir);
         assert_eq!(report.coverage.percent(), 2.0f64 / 12.0 * 100.0);
@@ -6176,6 +6239,140 @@ mod tests {
             report.history.expect("cumulative figures").checked_ever,
             12,
             "history is cumulative across epochs, synapse visits included (#137)"
+        );
+        assert_eq!(
+            report.lifetime,
+            Some(crate::lifetime::Lifetime::Available(
+                crate::lifetime::LifetimeCoverage {
+                    population: 12,
+                    checked_ever: 12,
+                    neurons: 4,
+                    neurons_checked_ever: 4,
+                    synapses: 8,
+                    synapses_checked_ever: 8,
+                    never_checked: 0,
+                    neurons_never_checked: 0,
+                    synapses_never_checked: 0,
+                    staleness: crate::lifetime::Staleness {
+                        epochs_known: 2,
+                        current_epoch: 2,
+                        one_epoch: 10,
+                        two_to_four_epochs: 0,
+                        five_plus_epochs: 0,
+                        unknown: 0,
+                        oldest_epochs: Some(1),
+                    },
+                }
+            )),
+            "lifetime coverage reads the same store the text above was rendered from"
+        );
+        assert_eq!(
+            report.ordering,
+            Some(crate::coverage::OrderingReport {
+                strategy: "random".into(),
+                seed: 1,
+                unchecked_first: true,
+            })
+        );
+        // Issue #317: every key was checked in the previous epoch, so nothing
+        // is first-ever and the two keys reached are prior-epoch revisits on
+        // their first attempt. The run reached each once, so none is a
+        // current-epoch revisit. The store was read before this run's records
+        // were merged in, so the origins describe the store as the run opened.
+        assert!(
+            fresh.contains(
+                "origin:    first-ever 0 · prior-epoch revisits 2 · current-epoch revisits 0"
+            ),
+            "{fresh}"
+        );
+        assert_eq!(
+            report.passes.expect("passes is present").origins,
+            Some(crate::lifetime::VisitOrigins {
+                first_ever: crate::coverage::VisitCounts {
+                    total: 0,
+                    neurons: 0,
+                    synapses: 0,
+                },
+                prior_epoch_revisits: crate::coverage::VisitCounts {
+                    total: 2,
+                    neurons: 1,
+                    synapses: 1,
+                },
+                current_epoch_revisits: crate::coverage::VisitCounts {
+                    total: 0,
+                    neurons: 0,
+                    synapses: 0,
+                },
+            }),
+            "the origins are classified against the store as the run opened"
+        );
+    }
+
+    /// Issue #317: a legacy screen directory that cannot be read is skipped
+    /// without failing the run, so its records are missing from the history.
+    /// The run carries on and prunes, but never claims what only the whole
+    /// history could establish: no never-checked or staleness figures, and no
+    /// visit origins, where a key with no record might simply have its record
+    /// in the directory that was skipped.
+    #[test]
+    fn a_corrupt_legacy_screen_directory_withholds_lifetime_claims_and_origins() {
+        let tmp = tempfile::tempdir().unwrap();
+        let (creature, train) = hidden_paths(tmp.path(), &["h_a", "h_b"]);
+        let learnings_dir = tmp.path().join("learnings");
+        let legacy = learnings_dir.join("screens-corrupt-corpus");
+        std::fs::create_dir_all(&legacy).unwrap();
+        std::fs::write(legacy.join("GRQ-23.jsonl"), "{not json\n").unwrap();
+
+        let cfg = OckhamConfig {
+            max_experiments: Some(2),
+            ..coverage_files_cfg(
+                creature,
+                train,
+                tmp.path().join("out"),
+                Some(learnings_dir.clone()),
+            )
+        };
+        establish_run(&cfg, &ScriptedScorer::ok(0.50, 0.50))
+            .expect("an unreadable legacy directory must not stop the run");
+
+        let text =
+            std::fs::read_to_string(cfg.output_dir.join(crate::coverage::COVERAGE_TEXT_FILE))
+                .unwrap();
+        assert!(
+            text.contains(
+                "lifetime:  unavailable (screen history incomplete: unreadable legacy screen \
+                 records skipped: screens-corrupt-corpus) — lifetime coverage, staleness and \
+                 visit origins unknown"
+            ),
+            "{text}"
+        );
+        for withheld in ["origin:", "never:", "staleness:"] {
+            assert!(
+                !text.contains(withheld),
+                "{withheld} must be omitted:\n{text}"
+            );
+        }
+        assert!(
+            !text.contains("progress:  0 newly checked"),
+            "the current-epoch sweep carries on: {text}"
+        );
+
+        let report = coverage_report_json(&cfg.output_dir);
+        assert!(
+            matches!(
+                report.lifetime,
+                Some(crate::lifetime::Lifetime::Unavailable { .. })
+            ),
+            "{:?}",
+            report.lifetime
+        );
+        assert_eq!(report.passes.expect("passes is present").origins, None);
+        assert!(report.newly_screened > 0, "{report:?}");
+        assert!(
+            screens_by_epoch(&learnings_dir)
+                .values()
+                .any(|uuids| !uuids.is_empty()),
+            "this run's own records are still filed"
         );
     }
 

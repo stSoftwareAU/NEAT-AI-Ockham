@@ -1112,6 +1112,10 @@ under the corpus in front of it. When the corpus identity changes:
 - the records the new epoch does not count are still **reported**, on their own
   `history:` line: `N of M ever checked across K corpus epochs` (#102). What a
   new epoch invalidates is the authority of a screen, never the record of it.
+  The same record, split by neuron and synapse and by how many epochs ago each
+  key was last visited, is reported in
+  [Lifetime coverage](#lifetime-coverage-staleness-and-visit-origins-issue-317)
+  (#317).
 
 Selecting the epoch rather than clearing the store is what keeps the **record**
 half of #76 intact. The fleet sits on several live corpus identities at once —
@@ -1342,6 +1346,7 @@ questions and are reported side by side, never merged (#140):
 | `progress: N newly checked this run` | How many uuids did this run visit for the **first** time? | `newlyScreened` |
 | `passes: N complete this epoch · M this run · pass K in progress` | How many times has the razor been all the way **round** the creature? | `passes` |
 | `visits: N hidden neurons visited this run · K revisited` | How many did this run's sweep reach, and how many of those had the fleet already checked? | `passes.visitedRun` / `revisitedRun` |
+| `origin: first-ever N · prior-epoch revisits K · current-epoch revisits M` | Of this run's visit attempts, how many were on keys the store had never recorded, how many on keys recorded only in earlier epochs, and how many were current-epoch revisits, repeat visits within this run included? | `passes.origins` (`currentEpochRevisits`) (#317) |
 
 A **pass** is one complete sweep: the run visited every hidden neuron on the
 incumbent, the sweep was exhausted, and it was rebuilt to re-screen the stalest
@@ -1510,8 +1515,14 @@ tagged:    42 carry tags, screened like any other
 snapshot:  final · creature 4b1d90c7 · 3013 hidden + 2000 synapses = 5013 visits
 progress:  100 newly checked this run
 passes:    7 complete this epoch · 1 this run · pass 8 in progress
-visits:    120 hidden neurons visited this run · 118 revisited
+rescan:    0.02 creature-equivalent this run · 120 visit attempts
+visits:    neurons 120 (118 revisits)
+origin:    first-ever 2 · prior-epoch revisits 0 · current-epoch revisits 118
+ordering:  composite · seed 42 · unchecked-first on
 history:   4802 of 5013 ever checked across 3 corpus epochs
+lifetime:  95.8% ever checked (all epochs, not a current-corpus score) · neurons 2890 of 3013 · synapses 1912 of 2000
+never:     211 never checked · neurons 123 · synapses 88
+staleness: epochs since last visit · 0: 3100 · 1: 1200 · 2-4: 402 · 5+: 0 · unknown: 100 · oldest 2
 winners:   38 screened · 22 confirmed · 1 applied · 21 carried
 bundles:   9 plans · best 14 cuts (Δ +1.2e-4) · 3 skipped
 dropped:   12 entries over budget (est 18s/creature)
@@ -1562,14 +1573,17 @@ eta:       visit rescan ~0.2h · scored rescan ~0.8h · 5013 neurons + 2000 edge
   only line that still moves, which is what stops a run re-screening a finished
   creature reading as one stuck at the tail of its first pass. The `visits:`
   line beside it counts the hidden neurons the run's sweep actually reached and
-  how many of those were revisits — omitted when the run reached nothing. See
+  how many of those were revisits — omitted when the run reached nothing; the
+  `origin:` line beneath it splits the same attempts by origin (#317). See
   [Unique coverage is not passes](#unique-coverage-is-not-passes);
 - the `history:` line is the cumulative counterpart (#102): how many of the
   current hidden neurons the fleet has ever checked, under how many corpus
   epochs. It is reported beside the percentage and never inside it — mixing a
   screen taken against last week's training data into today's figure is the
   misleading `100%` this reporting exists to prevent. Omitted when the screen
-  store holds no records;
+  store holds no records. The `lifetime:`, `never:` and `staleness:` lines
+  (#317) break that same cumulative record down by neuron and synapse and by
+  age, and are cumulative in the same way;
 - the `winners:` / `bundles:` / `dropped:` lines are each omitted when they have
   nothing to report, so a run that screened nothing renders the coverage lines
   alone, exactly as it did before they existed;
@@ -1599,13 +1613,18 @@ eta:       visit rescan ~0.2h · scored rescan ~0.8h · 5013 neurons + 2000 edge
   epoch under `corpusIdentity` (in full), the cumulative figures under an
   additive `history` key, the pass counters under an additive `passes` key
   (`sweepRestartsRun`, `sweepsCompletedEpoch`, `currentPass`, `visitedRun`,
-  `revisitedRun`), the winner figures under an additive
+  `revisitedRun`), the visit origins under `passes.origins` (`firstEver`,
+  `priorEpochRevisits`, `currentEpochRevisits`) (#317), the winner figures under an additive
   `winners` key and the funnel, rates and ETAs under an additive `throughput`
   key (`elapsedMs`, `funnel`, `hidden`, `synapses`, `visitsPerHour`,
   `proposedPerHour`, `screenedPerHour`, `fullScoredPerHour`,
   `proposableEstimate`, `visitRescanHours`, `scoredRescanHours`) and the
-  measurement itself under an additive `snapshot` key (`stage`, `creature`), and
-  still deserialises straight into `Coverage` for a consumer that ignores them,
+  measurement itself under an additive `snapshot` key (`stage`, `creature`),
+  the lifetime figures under an additive `lifetime` key (`status`: `available`
+  with the coverage and `staleness` figures, or `unavailable` with a `reason`),
+  the run's ordering under an additive `ordering` key (`strategy`, `seed`,
+  `uncheckedFirst`) (#317), and still deserialises straight into `Coverage` for
+  a consumer that ignores them,
   so nothing downstream needs to parse the prose. `ockham report` reads the same
   `throughput` snapshot back off the journal's `coverage` record, so the three
   surfaces quote the same rates.
@@ -1624,6 +1643,57 @@ flowchart LR
     T --> G["GRQ: git commit description"]
     S --> G
 ```
+
+### Lifetime coverage, staleness and visit origins (Issue #317)
+
+The `history:` line says how many of the creature's visit keys have ever been
+checked. Issue #317 adds the breakdown behind that figure. It reads the same
+screen history, is reporting only, and changes nothing about the sweep order.
+The `sweep:` percentage and strict pass semantics are unchanged.
+
+- **Lifetime coverage** (`lifetime:`, `never:`) counts the hidden neurons and
+  synapses the creature carries now that have a record in any corpus epoch,
+  split into neurons and synapses. `never:` counts the present keys with no
+  record at all. Records for keys no longer on the creature are ignored. These
+  are historical figures, not a current-corpus score: a neuron checked against
+  last month's training data counts here.
+- **Staleness** (`staleness:`) buckets each checked key by the corpus epochs
+  since its last recorded visit: `0` for the current epoch, then `1`, `2-4` and
+  `5+`. The only chronology the store records is the earliest record filed under
+  each named epoch, so an age is given only when that establishes it. An epoch
+  with no records yet has no place in the chronology, and its absence is not
+  evidence that it is the newest, so while the current epoch has no records every
+  checked key is `unknown`. Epochs first seen in the same second are tied, and
+  the corpus identity is never used to break the tie: a key whose newest epoch is
+  tied with an epoch the key was not checked in, and every key not checked in the
+  current epoch when the current epoch is itself tied, is `unknown`. A key
+  checked in the current epoch is `0` whatever else is tied. Also `unknown`: a
+  key with a record under an unnamed epoch, and a key whose last epoch sorts
+  after the current one. `oldest` is the largest age among the dated keys.
+- **Never-checked keys are never stale.** Topology added since the last epoch
+  has no record, so it is counted only by `never:`.
+- **Visit origins** (`origin:`) split this run's visit attempts by the store as
+  it stood when the run opened. `first-ever` counts first attempts on keys with
+  no record in any epoch. `prior-epoch revisits` counts first attempts on keys
+  with a record in an earlier epoch but none in the current one. `current-epoch
+  revisits` counts attempts on keys checked in the current epoch when the run
+  opened (the existing revisit figure), plus repeat attempts within this run on
+  a key it had already reached. The three sum to the run's visit attempts.
+- **Ordering** (`ordering:`) names the strategy, seed and unchecked-first flag
+  the run actually used. It makes no claim about a corpus-seeded policy, which
+  is Issue #316 and is still open.
+- **Unavailable.** If the screen log cannot be read, or an unreadable legacy
+  `screens-<identity>` directory had to be skipped so the history is incomplete,
+  `lifetime:` renders `unavailable (reason)` in place of the three lines, the
+  `origin:` line is omitted, and the line says that lifetime coverage, staleness
+  and visit origins are unknown. A key with no record in the records that were
+  read might have its record in the directory that was skipped, so neither
+  never-checked nor first-ever can be claimed. The run carries on with the
+  current-epoch coverage it could read: pruning and publication are unaffected.
+
+`coverage.txt` is pasted verbatim into the commit description, so these lines
+reach it without any change to GRQ. The fields are listed under
+[The GRQ commit-description contract](#the-grq-commit-description-contract).
 
 ### One snapshot, four surfaces
 
@@ -2884,6 +2954,7 @@ NEAT-AI-Ockham/
 │       ├── tags.rs            # GRQ-sampler creature/neuron tag sidecar
 │       ├── learnings.rs       # fleet prune-verdict cache + screen coverage
 │       ├── coverage.rs       # checked/total/percent + coverage.txt / coverage.json
+│       ├── lifetime.rs       # cross-epoch lifetime coverage, staleness and visit-origin report shapes (Issue #317)
 │       ├── ordering.rs        # named candidate ordering strategies
 │       ├── output_guard.rs    # shared --out overwrite guard and atomic report writer
 │       ├── preservation.rs    # report-only preservation audit (Issue #264)

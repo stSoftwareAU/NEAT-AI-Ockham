@@ -208,8 +208,11 @@ pub enum Event {
         /// them, so `report` reads the same counters `coverage.json` carries
         /// and the two surfaces cannot disagree about which pass a run was on.
         /// `None` on a record written before this field existed.
+        ///
+        /// Boxed for the same reason as `throughput` below: serde sees through
+        /// the box, so the written line is unchanged.
         #[serde(default, skip_serializing_if = "Option::is_none")]
-        passes: Option<crate::coverage::Passes>,
+        passes: Option<Box<crate::coverage::Passes>>,
         /// Screening throughput, its funnel and the rescan ETAs (Issue #162).
         ///
         /// Journalled beside the coverage figures for the same reason the pass

@@ -65,6 +65,7 @@ pub mod fixtures;
 pub mod incumbent;
 pub mod journal;
 pub mod learnings;
+pub mod lifetime;
 pub mod log;
 pub mod merge;
 pub mod model;

@@ -48,6 +48,13 @@
 //! `coverage.json`. Cumulative coverage across every epoch the store has ever
 //! seen is kept as its own [`History`] line, never folded into the current
 //! percentage.
+//!
+//! Issue #317 adds the cross-epoch view per visit. [`Lifetime`] says how much
+//! of the creature has been checked in any epoch, and how many corpus epochs
+//! ago each checked visit was last checked. [`VisitOrigins`] says whether the
+//! run's attempts went to first-ever visits or to revisits of older epochs, and
+//! [`OrderingReport`] names the ordering the run used. All of it is reporting
+//! only: none of it changes which visit the sweep takes next.
 
 use std::collections::{HashMap, HashSet};
 use std::path::Path;
@@ -57,6 +64,7 @@ use serde::{Deserialize, Serialize};
 
 use crate::blocked::{BlockedBreakdown, BlockedReason};
 use crate::learnings::Screened;
+use crate::lifetime::{Lifetime, LifetimeCoverage, Staleness, VisitOrigins};
 
 /// Rendered commit-description block, written beside `best.json` (Issue #40).
 pub const COVERAGE_TEXT_FILE: &str = "coverage.txt";
@@ -414,6 +422,19 @@ pub(crate) struct ScreenProgress {
     added: HashSet<String>,
     visits: VisitCounts,
     revisits: VisitCounts,
+    /// Every visit key with a record in any epoch when the run opened, or
+    /// `None` when the store was not read, so origins cannot be classified.
+    ever_checked: Option<HashSet<String>>,
+    /// Attempts on keys never checked in any epoch (Issue #317).
+    first_ever: VisitCounts,
+    /// Attempts on keys checked in an older epoch but not this one (Issue #317).
+    prior_epoch_revisits: VisitCounts,
+    /// Keys outside `opening` this run has already reached, so a repeat of one
+    /// is a current-epoch revisit rather than a fresh first attempt (Issue #317).
+    reached: HashSet<String>,
+    /// Attempts on keys already checked in the current epoch when the run
+    /// opened, plus repeats of keys this run reached (Issue #317).
+    current_epoch_revisits: VisitCounts,
 }
 
 impl ScreenProgress {
@@ -424,7 +445,24 @@ impl ScreenProgress {
             added: HashSet::new(),
             visits: VisitCounts::default(),
             revisits: VisitCounts::default(),
+            ever_checked: None,
+            first_ever: VisitCounts::default(),
+            prior_epoch_revisits: VisitCounts::default(),
+            reached: HashSet::new(),
+            current_epoch_revisits: VisitCounts::default(),
         }
+    }
+
+    /// Classify attempts against the whole store, as it stood when the run
+    /// opened (Issue #317).
+    ///
+    /// Call before any record this run files is merged into `history`, so a
+    /// key first visited by this run is still counted as first-ever. An
+    /// unavailable history leaves the origins unclassified rather than
+    /// reporting every attempt as first-ever.
+    pub(crate) fn with_history(mut self, history: &ScreenHistory) -> Self {
+        self.ever_checked = history.is_available().then(|| history.ever_checked_keys());
+        self
     }
 
     /// Record that the sweep reached this uuid, whatever came of the visit.
@@ -433,11 +471,35 @@ impl ScreenProgress {
     /// screen record — a blocked visit files one per epoch by design (#93) —
     /// so without this the run's own re-screening work is invisible to every
     /// reporting surface, and a fully covered creature reads as idle.
+    ///
+    /// The first attempt on a key not checked in the current epoch is filed as
+    /// first-ever or as a prior-epoch revisit, when the store was read; every
+    /// later attempt on that key within this run is a current-epoch revisit
+    /// (Issue #317).
     pub(crate) fn visit(&mut self, uuid: &str) {
         self.visits.observe(uuid);
         if self.opening.contains(uuid) {
             self.revisits.observe(uuid);
+            self.current_epoch_revisits.observe(uuid);
+        } else if !self.reached.insert(uuid.to_string()) {
+            self.current_epoch_revisits.observe(uuid);
+        } else if let Some(ever) = &self.ever_checked {
+            if ever.contains(uuid) {
+                self.prior_epoch_revisits.observe(uuid);
+            } else {
+                self.first_ever.observe(uuid);
+            }
         }
+    }
+
+    /// How the run's attempts split by origin, or `None` when no store was
+    /// read (Issue #317).
+    pub(crate) fn origins(&self) -> Option<VisitOrigins> {
+        self.ever_checked.as_ref().map(|_| VisitOrigins {
+            first_ever: self.first_ever,
+            prior_epoch_revisits: self.prior_epoch_revisits,
+            current_epoch_revisits: self.current_epoch_revisits,
+        })
     }
 
     /// Every visit attempt this run, including repeats after sweep rebuilds.
@@ -696,6 +758,16 @@ pub struct Passes {
     /// divided by the final current-incumbent visit population (#161).
     #[serde(default)]
     pub equivalent_passes_run: f64,
+    /// Where this run's visit attempts were first reached (Issue #317).
+    ///
+    /// Beside [`Self::revisit_attempts_run`] rather than inside it: the first
+    /// attempt on a key not checked in the current epoch is first-ever or
+    /// prior-epoch, and every other attempt is a current-epoch revisit, which
+    /// includes this run's repeats of keys it had already reached. `None`
+    /// without a screen store to classify against, and absent from
+    /// `coverage.json` then, so an older artefact still deserialises.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub origins: Option<VisitOrigins>,
 }
 
 impl Passes {
@@ -719,6 +791,7 @@ impl Passes {
             neuron_revisits_run: 0,
             synapse_revisits_run: 0,
             equivalent_passes_run: 0.0,
+            origins: None,
         }
     }
 
@@ -752,21 +825,26 @@ impl Passes {
             } else {
                 visits.total as f64 / population as f64
             },
+            origins: None,
         }
     }
 
     /// The description lines: strict sweep counters, topology-tolerant rescan
-    /// work, then the neuron/synapse visit split.
+    /// work, then the neuron/synapse visit split and, when a store was read,
+    /// where the attempts were first reached (Issue #317).
     ///
     /// ```text
     /// passes:    3 complete this epoch · 1 this run · pass 4 in progress
-    /// visits:    120 hidden neurons visited this run · 40 revisited
+    /// rescan:    38.33 creature-equivalent this run · 460 visit attempts
+    /// visits:    neurons 400 (30 revisits) · synapses 60 (10 revisits)
+    /// origin:    first-ever 120 · prior-epoch revisits 300 · current-epoch revisits 40
     /// ```
     ///
     /// The `passes:` line is always rendered — `0 complete this epoch · pass 1
     /// in progress` is the honest opening state, and a line that appears only
     /// once there is something to boast about cannot be read as a series. The
-    /// `visits:` line is omitted when the run reached nothing.
+    /// `visits:` line is omitted when the run reached nothing, and so is the
+    /// `origin:` line.
     fn lines(&self) -> Vec<String> {
         let mut out = vec![format!(
             "{:<11}{} strict complete this epoch · {} strict this run · pass {} in progress",
@@ -792,6 +870,15 @@ impl Passes {
                     "visits:", self.neuron_visits_run, self.neuron_revisits_run
                 ));
             }
+            if let Some(origins) = self.origins {
+                out.push(format!(
+                    "{:<11}first-ever {} · prior-epoch revisits {} · current-epoch revisits {}",
+                    "origin:",
+                    origins.first_ever.total,
+                    origins.prior_epoch_revisits.total,
+                    origins.current_epoch_revisits.total
+                ));
+            }
         } else if self.visited_run > 0 {
             out.push(format!(
                 "{:<11}{} hidden neurons visited this run · {} revisited",
@@ -808,7 +895,7 @@ impl Passes {
 /// [`crate::learnings::current_epoch_screens`] narrows it to the corpus in
 /// hand, so the cumulative figures survive an epoch change that resets the
 /// current-epoch percentage to zero.
-#[derive(Debug, Clone, Default)]
+#[derive(Debug, Clone)]
 pub struct ScreenHistory {
     /// UUIDs reached, indexed by the epoch that reached them.
     ///
@@ -816,6 +903,27 @@ pub struct ScreenHistory {
     /// count of epochs that is about the same creature as the count of checks
     /// beside it.
     by_epoch: HashMap<Option<String>, HashSet<String>>,
+    /// The earliest `unix_secs` of any record filed under each epoch (Issue
+    /// #317). Orders the chronology [`Self::lifetime`] counts epochs along.
+    first_seen: HashMap<Option<String>, u64>,
+    /// Why the store's history cannot be relied on, when it cannot (Issue #317).
+    ///
+    /// Set on a history that was never loaded, failed to load, or was loaded
+    /// with part of it skipped (see [`Self::with_gaps`]), so the lifetime
+    /// figures and visit origins say so rather than reporting a store they
+    /// did not fully read as nothing ever checked.
+    unavailable: Option<String>,
+}
+
+/// The reason a [`ScreenHistory::default`] gives: nothing was loaded.
+const NOT_LOADED: &str = "screen records were not loaded";
+
+impl Default for ScreenHistory {
+    /// A history nothing was loaded into, which reports lifetime coverage as
+    /// unavailable rather than as an empty store (Issue #317).
+    fn default() -> Self {
+        Self::unavailable(NOT_LOADED)
+    }
 }
 
 impl ScreenHistory {
@@ -825,9 +933,45 @@ impl ScreenHistory {
     /// `None`, and counts as one epoch of its own — "an epoch we cannot name"
     /// is still an epoch, and dropping it would understate the history.
     pub fn new(screens: &[crate::learnings::Screened]) -> Self {
-        let mut history = Self::default();
+        let mut history = Self {
+            by_epoch: HashMap::new(),
+            first_seen: HashMap::new(),
+            unavailable: None,
+        };
         history.merge(screens);
         history
+    }
+
+    /// A history whose store could not be read, so nothing can be said about
+    /// it beyond `reason` (Issue #317).
+    pub fn unavailable(reason: impl Into<String>) -> Self {
+        Self {
+            by_epoch: HashMap::new(),
+            first_seen: HashMap::new(),
+            unavailable: Some(reason.into()),
+        }
+    }
+
+    /// Mark the history as incomplete: part of the store was skipped, so a
+    /// visit with no record here may have one in what was skipped (Issue #317).
+    ///
+    /// The records already indexed stay in place, so the current-epoch figures
+    /// and [`Self::over`] still work. Only the claims that depend on the whole
+    /// store — never-checked, staleness and visit origins — are withheld, with
+    /// `reason` saying why.
+    pub fn with_gaps(mut self, reason: impl Into<String>) -> Self {
+        self.unavailable = Some(reason.into());
+        self
+    }
+
+    /// Whether the whole store was read, so its lifetime figures mean something.
+    pub(crate) fn is_available(&self) -> bool {
+        self.unavailable.is_none()
+    }
+
+    /// Every visit key with a record in any epoch (Issue #317).
+    pub(crate) fn ever_checked_keys(&self) -> HashSet<String> {
+        self.by_epoch.values().flatten().cloned().collect()
     }
 
     /// Fold in more records — the ones this run filed after the index was built.
@@ -841,6 +985,10 @@ impl ScreenHistory {
                 .entry(s.corpus_identity.clone())
                 .or_default()
                 .insert(s.uuid.clone());
+            self.first_seen
+                .entry(s.corpus_identity.clone())
+                .and_modify(|first| *first = (*first).min(s.unix_secs))
+                .or_insert(s.unix_secs);
         }
     }
 
@@ -878,6 +1026,142 @@ impl ScreenHistory {
             checked_ever: checked.len(),
             epochs,
         }
+    }
+
+    /// Lifetime coverage of `creature` across every epoch (Issue #317).
+    ///
+    /// Epochs carry no clock of their own, so the only chronology the store
+    /// establishes is the earliest record filed under each. Two epochs with the
+    /// same earliest second are **tied**: second precision cannot say which came
+    /// first, and the opaque corpus identity is never used to break the tie. An
+    /// age is reported only when the chronology establishes it, and is
+    /// `unknown` otherwise.
+    ///
+    /// A checked visit is aged by the newest epoch it was checked in, counted in
+    /// epochs up to the current one. That count is established only when the
+    /// current epoch has records of its own (an unrecorded epoch has no place in
+    /// the chronology, and its absence is not evidence that it is the newest),
+    /// is not tied with another epoch, and the visit's newest epoch is strictly
+    /// older and not tied with an epoch the visit was not checked in. A visit
+    /// checked in the current epoch is dated at zero. A visit with a record under
+    /// an unnamed epoch, or whose newest epoch comes after the current one, is
+    /// `unknown` too. A visit never checked is counted only as never checked, so
+    /// new topology is never reported as stale. Records for visits no longer on
+    /// the creature are ignored.
+    pub fn lifetime(&self, creature: &CreatureExport, current_epoch: &str) -> Lifetime {
+        if let Some(reason) = &self.unavailable {
+            return Lifetime::Unavailable {
+                reason: reason.clone(),
+            };
+        }
+        // Named epochs, each with the earliest second it was seen, and how many
+        // epochs share each of those seconds.
+        let named: HashMap<&str, u64> = self
+            .first_seen
+            .iter()
+            .filter_map(|(epoch, first)| epoch.as_deref().map(|id| (id, *first)))
+            .collect();
+        let mut tier_size: HashMap<u64, usize> = HashMap::new();
+        for first in named.values() {
+            *tier_size.entry(*first).or_default() += 1;
+        }
+        // The current epoch is placed only by records of its own, and only when
+        // no other epoch shares its second.
+        let current_first = named.get(current_epoch).copied();
+        let current_placed = current_first.filter(|first| tier_size.get(first).copied() == Some(1));
+        // Epochs from `first` up to and including the current one, for a tier
+        // whose place in the chronology is established.
+        let age_of_tier = |first: u64| -> Option<usize> {
+            let current = current_placed?;
+            (first < current).then(|| {
+                1 + named
+                    .values()
+                    .filter(|other| **other > first && **other < current)
+                    .count()
+            })
+        };
+
+        let hidden: HashSet<&str> = hidden_uuids(creature).into_iter().collect();
+        let synapse_keys = synapse_visits(creature);
+        let population = visit_population(creature);
+
+        // Per population key: whether any record sits under an unnamed epoch,
+        // the named epochs it was checked in.
+        let mut placed: HashMap<&str, (bool, Vec<&str>)> = HashMap::new();
+        for (epoch, uuids) in &self.by_epoch {
+            for uuid in uuids.iter().filter(|u| population.contains(u.as_str())) {
+                let (unnamed, epochs) = placed.entry(uuid.as_str()).or_default();
+                match epoch.as_deref() {
+                    None => *unnamed = true,
+                    Some(id) => epochs.push(id),
+                }
+            }
+        }
+
+        let mut figures = LifetimeCoverage {
+            population: population.len(),
+            neurons: hidden.len(),
+            synapses: synapse_keys.len(),
+            ..LifetimeCoverage::default()
+        };
+        let mut staleness = Staleness {
+            epochs_known: named.len() + usize::from(current_first.is_none()),
+            ..Staleness::default()
+        };
+        for key in &population {
+            let is_neuron = hidden.contains(key.as_str());
+            let Some((unnamed, epochs)) = placed.get(key.as_str()) else {
+                figures.never_checked += 1;
+                if is_neuron {
+                    figures.neurons_never_checked += 1;
+                } else {
+                    figures.synapses_never_checked += 1;
+                }
+                continue;
+            };
+            figures.checked_ever += 1;
+            if is_neuron {
+                figures.neurons_checked_ever += 1;
+            } else {
+                figures.synapses_checked_ever += 1;
+            }
+            // The newest second any epoch of this key was first seen, and how
+            // many of the key's epochs share it.
+            let newest = epochs.iter().map(|id| named[id]).max();
+            let age = match (*unnamed, newest) {
+                (false, Some(newest)) if current_first.is_none_or(|current| newest <= current) => {
+                    if epochs.contains(&current_epoch) {
+                        Some(0)
+                    } else {
+                        let at_newest = epochs.iter().filter(|id| named[*id] == newest).count();
+                        // A tie the key does not span leaves its newest epoch
+                        // unestablished, and so the count to the current one.
+                        (tier_size.get(&newest).copied() == Some(at_newest))
+                            .then(|| age_of_tier(newest))
+                            .flatten()
+                    }
+                }
+                _ => None,
+            };
+            match age {
+                Some(since) => {
+                    staleness.oldest_epochs = Some(
+                        staleness
+                            .oldest_epochs
+                            .map_or(since, |oldest| oldest.max(since)),
+                    );
+                    match since {
+                        0 => staleness.current_epoch += 1,
+                        1 => staleness.one_epoch += 1,
+                        2..=4 => staleness.two_to_four_epochs += 1,
+                        _ => staleness.five_plus_epochs += 1,
+                    }
+                }
+                None => staleness.unknown += 1,
+            }
+        }
+        figures.staleness = staleness;
+        Lifetime::Available(figures)
     }
 }
 
@@ -961,6 +1245,39 @@ impl Snapshot {
     }
 }
 
+/// The candidate ordering a run actually used (Issue #317).
+///
+/// Names the strategy, the seed and whether unchecked-first reprioritisation
+/// was on, so a reader can tell what drove the sweep. It claims no
+/// corpus-seeded policy: that is Issue #316, which has not landed.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct OrderingReport {
+    /// The strategy's name, as [`crate::ordering::Ordering::name`] spells it.
+    pub strategy: String,
+    /// The seed the run drew its sweep from.
+    pub seed: u64,
+    /// Whether unchecked-first reprioritisation was on for the run.
+    pub unchecked_first: bool,
+}
+
+impl OrderingReport {
+    /// The description line, naming the ordering the sweep actually used.
+    ///
+    /// ```text
+    /// ordering:  composite · seed 42 · unchecked-first on
+    /// ```
+    fn line(&self) -> String {
+        format!(
+            "{:<11}{} · seed {} · unchecked-first {}",
+            "ordering:",
+            self.strategy,
+            self.seed,
+            if self.unchecked_first { "on" } else { "off" }
+        )
+    }
+}
+
 /// The commit-description artefact: coverage, plus the run's winner economics.
 ///
 /// [`Coverage`] is flattened, so a consumer that deserialises `coverage.json`
@@ -1034,6 +1351,24 @@ pub struct CoverageReport {
     /// written before this field existed still deserialises.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub snapshot: Option<Snapshot>,
+    /// Lifetime coverage across every epoch (Issue #317); absent with no store.
+    ///
+    /// Beside [`Self::history`] rather than inside it: `history` counts what
+    /// the fleet has reached, this adds how long ago each visit was last
+    /// checked and what share has never been checked at all. An unreadable
+    /// store is recorded as [`Lifetime::Unavailable`] with its reason, so a
+    /// reader sees why the figures are missing. `#[serde(default)]` so an
+    /// artefact written before this field existed still deserialises.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub lifetime: Option<Lifetime>,
+    /// The ordering the run actually used (Issue #317); absent when unknown.
+    ///
+    /// Reported so the sweep's order is named beside the coverage it produced.
+    /// It records the strategy in force, not a corpus-seeded policy.
+    /// `#[serde(default)]` so an artefact written before this field existed
+    /// still deserialises.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub ordering: Option<OrderingReport>,
 }
 
 impl CoverageReport {
@@ -1048,6 +1383,8 @@ impl CoverageReport {
             passes: None,
             throughput: None,
             snapshot: None,
+            lifetime: None,
+            ordering: None,
         }
     }
 
@@ -1074,6 +1411,12 @@ impl CoverageReport {
     /// complete sweeps this epoch has had and which pass is in progress. The
     /// `history:` line is omitted when the store holds no records, and never
     /// contributes to the percentage above it.
+    ///
+    /// Issue #317 adds three things, none of them touching the percentage. The
+    /// `origin:` line sits under `visits:` when a store was read. The
+    /// `ordering:` line names the strategy, seed and unchecked-first setting
+    /// after the passes. The lifetime lines follow `history:`: three lines when
+    /// the figures were measured, or one line saying why they are unavailable.
     pub fn description(&self, candidates: usize) -> String {
         let mut out = self
             .coverage
@@ -1090,11 +1433,19 @@ impl CoverageReport {
             out.push('\n');
             out.push_str(&line);
         }
+        if let Some(line) = self.ordering.as_ref().map(OrderingReport::line) {
+            out.push('\n');
+            out.push_str(&line);
+        }
         if let Some(line) = self
             .history
             .as_ref()
             .and_then(|h| h.line(self.coverage.checkable))
         {
+            out.push('\n');
+            out.push_str(&line);
+        }
+        for line in self.lifetime.iter().flat_map(lifetime_lines) {
             out.push('\n');
             out.push_str(&line);
         }
@@ -1114,6 +1465,60 @@ impl CoverageReport {
             out.push_str(&line);
         }
         out
+    }
+}
+
+/// The lifetime description lines (Issue #317).
+///
+/// Available figures render three lines, and an unavailable lifetime renders
+/// one line that says why, so a reader never mistakes missing figures for an
+/// empty store.
+///
+/// ```text
+/// lifetime:  95.9% ever checked (all epochs, not a current-corpus score) · neurons 4000 of 4012 · synapses 66796 of 69822
+/// never:     3038 never checked · neurons 12 · synapses 3026
+/// staleness: epochs since last visit · 0: 35806 · 1: 20000 · 2-4: 9000 · 5+: 5990 · unknown: 0 · oldest 33
+/// ```
+fn lifetime_lines(lifetime: &Lifetime) -> Vec<String> {
+    match lifetime {
+        Lifetime::Available(figures) => {
+            let stale = figures.staleness;
+            let mut staleness = format!(
+                "{:<11}epochs since last visit · 0: {} · 1: {} · 2-4: {} · 5+: {} · unknown: {}",
+                "staleness:",
+                stale.current_epoch,
+                stale.one_epoch,
+                stale.two_to_four_epochs,
+                stale.five_plus_epochs,
+                stale.unknown
+            );
+            if let Some(oldest) = stale.oldest_epochs {
+                staleness.push_str(&format!(" · oldest {oldest}"));
+            }
+            vec![
+                format!(
+                    "{:<11}{:.1}% ever checked (all epochs, not a current-corpus score) · neurons {} of {} · synapses {} of {}",
+                    "lifetime:",
+                    figures.percent(),
+                    figures.neurons_checked_ever,
+                    figures.neurons,
+                    figures.synapses_checked_ever,
+                    figures.synapses
+                ),
+                format!(
+                    "{:<11}{} never checked · neurons {} · synapses {}",
+                    "never:",
+                    figures.never_checked,
+                    figures.neurons_never_checked,
+                    figures.synapses_never_checked
+                ),
+                staleness,
+            ]
+        }
+        Lifetime::Unavailable { reason } => vec![format!(
+            "{:<11}unavailable ({reason}) — lifetime coverage, staleness and visit origins unknown",
+            "lifetime:"
+        )],
     }
 }
 
@@ -1974,6 +2379,8 @@ mod tests {
             passes: None,
             throughput: None,
             snapshot: None,
+            lifetime: None,
+            ordering: None,
         };
         assert_eq!(
             report.description(100),
@@ -2030,6 +2437,8 @@ mod tests {
                 2000,
             )),
             snapshot: None,
+            lifetime: None,
+            ordering: None,
         };
         let block = report.description(100);
         assert!(
@@ -2108,6 +2517,8 @@ mod tests {
             passes: None,
             throughput: None,
             snapshot: None,
+            lifetime: None,
+            ordering: None,
         };
         let block = report.description(100);
         assert!(block.ends_with("winners:   4 screened · 0 confirmed · 0 applied · 0 carried"));
@@ -2130,6 +2541,8 @@ mod tests {
             passes: None,
             throughput: None,
             snapshot: None,
+            lifetime: None,
+            ordering: None,
         };
         let block = report.description(100);
         assert!(
@@ -2151,6 +2564,8 @@ mod tests {
             passes: None,
             throughput: None,
             snapshot: None,
+            lifetime: None,
+            ordering: None,
         };
         write_files(&dir, &report, 100).unwrap();
 
@@ -3109,5 +3524,692 @@ mod tests {
         let warning = zero_progress_warning(0, 7).expect("a plateau must still warn");
         assert!(warning.contains("visit(s)"), "{warning}");
         assert!(!warning.contains("hidden neuron"), "{warning}");
+    }
+
+    /// `record` filed under the named corpus epoch `epoch` (Issue #317).
+    fn in_epoch(epoch: &str, record: Screened) -> Screened {
+        Screened {
+            corpus_identity: Some(epoch.into()),
+            ..record
+        }
+    }
+
+    /// The figures of `creature`, failing the test if they are unavailable.
+    fn available(
+        history: &ScreenHistory,
+        creature: &CreatureExport,
+        current: &str,
+    ) -> LifetimeCoverage {
+        match history.lifetime(creature, current) {
+            Lifetime::Available(figures) => figures,
+            other => panic!("expected available lifetime figures, got {other:?}"),
+        }
+    }
+
+    /// Issue #317: each checked visit is bucketed by the last epoch it was
+    /// checked in, counted in epochs from the current one. A key is counted
+    /// once however many records it carries, and a never-checked key is never
+    /// stale.
+    #[test]
+    fn a_visit_is_bucketed_by_the_last_epoch_it_was_checked_in() {
+        let creature = hidden_creature(4);
+        let history = ScreenHistory::new(&[
+            in_epoch("A", screen("h0", 100)),
+            in_epoch("A", screen("h1", 100)),
+            in_epoch("B", screen("h1", 200)),
+            in_epoch("C", screen("h2", 300)),
+            in_epoch("C", screen("h2", 301)),
+            in_epoch("C", screen("h2", 302)),
+            in_epoch("A", screen(&edge("input-0", "h0"), 100)),
+            in_epoch("B", screen(&edge("input-0", "h1"), 200)),
+            in_epoch("C", screen(&edge("input-0", "h2"), 300)),
+            in_epoch("A", screen(&edge("h2", "output-0"), 100)),
+            in_epoch("C", screen(&edge("h2", "output-0"), 300)),
+        ]);
+        let figures = available(&history, &creature, "C");
+        assert_eq!(
+            figures,
+            LifetimeCoverage {
+                population: 12,
+                checked_ever: 7,
+                neurons: 4,
+                neurons_checked_ever: 3,
+                synapses: 8,
+                synapses_checked_ever: 4,
+                never_checked: 5,
+                neurons_never_checked: 1,
+                synapses_never_checked: 4,
+                staleness: Staleness {
+                    epochs_known: 3,
+                    current_epoch: 3,
+                    one_epoch: 2,
+                    two_to_four_epochs: 2,
+                    five_plus_epochs: 0,
+                    unknown: 0,
+                    oldest_epochs: Some(2),
+                },
+            }
+        );
+        assert_eq!(format!("{:.1}", figures.percent()), "58.3");
+    }
+
+    /// Issue #317: a visit last checked six epochs back is five-plus, and the
+    /// oldest dated visit is reported by its age.
+    #[test]
+    fn a_visit_last_checked_five_or_more_epochs_ago_is_five_plus() {
+        let creature = hidden_creature(3);
+        let history = ScreenHistory::new(&[
+            in_epoch("E0", screen("h0", 100)),
+            in_epoch("E1", screen("h2", 200)),
+            // Epochs with records for keys no longer on the creature still sit
+            // in the chronology: the store holds them.
+            in_epoch("E2", screen("departed", 300)),
+            in_epoch("E3", screen("departed", 400)),
+            in_epoch("E4", screen("h1", 500)),
+            in_epoch("E5", screen(&edge("input-0", "h0"), 600)),
+            // E6 is the current epoch; it has a record of its own, which is
+            // what places it after E5 in the chronology.
+            in_epoch("E6", screen("departed", 700)),
+        ]);
+        let figures = available(&history, &creature, "E6");
+        assert_eq!(
+            figures,
+            LifetimeCoverage {
+                population: 9,
+                checked_ever: 4,
+                neurons: 3,
+                neurons_checked_ever: 3,
+                synapses: 6,
+                synapses_checked_ever: 1,
+                never_checked: 5,
+                neurons_never_checked: 0,
+                synapses_never_checked: 5,
+                staleness: Staleness {
+                    epochs_known: 7,
+                    current_epoch: 0,
+                    one_epoch: 1,
+                    two_to_four_epochs: 1,
+                    five_plus_epochs: 2,
+                    unknown: 0,
+                    oldest_epochs: Some(6),
+                },
+            }
+        );
+        assert_eq!(format!("{:.1}", figures.percent()), "44.4");
+    }
+
+    /// Issue #317: a record for a uuid no longer on the creature raises nothing,
+    /// and a neuron that has never been checked is counted as never checked,
+    /// not as stale, however old the epochs around it are.
+    #[test]
+    fn departed_records_count_for_nothing_and_a_new_neuron_is_never_stale() {
+        let creature = neurons_only(2);
+        let history = ScreenHistory::new(&[
+            in_epoch("A", screen("h0", 100)),
+            in_epoch("A", screen("gone", 100)),
+            in_epoch("B", screen("gone", 200)),
+        ]);
+        assert_eq!(
+            available(&history, &creature, "B"),
+            LifetimeCoverage {
+                population: 2,
+                checked_ever: 1,
+                neurons: 2,
+                neurons_checked_ever: 1,
+                synapses: 0,
+                synapses_checked_ever: 0,
+                never_checked: 1,
+                neurons_never_checked: 1,
+                synapses_never_checked: 0,
+                staleness: Staleness {
+                    epochs_known: 2,
+                    current_epoch: 0,
+                    one_epoch: 1,
+                    two_to_four_epochs: 0,
+                    five_plus_epochs: 0,
+                    unknown: 0,
+                    oldest_epochs: Some(1),
+                },
+            }
+        );
+    }
+
+    /// Issue #317: a current epoch the store holds no records for has no place
+    /// in the chronology, and its absence does not make it the newest. Every
+    /// checked visit is `unknown`, while what was never checked is still counted.
+    #[test]
+    fn an_unplaced_current_epoch_leaves_every_age_unknown() {
+        let creature = neurons_only(3);
+        let history = ScreenHistory::new(&[
+            in_epoch("A", screen("h0", 100)),
+            in_epoch("B", screen("h1", 200)),
+        ]);
+        let figures = available(&history, &creature, "D");
+        assert_eq!(
+            figures.staleness,
+            Staleness {
+                epochs_known: 3,
+                current_epoch: 0,
+                one_epoch: 0,
+                two_to_four_epochs: 0,
+                five_plus_epochs: 0,
+                unknown: 2,
+                oldest_epochs: None,
+            }
+        );
+        assert_eq!(figures.checked_ever, 2);
+        assert_eq!(figures.never_checked, 1);
+
+        let report = CoverageReport {
+            lifetime: Some(Lifetime::Available(figures)),
+            ..CoverageReport::new(fleet_coverage())
+        };
+        assert_eq!(
+            report.description(100).lines().last(),
+            Some("staleness: epochs since last visit · 0: 0 · 1: 0 · 2-4: 0 · 5+: 0 · unknown: 2")
+        );
+        let json = serde_json::to_string(&report).unwrap();
+        assert!(json.contains("\"unknown\":2"), "{json}");
+        assert!(json.contains("\"oldestEpochs\":null"), "{json}");
+    }
+
+    /// Issue #317: two epochs first seen in the same second have no established
+    /// order, and the corpus identity is never evidence of one. Swapping the
+    /// identities must not change a single figure.
+    #[test]
+    fn epochs_first_seen_in_the_same_second_leave_ages_unknown() {
+        let creature = neurons_only(2);
+        for (older, current) in [("A", "B"), ("Z", "B"), ("B", "A")] {
+            let history = ScreenHistory::new(&[
+                in_epoch(older, screen("h0", 100)),
+                in_epoch(current, screen("h1", 100)),
+            ]);
+            let figures = available(&history, &creature, current);
+            assert_eq!(
+                figures.staleness,
+                Staleness {
+                    epochs_known: 2,
+                    current_epoch: 1,
+                    one_epoch: 0,
+                    two_to_four_epochs: 0,
+                    five_plus_epochs: 0,
+                    unknown: 1,
+                    oldest_epochs: Some(0),
+                },
+                "{older} vs current {current}: h0 is in a tied epoch, h1 is current"
+            );
+            let report = CoverageReport {
+                lifetime: Some(Lifetime::Available(figures)),
+                ..CoverageReport::new(fleet_coverage())
+            };
+            assert_eq!(
+                report.description(100).lines().last(),
+                Some(
+                    "staleness: epochs since last visit · 0: 1 · 1: 0 · 2-4: 0 · 5+: 0 · unknown: 1 · oldest 0"
+                )
+            );
+            let json = serde_json::to_string(&report).unwrap();
+            assert!(json.contains("\"unknown\":1"), "{json}");
+            assert!(json.contains("\"oneEpoch\":0"), "{json}");
+        }
+    }
+
+    /// Issue #317: a tie the visit does not span hides its newest epoch, but a
+    /// tie elsewhere in the chronology does not stop a strictly older visit
+    /// from being dated, and a tie the visit spans does not either.
+    #[test]
+    fn ties_only_blur_the_ages_that_depend_on_them() {
+        let creature = neurons_only(3);
+        let history = ScreenHistory::new(&[
+            // A, B tied at 100: h0 was checked in only one of them.
+            in_epoch("A", screen("h0", 100)),
+            in_epoch("B", screen("departed", 100)),
+            // h1 was checked in both tied epochs, so its newest tier is exact.
+            in_epoch("A", screen("h1", 100)),
+            in_epoch("B", screen("h1", 100)),
+            in_epoch("C", screen("h2", 300)),
+        ]);
+        let figures = available(&history, &creature, "C");
+        assert_eq!(
+            figures.staleness,
+            Staleness {
+                epochs_known: 3,
+                current_epoch: 1,
+                one_epoch: 1,
+                two_to_four_epochs: 0,
+                five_plus_epochs: 0,
+                unknown: 1,
+                oldest_epochs: Some(1),
+            },
+            "h2 current, h1 one epoch behind the tied pair's end, h0 unknown"
+        );
+    }
+
+    /// Issue #317: a current epoch that is itself tied with another epoch has
+    /// no established place, so only the visits checked in it are dated.
+    #[test]
+    fn a_current_epoch_tied_with_another_dates_only_its_own_visits() {
+        let creature = neurons_only(3);
+        let history = ScreenHistory::new(&[
+            in_epoch("A", screen("h0", 50)),
+            in_epoch("B", screen("h1", 100)),
+            in_epoch("C", screen("h2", 100)),
+        ]);
+        let figures = available(&history, &creature, "C");
+        assert_eq!(figures.staleness.current_epoch, 1);
+        assert_eq!(figures.staleness.unknown, 2);
+        assert_eq!(figures.staleness.oldest_epochs, Some(0));
+    }
+
+    /// Issue #317: an age that cannot be placed is `unknown`, never guessed.
+    /// A record under an unnamed epoch cannot be placed, and a key whose last
+    /// check is chronologically after the current epoch cannot be either.
+    #[test]
+    fn a_visit_whose_age_cannot_be_placed_is_unknown_not_stale() {
+        let creature = neurons_only(2);
+        let history = ScreenHistory::new(&[
+            Screened {
+                corpus_identity: None,
+                ..screen("h0", 50)
+            },
+            in_epoch("A", screen("h0", 100)),
+            in_epoch("B", screen("h1", 200)),
+        ]);
+        // h0 also has an unnamed record; h1 is only in B, which follows A.
+        let figures = available(&history, &creature, "A");
+        assert_eq!(figures.checked_ever, 2);
+        assert_eq!(
+            figures.staleness,
+            Staleness {
+                epochs_known: 2,
+                current_epoch: 0,
+                one_epoch: 0,
+                two_to_four_epochs: 0,
+                five_plus_epochs: 0,
+                unknown: 2,
+                oldest_epochs: None,
+            }
+        );
+        assert_eq!(figures.never_checked, 0);
+
+        let report = CoverageReport {
+            lifetime: Some(Lifetime::Available(figures)),
+            ..CoverageReport::new(fleet_coverage())
+        };
+        let block = report.description(100);
+        assert_eq!(
+            block.lines().last(),
+            Some("staleness: epochs since last visit · 0: 0 · 1: 0 · 2-4: 0 · 5+: 0 · unknown: 2"),
+            "no oldest clause when no visit is dated:\n{block}"
+        );
+    }
+
+    /// Issue #317: a visit last checked in the current epoch is dated at zero,
+    /// so it is the oldest dated visit when nothing older is checked.
+    #[test]
+    fn a_visit_checked_only_in_the_current_epoch_is_dated_at_zero() {
+        let creature = neurons_only(1);
+        let history = ScreenHistory::new(&[in_epoch("A", screen("h0", 100))]);
+        let figures = available(&history, &creature, "A");
+        assert_eq!(figures.staleness.current_epoch, 1);
+        assert_eq!(figures.staleness.oldest_epochs, Some(0));
+        let block = CoverageReport {
+            lifetime: Some(Lifetime::Available(figures)),
+            ..CoverageReport::new(fleet_coverage())
+        }
+        .description(100);
+        assert_eq!(
+            block.lines().last(),
+            Some(
+                "staleness: epochs since last visit · 0: 1 · 1: 0 · 2-4: 0 · 5+: 0 · unknown: 0 · oldest 0"
+            ),
+            "{block}"
+        );
+    }
+
+    /// Issue #317: no store loaded is unavailable, which is not the same as a
+    /// store that was read and found empty.
+    #[test]
+    fn an_unloaded_store_is_unavailable_and_an_empty_one_is_not() {
+        let creature = neurons_only(2);
+        assert_eq!(
+            ScreenHistory::default().lifetime(&creature, "A"),
+            Lifetime::Unavailable {
+                reason: "screen records were not loaded".into(),
+            }
+        );
+        assert_eq!(
+            ScreenHistory::unavailable("x").lifetime(&creature, "A"),
+            Lifetime::Unavailable { reason: "x".into() }
+        );
+        let empty = available(&ScreenHistory::new(&[]), &creature, "A");
+        assert_eq!(empty.checked_ever, 0);
+        assert_eq!(empty.never_checked, 2);
+        assert_eq!(empty.staleness.epochs_known, 1, "only the current epoch");
+        assert_eq!(empty.staleness.oldest_epochs, None);
+    }
+
+    /// Issue #317: a history with part of the store skipped keeps the records it
+    /// read for the current-epoch figures but withholds the lifetime claims and
+    /// the origin classification, since a key with no record may have its record
+    /// in what was skipped.
+    #[test]
+    fn a_history_with_gaps_withholds_lifetime_claims_and_origins() {
+        let creature = neurons_only(2);
+        let records = [in_epoch("A", screen("h0", 100))];
+        let history = ScreenHistory::new(&records).with_gaps("part skipped");
+        assert_eq!(
+            history.lifetime(&creature, "A"),
+            Lifetime::Unavailable {
+                reason: "part skipped".into()
+            }
+        );
+        assert_eq!(history.over(&creature).checked_ever, 1, "still counted");
+        let mut progress = ScreenProgress::new(&[]).with_history(&history);
+        progress.visit("h1");
+        assert_eq!(progress.origins(), None, "no origin can be classified");
+    }
+
+    /// Issue #317: an unavailable lifetime renders one line, says why, and
+    /// serialises its status for a JSON reader.
+    #[test]
+    fn the_unavailable_lifetime_renders_one_line_and_serialises_its_status() {
+        let report = CoverageReport {
+            lifetime: Some(Lifetime::Unavailable { reason: "x".into() }),
+            ..CoverageReport::new(fleet_coverage())
+        };
+        let block = report.description(100);
+        assert!(
+            block.contains(
+                "\nlifetime:  unavailable (x) — lifetime coverage, staleness and visit origins unknown"
+            ),
+            "{block}"
+        );
+        assert!(!block.contains("never:"), "{block}");
+        assert!(!block.contains("staleness:"), "{block}");
+        let json = serde_json::to_string(&report).unwrap();
+        assert!(
+            json.contains("\"lifetime\":{\"status\":\"unavailable\",\"reason\":\"x\"}"),
+            "{json}"
+        );
+    }
+
+    /// Issue #317: the first attempt on a key not checked in the current epoch
+    /// is first-ever or a prior-epoch revisit. Every later attempt on that key
+    /// within the run, and every attempt on a key checked this epoch when the
+    /// run opened, is a current-epoch revisit. The three make the total.
+    #[test]
+    fn each_attempt_is_first_ever_or_a_prior_epoch_revisit() {
+        let history = ScreenHistory::new(&[
+            in_epoch("A", screen("h0", 100)),
+            in_epoch("A", screen(&edge("input-0", "h0"), 100)),
+            in_epoch("B", screen("h1", 200)),
+        ]);
+        let opening = [in_epoch("B", screen("h1", 200))];
+        let mut progress = ScreenProgress::new(&opening).with_history(&history);
+        // An opening key: current-epoch.
+        progress.visit("h1");
+        // A prior-epoch neuron, first attempt then a repeat.
+        progress.visit("h0");
+        progress.visit("h0");
+        // A prior-epoch synapse, first attempt then a repeat.
+        progress.visit(&edge("input-0", "h0"));
+        progress.visit(&edge("input-0", "h0"));
+        // A first-ever neuron, first attempt then a repeat.
+        progress.visit("h2");
+        progress.visit("h2");
+        // A first-ever synapse, first attempt then a repeat.
+        progress.visit(&edge("h2", "output-0"));
+        progress.visit(&edge("h2", "output-0"));
+
+        assert_eq!(
+            progress.visit_counts(),
+            VisitCounts {
+                total: 9,
+                neurons: 5,
+                synapses: 4,
+            }
+        );
+        let origins = progress.origins().expect("a store was read");
+        assert_eq!(
+            origins,
+            VisitOrigins {
+                first_ever: VisitCounts {
+                    total: 2,
+                    neurons: 1,
+                    synapses: 1,
+                },
+                prior_epoch_revisits: VisitCounts {
+                    total: 2,
+                    neurons: 1,
+                    synapses: 1,
+                },
+                current_epoch_revisits: VisitCounts {
+                    total: 5,
+                    neurons: 3,
+                    synapses: 2,
+                },
+            }
+        );
+        assert_eq!(
+            progress.revisit_counts(),
+            VisitCounts {
+                total: 1,
+                neurons: 1,
+                synapses: 0,
+            },
+            "only h1 was checked in the current epoch when the run opened"
+        );
+        assert_eq!(
+            origins.first_ever.total
+                + origins.prior_epoch_revisits.total
+                + origins.current_epoch_revisits.total,
+            9
+        );
+        assert_eq!(
+            origins.first_ever.total
+                + origins.prior_epoch_revisits.total
+                + origins.current_epoch_revisits.total,
+            progress.visit_counts().total,
+            "every attempt has exactly one origin"
+        );
+    }
+
+    /// Issue #317: without a store there is nothing to classify against, so the
+    /// origin figures are absent and the `origin:` line is not rendered. The
+    /// visits themselves still count.
+    #[test]
+    fn origins_are_absent_without_a_store() {
+        let opening = [in_epoch("B", screen("h1", 200))];
+        let mut progress = ScreenProgress::new(&opening);
+        progress.visit("h0");
+        assert_eq!(progress.origins(), None);
+        assert_eq!(progress.visit_counts().total, 1);
+
+        let mut unloaded = ScreenProgress::new(&opening).with_history(&ScreenHistory::default());
+        unloaded.visit("h0");
+        assert_eq!(unloaded.origins(), None);
+
+        let passes = Passes::measured(0, 0, progress.visit_counts(), progress.revisit_counts(), 2);
+        let block = CoverageReport {
+            passes: Some(passes),
+            ..CoverageReport::new(fleet_coverage())
+        }
+        .description(100);
+        assert!(!block.contains("origin:"), "{block}");
+        assert!(block.contains("visits:"), "{block}");
+    }
+
+    /// Issue #317: `coverage.txt` is rendered from the same report that
+    /// `coverage.json` carries, so every new figure reads the same in both.
+    #[test]
+    fn the_text_and_the_json_carry_the_same_lifetime_origin_and_ordering_figures() {
+        let report = CoverageReport {
+            corpus_identity: Some("6fc028da266d6c51".into()),
+            lifetime: Some(Lifetime::Available(LifetimeCoverage {
+                population: 12,
+                checked_ever: 7,
+                neurons: 4,
+                neurons_checked_ever: 3,
+                synapses: 8,
+                synapses_checked_ever: 4,
+                never_checked: 5,
+                neurons_never_checked: 1,
+                synapses_never_checked: 4,
+                staleness: Staleness {
+                    epochs_known: 3,
+                    current_epoch: 3,
+                    one_epoch: 2,
+                    two_to_four_epochs: 2,
+                    five_plus_epochs: 0,
+                    unknown: 0,
+                    oldest_epochs: Some(2),
+                },
+            })),
+            ordering: Some(OrderingReport {
+                strategy: "composite".into(),
+                seed: 42,
+                unchecked_first: true,
+            }),
+            history: Some(History {
+                checked_ever: 7,
+                epochs: 3,
+            }),
+            passes: Some(Passes {
+                origins: Some(VisitOrigins {
+                    first_ever: VisitCounts {
+                        total: 120,
+                        neurons: 100,
+                        synapses: 20,
+                    },
+                    prior_epoch_revisits: VisitCounts {
+                        total: 300,
+                        neurons: 250,
+                        synapses: 50,
+                    },
+                    current_epoch_revisits: VisitCounts {
+                        total: 40,
+                        neurons: 30,
+                        synapses: 10,
+                    },
+                }),
+                ..Passes::measured(
+                    0,
+                    2,
+                    VisitCounts {
+                        total: 460,
+                        neurons: 400,
+                        synapses: 60,
+                    },
+                    VisitCounts {
+                        total: 40,
+                        neurons: 30,
+                        synapses: 10,
+                    },
+                    12,
+                )
+            }),
+            ..CoverageReport::new(fleet_coverage())
+        };
+        let tmp = tempfile::tempdir().unwrap();
+        let dir = tmp.path().join("out");
+        write_files(&dir, &report, 100).unwrap();
+        let text = std::fs::read_to_string(dir.join(COVERAGE_TEXT_FILE)).unwrap();
+        let json = std::fs::read_to_string(dir.join(COVERAGE_JSON_FILE)).unwrap();
+
+        let back: CoverageReport = serde_json::from_str(&json).unwrap();
+        assert_eq!(
+            back, report,
+            "the JSON must read back into what was written"
+        );
+
+        let value: serde_json::Value = serde_json::from_str(&json).unwrap();
+        let n = |v: &serde_json::Value| v.as_u64().expect("an unsigned count");
+        let origins = &value["passes"]["origins"];
+        let lifetime = &value["lifetime"];
+        let stale = &lifetime["staleness"];
+        let ordering = &value["ordering"];
+        let pct = n(&lifetime["checkedEver"]) as f64 / n(&lifetime["population"]) as f64 * 100.0;
+        let expected = [
+            format!(
+                "origin:    first-ever {} · prior-epoch revisits {} · current-epoch revisits {}",
+                n(&origins["firstEver"]["total"]),
+                n(&origins["priorEpochRevisits"]["total"]),
+                n(&origins["currentEpochRevisits"]["total"]),
+            ),
+            format!(
+                "ordering:  {} · seed {} · unchecked-first {}",
+                ordering["strategy"].as_str().expect("a strategy name"),
+                n(&ordering["seed"]),
+                if ordering["uncheckedFirst"].as_bool().expect("a flag") {
+                    "on"
+                } else {
+                    "off"
+                },
+            ),
+            format!(
+                "lifetime:  {pct:.1}% ever checked (all epochs, not a current-corpus score) · neurons {} of {} · synapses {} of {}",
+                n(&lifetime["neuronsCheckedEver"]),
+                n(&lifetime["neurons"]),
+                n(&lifetime["synapsesCheckedEver"]),
+                n(&lifetime["synapses"]),
+            ),
+            format!(
+                "never:     {} never checked · neurons {} · synapses {}",
+                n(&lifetime["neverChecked"]),
+                n(&lifetime["neuronsNeverChecked"]),
+                n(&lifetime["synapsesNeverChecked"]),
+            ),
+            format!(
+                "staleness: epochs since last visit · 0: {} · 1: {} · 2-4: {} · 5+: {} · unknown: {} · oldest {}",
+                n(&stale["currentEpoch"]),
+                n(&stale["oneEpoch"]),
+                n(&stale["twoToFourEpochs"]),
+                n(&stale["fivePlusEpochs"]),
+                n(&stale["unknown"]),
+                n(&stale["oldestEpochs"]),
+            ),
+        ];
+        for line in &expected {
+            assert!(
+                text.lines().any(|l| l == line.as_str()),
+                "missing {line:?} in:\n{text}"
+            );
+        }
+        assert!(text.contains("lifetime:  58.3% ever checked"), "{text}");
+
+        let at = |needle: &str| {
+            text.find(needle)
+                .unwrap_or_else(|| panic!("no {needle:?} in:\n{text}"))
+        };
+        assert!(at("visits:") < at("origin:"), "{text}");
+        assert!(at("origin:") < at("ordering:"), "{text}");
+        assert!(at("ordering:") < at("history:"), "{text}");
+        assert!(at("history:") < at("lifetime:"), "{text}");
+        assert!(at("lifetime:") < at("staleness:"), "{text}");
+    }
+
+    /// Issue #317: an artefact written before these fields existed still reads,
+    /// with them absent, and a report that carries none of them writes none of
+    /// their keys.
+    #[test]
+    fn a_pre_317_coverage_json_reads_without_the_new_fields() {
+        let pre_317 = r#"{"hidden":5013,"tagged":42,"checkable":5013,"checked":1204,"cut":7,
+            "newlyScreened":0,"passes":{"sweepRestartsRun":0,"sweepsCompletedEpoch":2,
+            "currentPass":3,"visitedRun":4,"revisitedRun":0}}"#;
+        let older: CoverageReport = serde_json::from_str(pre_317).unwrap();
+        assert_eq!(older.lifetime, None);
+        assert_eq!(older.ordering, None);
+        assert_eq!(older.passes.expect("passes is present").origins, None);
+
+        let json = serde_json::to_string(&CoverageReport {
+            passes: Some(Passes::new(0, 0, 0, 0)),
+            ..CoverageReport::new(fleet_coverage())
+        })
+        .unwrap();
+        assert!(
+            !json.contains("lifetime") && !json.contains("ordering") && !json.contains("origins"),
+            "{json}"
+        );
     }
 }
