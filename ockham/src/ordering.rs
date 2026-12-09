@@ -2021,4 +2021,44 @@ mod tests {
         assert_eq!(explore_key(a, "h1"), explore_key(a, "h1"));
         assert_ne!(explore_key(a, "h1"), explore_key(b, "h1"));
     }
+
+    /// Issue #309: the bare deletion shares its pair's product, so in the ranked
+    /// prefix it follows the compensated key; an ineligible pair has only the
+    /// compensated key.
+    #[test]
+    fn the_bare_key_follows_the_compensated_key_in_the_ranked_prefix() {
+        let creature = creature(
+            1,
+            1,
+            vec![
+                neuron("hidden", "src", 0.0, Some("TANH")),
+                neuron("hidden", "h2", 0.0, Some("TANH")),
+                neuron("hidden", "d", 0.0, Some("TANH")),
+                neuron("output", "output-0", 0.0, Some("IDENTITY")),
+            ],
+            vec![
+                synapse("input-0", "src", 1.0),
+                synapse("input-0", "h2", 1.0),
+                synapse("input-0", "d", 0.8),
+                synapse("src", "d", 0.5),
+                synapse("h2", "d", 0.5),
+                synapse("src", "output-0", 0.3),
+                synapse("d", "output-0", 1.0),
+            ],
+        );
+        let mut stats = ActivationStats::empty();
+        for (i, uuid) in ["src", "h2"].iter().enumerate() {
+            stats.neurons.push(measured(uuid, i, -0.5, 0.5));
+        }
+        let (ranked, _) = synapse_order_parts(&creature, &stats, 4);
+        let comp = crate::sweep::synapse_key("src", "d");
+        let bare = crate::sweep::bare_deletion_key("src", "d");
+        let at = ranked.iter().position(|k| *k == comp).expect("ranked");
+        assert_eq!(ranked[at + 1], bare);
+        let h2_edge = crate::sweep::synapse_key("h2", "d");
+        assert!(ranked.contains(&h2_edge));
+        assert!(!ranked.contains(&crate::sweep::bare_deletion_key("h2", "d")));
+        let all = synapse_order(&creature, &stats, 4);
+        assert_eq!(all.len(), crate::sweep::edge_visits(&creature).len());
+    }
 }

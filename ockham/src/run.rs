@@ -5548,9 +5548,10 @@ mod tests {
         assert_eq!(run.newly_screened, 6);
         let best = std::fs::read_to_string(cfg.output_dir.join("best.json")).unwrap();
         assert!(
-            // 4 hidden neurons and the 9 ordered synapse pairs left after the
-            // cut are one visit population since Issue #137.
-            best.contains("sweep 6/13"),
+            // 4 hidden neurons, the 9 ordered synapse pairs left after the cut
+            // and the one bare deletion the bypass edge is eligible for are one
+            // visit population since Issue #137 and #309.
+            best.contains("sweep 6/14"),
             "the check-in tag must report the coverage the run finished on, not the \
              coverage at the cut: {best}"
         );
@@ -5780,11 +5781,12 @@ mod tests {
         seed_verdicts(&store, &[("h_a", Outcome::Accepted, None, 10)]);
         seed_screens(&store, &[("h_c", 10), ("h_d", 20), ("h_e", 30)]);
         // The edge half of the pool is already checked. Cutting h_a adds one
-        // never-screened bypass edge, `input-0 → output-0`, so block A holds h_b
-        // and that edge, in explore-key order (Issue #316); a two-visit batch
-        // reaches both and no stale neuron.
+        // never-screened bypass edge, `input-0 → output-0`, and its bare deletion
+        // (Issue #309), so block A holds h_b and those two edge visits, in
+        // explore-key order (Issue #316); a three-visit batch reaches all of
+        // them and no stale neuron.
         seed_synapse_screens(&store, &["h_a", "h_b", "h_c", "h_d", "h_e"], 10);
-        let cfg = coverage_tail_cfg(creature, train, tmp.path().join("out"), learnings_dir, 2, 2);
+        let cfg = coverage_tail_cfg(creature, train, tmp.path().join("out"), learnings_dir, 3, 2);
         let scorer = ScriptedScorer {
             baseline_score: 0.50,
             candidate_score: Some(0.80),

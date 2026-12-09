@@ -1857,4 +1857,82 @@ mod tests {
             "an empty list is not written: {json}"
         );
     }
+
+    // ---------------------------------------------------------------------
+    // Bare single-synapse deletion (Issue #309)
+    // ---------------------------------------------------------------------
+
+    /// `src` (fan-out 2) and `h2` feed `d` alongside `input-0`: `d` keeps a fan of two after any one cut.
+    fn bare_fixture() -> CreatureExport {
+        creature(
+            1,
+            1,
+            vec![
+                neuron("hidden", "src", 0.1, Some("TANH")),
+                neuron("hidden", "h2", 0.2, Some("TANH")),
+                neuron("hidden", "d", 0.3, Some("TANH")),
+                neuron("output", "output-0", 0.4, Some("IDENTITY")),
+            ],
+            vec![
+                synapse("input-0", "src", 1.0),
+                synapse("input-0", "h2", 1.0),
+                synapse("input-0", "d", 0.8),
+                synapse("src", "d", 0.5),
+                synapse("h2", "d", 0.5),
+                synapse("src", "output-0", 0.3),
+                synapse("d", "output-0", 1.0),
+            ],
+        )
+    }
+
+    #[test]
+    fn delete_synapse_removes_only_the_one_edge_and_touches_nothing_else() {
+        let incumbent = bare_fixture();
+        let built = delete_synapse(&incumbent, "src", "d", Some(0.4)).unwrap();
+        assert_eq!(built.creature.synapses.len(), incumbent.synapses.len() - 1);
+        assert!(
+            !built
+                .creature
+                .synapses
+                .iter()
+                .any(|s| s.from_uuid == "src" && s.to_uuid == "d")
+        );
+        assert_eq!(uuids(&built.creature), uuids(&incumbent), "no neuron goes");
+        for n in &incumbent.neurons {
+            assert_eq!(bias_of(&built.creature, &n.uuid), n.bias, "{}", n.uuid);
+        }
+        assert_eq!(built.detail.transform_class, TransformClass::Approximate);
+        assert_eq!(built.detail.removed_synapses.len(), 1);
+        assert_eq!(built.detail.removed_synapses[0].role, "standard");
+        assert!(built.detail.bias_folds.is_empty());
+        assert!(built.detail.cascade_neurons.is_empty());
+        let record = &built.detail.uncompensated[0];
+        assert_eq!(record.reason, "bare-deletion");
+        assert_eq!(record.target_uuid, "d");
+        assert_eq!(record.squash, "TANH");
+        assert_eq!(record.weight_sum, 0.5);
+        assert!(close(record.dropped_mean.unwrap(), 0.2));
+    }
+
+    #[test]
+    fn delete_synapse_differs_from_the_compensated_prune_which_moves_the_bias() {
+        let incumbent = bare_fixture();
+        let bare = delete_synapse(&incumbent, "src", "d", Some(0.4)).unwrap();
+        let folded = prune_edge(&incumbent, "src", "d", Some(0.4), None).unwrap();
+        assert_ne!(bias_of(&folded.creature, "d"), bias_of(&incumbent, "d"));
+        assert_eq!(bias_of(&bare.creature, "d"), bias_of(&incumbent, "d"));
+        assert_ne!(bare.creature, folded.creature);
+    }
+
+    #[test]
+    fn delete_synapse_without_a_source_value_reports_no_dropped_mean() {
+        let built = delete_synapse(&bare_fixture(), "src", "d", None).unwrap();
+        assert_eq!(built.detail.uncompensated[0].dropped_mean, None);
+    }
+
+    #[test]
+    fn delete_synapse_refuses_an_absent_pair() {
+        let refusal = delete_synapse(&bare_fixture(), "h2", "src", Some(0.0)).unwrap_err();
+        assert_eq!(refusal.blocked_reason(), BlockedReason::Other);
+    }
 }

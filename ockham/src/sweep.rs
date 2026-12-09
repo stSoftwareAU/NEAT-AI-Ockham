@@ -3522,4 +3522,209 @@ mod tests {
         assert!(plain.winners.is_empty());
         assert_eq!(plain.losers[0].reason, ScreenRejection::BelowThreshold);
     }
+
+    // ---------------------------------------------------------------------
+    // Bare single-synapse deletion (Issue #309)
+    // ---------------------------------------------------------------------
+
+    /// `src` (fan-out 2) and `h2` (fan-out 1) feed `d` beside `input-0`, so
+    /// `d` has a fan of three; `with_h2 = false` leaves it a fan of two.
+    fn bare_creature(squash: &str, with_h2: bool) -> (CreatureExport, ActivationStats) {
+        let mut neurons = vec![neuron("hidden", "src", 0.1, Some("TANH"))];
+        if with_h2 {
+            neurons.push(neuron("hidden", "h2", 0.2, Some("TANH")));
+        }
+        neurons.push(neuron("hidden", "d", 0.3, Some(squash)));
+        let mut synapses = vec![
+            synapse("input-0", "src", 1.0),
+            synapse("input-0", "d", 0.8),
+            synapse("src", "d", 0.5),
+            synapse("src", "output-0", 0.3),
+            synapse("d", "output-0", 1.0),
+        ];
+        if with_h2 {
+            synapses.push(synapse("input-0", "h2", 1.0));
+            synapses.push(synapse("h2", "d", 0.5));
+        }
+        neurons.push(neuron("output", "output-0", 0.4, Some("IDENTITY")));
+        let creature = creature(1, 1, neurons, synapses);
+        let mut stats = stats_with_inputs(&creature);
+        for n in &mut stats.neurons {
+            n.mean = 0.4;
+            n.min = -0.5;
+            n.max = 0.5;
+        }
+        (creature, stats)
+    }
+
+    fn bias_in(creature: &CreatureExport, uuid: &str) -> f64 {
+        creature
+            .neurons
+            .iter()
+            .find(|n| n.uuid == uuid)
+            .unwrap()
+            .bias
+    }
+
+    #[test]
+    fn a_bare_deletion_key_round_trips_and_is_told_apart() {
+        let bare = bare_deletion_key("a", "b");
+        assert_eq!(parse_synapse_key(&bare), Some(("a", "b")));
+        assert!(is_bare_deletion_key(&bare));
+        assert!(!is_bare_deletion_key(&synapse_key("a", "b")));
+        assert_ne!(bare, synapse_key("a", "b"));
+        assert_eq!(parse_synapse_key(&synapse_key("a", "b")), Some(("a", "b")));
+        let sep = SYNAPSE_KEY_SEPARATOR;
+        for malformed in [
+            format!("synapse{sep}a{sep}b{sep}other"),
+            format!("synapse{sep}a{sep}b{sep}bare{sep}bare"),
+            format!("synapse{sep}a{sep}{sep}bare"),
+            format!("synapse{sep}{sep}b{sep}bare"),
+            format!("synapse{sep}a{sep}bare"),
+            "bare".to_string(),
+        ] {
+            assert!(!is_bare_deletion_key(&malformed), "{malformed:?}");
+        }
+        // A neuron called `bare` is an ordinary edge endpoint, not a bare key.
+        assert_eq!(
+            parse_synapse_key(&format!("synapse{sep}a{sep}bare")),
+            Some(("a", "bare"))
+        );
+        assert_eq!(
+            parse_synapse_key(&format!("synapse{sep}a{sep}b{sep}other")),
+            None
+        );
+    }
+
+    #[test]
+    fn proposing_the_bare_key_keeps_the_bias_while_the_compensated_key_moves_it() {
+        let (creature, stats) = bare_creature("TANH", true);
+        let bare = propose(
+            &creature,
+            &stats,
+            MergeIndex::empty(),
+            &bare_deletion_key("src", "d"),
+        )
+        .unwrap();
+        assert_eq!(bare.kind, CandidateKind::Synapse);
+        assert_eq!(bare.from_uuid.as_deref(), Some("src"));
+        assert_eq!(bare.to_uuid.as_deref(), Some("d"));
+        assert_eq!(bare.weight, Some(0.5));
+        assert_eq!(bare.creature.neurons.len(), creature.neurons.len());
+        assert_eq!(bare.creature.synapses.len(), creature.synapses.len() - 1);
+        for n in &creature.neurons {
+            assert_eq!(bias_in(&bare.creature, &n.uuid), n.bias, "{}", n.uuid);
+        }
+
+        let folded = propose(
+            &creature,
+            &stats,
+            MergeIndex::empty(),
+            &synapse_key("src", "d"),
+        )
+        .unwrap();
+        assert_ne!(bias_in(&folded.creature, "d"), bias_in(&creature, "d"));
+    }
+
+    #[test]
+    fn a_bare_key_on_an_ineligible_pair_is_blocked() {
+        let blocked = |creature: &CreatureExport, stats: &ActivationStats, from: &str, to: &str| {
+            propose(
+                creature,
+                stats,
+                MergeIndex::empty(),
+                &bare_deletion_key(from, to),
+            )
+            .unwrap_err()
+        };
+        for squash in ["STEP", "BIPOLAR", "MINIMUM", "MAXIMUM"] {
+            let (creature, stats) = bare_creature(squash, true);
+            let b = blocked(&creature, &stats, "src", "d");
+            assert_eq!(b.reason, BlockedReason::Other, "{squash}: {b}");
+        }
+        let typed = typed_edge_creature();
+        let typed_stats = stats_with_inputs(&typed);
+        let b = blocked(&typed, &typed_stats, "h_cond", "h_if");
+        assert_eq!(b.reason, BlockedReason::Other, "{b}");
+
+        // The last two inward synapses of `d`.
+        let (creature, stats) = bare_creature("TANH", false);
+        let b = blocked(&creature, &stats, "src", "d");
+        assert_eq!(b.reason, BlockedReason::Other, "{b}");
+
+        // `h2` carries only this outgoing edge: cutting it would remove a neuron.
+        let (creature, stats) = bare_creature("TANH", true);
+        let b = blocked(&creature, &stats, "h2", "d");
+        assert_eq!(b.reason, BlockedReason::Other, "{b}");
+        assert!(b.detail.contains("h2"), "{b}");
+    }
+
+    #[test]
+    fn an_eligible_pair_yields_both_visits_and_each_ineligible_shape_only_the_compensated_one() {
+        let (creature, _) = bare_creature("TANH", true);
+        let visits = edge_visits(&creature);
+        let comp = synapse_key("src", "d");
+        let bare = bare_deletion_key("src", "d");
+        let at = visits.iter().position(|v| *v == comp).unwrap();
+        assert_eq!(visits[at + 1], bare, "the bare visit follows its pair");
+        assert!(visits.contains(&bare_deletion_key("input-0", "d")));
+        // `h2` is the only source of its edge, and `d`'s other edges are not.
+        assert!(visits.contains(&synapse_key("h2", "d")));
+        assert!(!visits.contains(&bare_deletion_key("h2", "d")));
+        let present = present_visits(&creature);
+        assert!(present.contains(&comp) && present.contains(&bare));
+        assert!(visit_present(&creature, &bare));
+        assert!(!visit_present(&creature, &bare_deletion_key("h2", "d")));
+        assert!(visit_present(&creature, &synapse_key("h2", "d")));
+
+        for squash in ["STEP", "BIPOLAR", "MINIMUM", "MAXIMUM"] {
+            let (c, _) = bare_creature(squash, true);
+            let v = edge_visits(&c);
+            assert!(v.contains(&synapse_key("src", "d")), "{squash}");
+            assert!(
+                !v.iter().any(|k| is_bare_deletion_key(k)),
+                "{squash}: {v:?}"
+            );
+        }
+        let (fan_two, _) = bare_creature("TANH", false);
+        assert!(!edge_visits(&fan_two).contains(&bare_deletion_key("src", "d")));
+        let typed = typed_edge_creature();
+        assert!(!edge_visits(&typed).iter().any(|k| is_bare_deletion_key(k)));
+        assert!(!present_visits(&typed).contains(&bare_deletion_key("h_cond", "h_if")));
+    }
+
+    #[test]
+    fn a_verdict_avoided_for_the_compensated_key_does_not_hide_the_bare_key() {
+        let (creature, stats) = bare_creature("TANH", true);
+        let comp = synapse_key("src", "d");
+        let bare = bare_deletion_key("src", "d");
+        let avoid: HashSet<String> = [comp.clone()].into_iter().collect();
+        let mut sweep = walk(&creature, &[comp.clone(), bare.clone()]);
+        let (batch, skips) =
+            sweep.fill_batch_avoiding(&creature, &stats, MergeIndex::empty(), 8, &avoid);
+        assert_eq!(
+            batch.iter().map(|c| c.uuid.as_str()).collect::<Vec<_>>(),
+            [bare.as_str()]
+        );
+        assert_eq!(skips.len(), 1, "{skips:?}");
+    }
+
+    #[test]
+    fn a_ranked_bare_candidate_carries_its_pairs_range_product_and_is_batched_alone() {
+        let (creature, stats) = bare_creature("TANH", true);
+        let comp = synapse_key("src", "d");
+        let bare = bare_deletion_key("src", "d");
+        // |0.5| x a range of 1.0.
+        let mut sweep = walk(&creature, &[bare.clone(), comp.clone()]);
+        let avoid = HashSet::new();
+        let (first, _) =
+            sweep.fill_batch_ranked_alone(&creature, &stats, MergeIndex::empty(), 8, &avoid);
+        assert_eq!(first.len(), 1, "{first:?}");
+        assert_eq!(first[0].uuid, bare);
+        assert_eq!(first[0].range_product, Some(0.5));
+        let (second, _) =
+            sweep.fill_batch_ranked_alone(&creature, &stats, MergeIndex::empty(), 8, &avoid);
+        assert_eq!(second[0].uuid, comp);
+        assert_eq!(second[0].range_product, Some(0.5));
+    }
 }
