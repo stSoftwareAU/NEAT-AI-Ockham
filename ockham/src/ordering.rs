@@ -364,6 +364,22 @@ pub fn random_order(creature: &CreatureExport, seed: u64) -> Vec<String> {
 /// that (#107). The sweep applies a deterministic interleave to this order, so
 /// the same seed reproduces the same mixed order.
 pub fn synapse_order(creature: &CreatureExport, stats: &ActivationStats, seed: u64) -> Vec<String> {
+    let (mut order, rest) = synapse_order_parts(creature, stats, seed);
+    order.extend(rest);
+    order
+}
+
+/// [`synapse_order`] split into its ranked prefix and its explore-key tail.
+///
+/// The sweep needs the two apart (Issue #316): under the random control it
+/// merges the tail with the hidden neurons by [`explore_key`], so the unbiased
+/// visits of both kinds share one key order, while the ranked prefix keeps its
+/// place as priority.
+pub(crate) fn synapse_order_parts(
+    creature: &CreatureExport,
+    stats: &ActivationStats,
+    seed: u64,
+) -> (Vec<String>, Vec<String>) {
     let edges = RankedEdges::new(creature, stats);
     let mut seen: HashSet<(&str, &str)> = HashSet::new();
     let mut ranked: Vec<(f64, String)> = Vec::new();
@@ -380,9 +396,7 @@ pub fn synapse_order(creature: &CreatureExport, stats: &ActivationStats, seed: u
     }
     ranked.sort_by(|a, b| a.0.total_cmp(&b.0).then_with(|| a.1.cmp(&b.1)));
     rest.sort_by_cached_key(|key| (explore_key(seed, key), key.clone()));
-    let mut order: Vec<String> = ranked.into_iter().map(|(_, key)| key).collect();
-    order.extend(rest);
-    order
+    (ranked.into_iter().map(|(_, key)| key).collect(), rest)
 }
 
 /// `|weight|` in this closed band already lost on the full corpus (Issue #308).

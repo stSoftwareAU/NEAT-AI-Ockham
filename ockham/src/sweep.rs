@@ -34,7 +34,9 @@ use crate::clock::Clock;
 use crate::collapse::{CollapseOptions, CollapseSkip, collapse_identity};
 use crate::incumbent::sha256_hex;
 use crate::merge::{MergeSkip, merge_correlated};
-use crate::ordering::{Ordering, OrderingConfig, RankedEdges, hidden_order, synapse_order};
+use crate::ordering::{
+    Ordering, OrderingConfig, RankedEdges, explore_key, hidden_order, synapse_order_parts,
+};
 use crate::prune::{
     GroupMember, PruneDetail, PrunedCandidate, prune_edge, prune_hidden_group, prune_hidden_neuron,
     removed_weight,
@@ -370,10 +372,18 @@ impl Sweep {
     /// The order is always a permutation of every hidden UUID **and** every
     /// synapse visit key: an ordering reprioritises the sweep, it never shrinks
     /// it. The strategies rank the hidden neurons ([`hidden_order`]); the
-    /// synapse keys come from [`synapse_order`] — the edges ranked by
-    /// `|weight| × source range` first (Issue #308), the rest shuffled from the
-    /// same `seed` — and are interleaved deterministically, so no strategy needs
-    /// a per-synapse feature vector to mix edges into the walk.
+    /// synapse keys come from [`crate::ordering::synapse_order`] — the edges
+    /// ranked by `|weight| × source range` first (Issue #308), the rest in
+    /// explore-key order — and are interleaved deterministically, so no
+    /// strategy needs a per-synapse feature vector to mix edges into the walk.
+    ///
+    /// Under the random control (Issue #316) the unbiased visits of both kinds
+    /// — every hidden neuron and every unranked edge — form one stream sorted
+    /// by [`explore_key`], so the relative order of any two of them depends
+    /// only on their own keys and survives an unrelated topology edit. The
+    /// ranked edges are priority: they keep the synapse slots the count-based
+    /// interleave gives the head of the synapse list. A ranking strategy's
+    /// neuron order is priority too, so it keeps the count-based interleave.
     pub fn with_ordering(
         creature: &CreatureExport,
         stats: &ActivationStats,
@@ -381,8 +391,14 @@ impl Sweep {
         cfg: OrderingConfig<'_>,
     ) -> Self {
         let neurons = hidden_order(creature, stats, cfg, seed);
-        let synapses = synapse_order(creature, stats, seed);
-        let order = interleave_visits(neurons, synapses, interleave_phase(seed));
+        let (ranked, rest) = synapse_order_parts(creature, stats, seed);
+        let order = if cfg.strategy == Ordering::Random {
+            interleave_by_key(neurons, ranked, rest, seed)
+        } else {
+            let mut synapses = ranked;
+            synapses.extend(rest);
+            interleave_visits(neurons, synapses, interleave_phase(seed))
+        };
         // The strategy that actually ranked, so a permutation identity always
         // names the ranking behind it (#107).
         let strategy = cfg.effective_strategy();
@@ -700,28 +716,78 @@ fn interleave_phase(seed: u64) -> f64 {
 /// (#107) could never be visited first. It is a fraction in `[0, 1)`, so the
 /// even rate itself is unchanged — only the offset the pattern starts from.
 fn interleave_visits(neurons: Vec<String>, synapses: Vec<String>, phase: f64) -> Vec<String> {
-    if neurons.is_empty() || synapses.is_empty() {
-        let mut out = neurons;
-        out.extend(synapses);
-        return out;
+    let pattern = interleave_pattern(neurons.len(), synapses.len(), phase);
+    let (mut neurons, mut synapses) = (neurons.into_iter(), synapses.into_iter());
+    pattern
+        .into_iter()
+        .filter_map(|take_synapse| {
+            if take_synapse {
+                synapses.next()
+            } else {
+                neurons.next()
+            }
+        })
+        .collect()
+}
+
+/// Which slots of a `neurons + synapses` walk [`interleave_visits`] gives a
+/// synapse (`true`) and which a neuron (`false`) (#135).
+fn interleave_pattern(neurons: usize, synapses: usize, phase: f64) -> Vec<bool> {
+    let total = neurons + synapses;
+    if neurons == 0 || synapses == 0 {
+        return vec![synapses > 0; total];
     }
-    let total = neurons.len() + synapses.len();
-    let quota = synapses.len() as f64 / total as f64;
+    let quota = synapses as f64 / total as f64;
     let mut out = Vec::with_capacity(total);
     let (mut at_neuron, mut at_synapse) = (0usize, 0usize);
     while out.len() < total {
-        let take_synapse = at_synapse < synapses.len()
-            && (at_neuron >= neurons.len()
+        let take_synapse = at_synapse < synapses
+            && (at_neuron >= neurons
                 || (at_synapse as f64 + phase) < quota * (out.len() + 1) as f64);
         if take_synapse {
-            out.push(synapses[at_synapse].clone());
             at_synapse += 1;
         } else {
-            out.push(neurons[at_neuron].clone());
             at_neuron += 1;
         }
+        out.push(take_synapse);
     }
     out
+}
+
+/// The random-control walk: ranked edges in their synapse slots, every other
+/// slot from one explore-key stream (Issue #316).
+///
+/// `neurons` and `rest` are the random hidden order and the unranked synapse
+/// tail. They are merged into one stream sorted by
+/// `(explore_key(seed, visit), visit)`, so the relative order of two unbiased
+/// visits — whatever their kinds — depends only on their own keys: removing an
+/// unrelated neuron or edge never reorders the survivors. `ranked` is the
+/// #308 priority prefix and takes the first `ranked.len()` synapse slots of the
+/// count-based [`interleave_pattern`], exactly where the head of the synapse
+/// list landed before. The result is a permutation of all three inputs.
+fn interleave_by_key(
+    neurons: Vec<String>,
+    ranked: Vec<String>,
+    rest: Vec<String>,
+    seed: u64,
+) -> Vec<String> {
+    let mut unbiased = neurons;
+    let n_neurons = unbiased.len();
+    let n_synapses = ranked.len() + rest.len();
+    unbiased.extend(rest);
+    unbiased.sort_by_cached_key(|visit| (explore_key(seed, visit), visit.clone()));
+    let pattern = interleave_pattern(n_neurons, n_synapses, interleave_phase(seed));
+    let (mut ranked, mut unbiased) = (ranked.into_iter().peekable(), unbiased.into_iter());
+    pattern
+        .into_iter()
+        .filter_map(|synapse_slot| {
+            if synapse_slot && ranked.peek().is_some() {
+                ranked.next()
+            } else {
+                unbiased.next()
+            }
+        })
+        .collect()
 }
 
 /// Whether `uuid` carries an `IDENTITY` squash — an exact-fold opportunity.
@@ -1847,6 +1913,108 @@ mod tests {
                 cfg.strategy, cfg.random_quota
             );
             assert_eq!(a.permutation_identity, b.permutation_identity);
+        }
+    }
+
+    /// `order` with every visit not in `keep` dropped, relative order kept.
+    fn survivors(order: &[String], keep: &[String]) -> Vec<String> {
+        order.iter().filter(|v| keep.contains(v)).cloned().collect()
+    }
+
+    /// `creature` without hidden neuron `uuid` and every edge touching it.
+    fn without_neuron(creature: &CreatureExport, uuid: &str) -> CreatureExport {
+        let mut out = creature.clone();
+        out.neurons.retain(|n| n.uuid != uuid);
+        out.synapses
+            .retain(|s| s.from_uuid != uuid && s.to_uuid != uuid);
+        out
+    }
+
+    /// `creature` without the one edge `from → to`.
+    fn without_edge(creature: &CreatureExport, from: &str, to: &str) -> CreatureExport {
+        let mut out = creature.clone();
+        out.synapses
+            .retain(|s| !(s.from_uuid == from && s.to_uuid == to));
+        out
+    }
+
+    /// Issue #316: under the default random ordering, with nothing ranked and no
+    /// history, removing an unrelated neuron or edge never reorders the
+    /// surviving visits of the walk the run uses, across both kinds. Before
+    /// the fix the count-based neuron/synapse interleave moved them.
+    #[test]
+    fn an_unrelated_topology_edit_never_reorders_the_surviving_walk() {
+        let full = six_hidden();
+        let stats = ActivationStats::empty();
+        for seed in 0..40u64 {
+            let before = Sweep::with_ordering(&full, &stats, seed, OrderingConfig::default());
+            for edited in [
+                without_neuron(&full, "h4"),
+                without_edge(&full, "h3", "output-1"),
+                without_edge(&full, "input-0", "h1"),
+            ] {
+                let after = Sweep::with_ordering(&edited, &stats, seed, OrderingConfig::default());
+                assert_eq!(
+                    survivors(&before.order, &after.order),
+                    after.order,
+                    "seed {seed}: the surviving visits kept their relative order"
+                );
+                // With no screen history the unchecked-first layer keeps it too.
+                let mut a = before.clone();
+                let mut b = after.clone();
+                a.prefer_unchecked(&HashSet::new(), &[], &HashMap::new());
+                b.prefer_unchecked(&HashSet::new(), &[], &HashMap::new());
+                assert_eq!(survivors(&a.order, &b.order), b.order, "seed {seed}");
+                assert_eq!(a.order, before.order, "seed {seed}: no history, no reorder");
+            }
+        }
+    }
+
+    /// Issue #316: with ranked edges present, the ranked prefix is priority and
+    /// keeps its own order, and the unbiased visits of both kinds — every
+    /// hidden neuron and unranked edge — still keep theirs after an unrelated
+    /// edit, because they share one explore-key stream.
+    #[test]
+    fn an_unrelated_edit_keeps_the_unbiased_visits_in_key_order_beside_ranked_edges() {
+        let full = six_hidden();
+        let stats = varied_stats(&full);
+        let (ranked, _) = crate::ordering::synapse_order_parts(&full, &stats, 0);
+        assert!(!ranked.is_empty(), "the fixture ranks some edges");
+        for seed in 0..40u64 {
+            let before = Sweep::with_ordering(&full, &stats, seed, OrderingConfig::default());
+            let edited = without_edge(&full, "input-0", "h1");
+            let after = Sweep::with_ordering(&edited, &stats, seed, OrderingConfig::default());
+            let (ranked_after, rest_after) =
+                crate::ordering::synapse_order_parts(&edited, &stats, seed);
+            let is_ranked = |v: &String| ranked_after.contains(v);
+            let unbiased_after: Vec<String> = after
+                .order
+                .iter()
+                .filter(|v| !is_ranked(v))
+                .cloned()
+                .collect();
+            assert_eq!(
+                survivors(&before.order, &unbiased_after),
+                unbiased_after,
+                "seed {seed}: unbiased survivors kept their relative order"
+            );
+            let mut by_key = unbiased_after.clone();
+            by_key.sort_by_cached_key(|v| (explore_key(seed, v), v.clone()));
+            assert_eq!(
+                unbiased_after, by_key,
+                "seed {seed}: one key order, both kinds"
+            );
+            assert!(rest_after.iter().all(|k| unbiased_after.contains(k)));
+            let ranked_in_walk: Vec<String> = after
+                .order
+                .iter()
+                .filter(|v| is_ranked(v))
+                .cloned()
+                .collect();
+            assert_eq!(
+                ranked_in_walk, ranked_after,
+                "seed {seed}: ranked prefix order"
+            );
         }
     }
 

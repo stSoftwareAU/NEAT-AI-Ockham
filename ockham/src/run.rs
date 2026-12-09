@@ -5498,7 +5498,12 @@ mod tests {
         let learnings_dir = tmp.path().join("learnings");
         let store = screens_store(&learnings_dir, &train);
         seed_verdicts(&store, &[("h_a", Outcome::Accepted, None, 10)]);
-        let cfg = coverage_tail_cfg(creature, train, tmp.path().join("out"), learnings_dir, 2, 4);
+        let mut cfg =
+            coverage_tail_cfg(creature, train, tmp.path().join("out"), learnings_dir, 2, 4);
+        // Issue #316: neurons and unranked edges now share one explore-key
+        // stream, and at seed 1 the tail's six visits are all edges; seed 2
+        // reaches both kinds, which is what this test is about.
+        cfg.seed = Some(2);
         let scorer = ScriptedScorer {
             baseline_score: 0.50,
             candidate_score: Some(0.80),
@@ -5530,9 +5535,9 @@ mod tests {
                 .iter()
                 .filter(|v| crate::sweep::parse_synapse_key(v).is_none())
                 .collect::<Vec<_>>(),
-            // Issue #316: the tail's two batches alternate the strategy and age
-            // streams, so the neurons reached moved from h_b, h_c.
-            vec!["h_c", "h_e"],
+            // Issue #316: the tail's batches alternate the strategy and age
+            // streams over one explore-key order of both kinds, at seed 2.
+            vec!["h_b", "h_e"],
             "the tail advances neuron coverage too: {screened:?}"
         );
         assert_eq!(run.newly_screened, 6);
@@ -5769,10 +5774,12 @@ mod tests {
         let store = screens_store(&learnings_dir, &train);
         seed_verdicts(&store, &[("h_a", Outcome::Accepted, None, 10)]);
         seed_screens(&store, &[("h_c", 10), ("h_d", 20), ("h_e", 30)]);
-        // The edge half of the pool is already checked, so h_b is the only
-        // never-screened visit and the ordering question is about neurons.
+        // The edge half of the pool is already checked. Cutting h_a adds one
+        // never-screened bypass edge, `input-0 → output-0`, so block A holds h_b
+        // and that edge, in explore-key order (Issue #316); a two-visit batch
+        // reaches both and no stale neuron.
         seed_synapse_screens(&store, &["h_a", "h_b", "h_c", "h_d", "h_e"], 10);
-        let cfg = coverage_tail_cfg(creature, train, tmp.path().join("out"), learnings_dir, 1, 2);
+        let cfg = coverage_tail_cfg(creature, train, tmp.path().join("out"), learnings_dir, 2, 2);
         let scorer = ScriptedScorer {
             baseline_score: 0.50,
             candidate_score: Some(0.80),
@@ -5784,7 +5791,8 @@ mod tests {
         assert_eq!(
             neurons_screened_this_run(&store, 30),
             vec!["h_b"],
-            "h_b is the only never-screened neuron left, so it goes first"
+            "h_b is the only never-screened neuron left, so it goes first: {:?}",
+            screened_this_run(&store, 30)
         );
     }
 
@@ -7382,6 +7390,56 @@ mod tests {
         a.sort();
         b.sort();
         assert_eq!(a, b, "nothing is dropped");
+    }
+
+    /// Issue #316: the sweep a run builds, under the default random ordering
+    /// with no history, keeps its surviving visits in the same relative order
+    /// after an unrelated neuron or edge is removed — across both kinds, with
+    /// unchecked-first on or off.
+    #[test]
+    fn fresh_sweep_keeps_the_surviving_order_after_an_unrelated_topology_edit() {
+        let full = hidden_creature(&["h_a", "h_b", "h_c", "h_d", "h_e", "h_f"]);
+        let mut no_neuron = full.clone();
+        no_neuron.neurons.retain(|n| n.uuid != "h_d");
+        no_neuron
+            .synapses
+            .retain(|s| s.from_uuid != "h_d" && s.to_uuid != "h_d");
+        let mut no_edge = full.clone();
+        no_edge
+            .synapses
+            .retain(|s| !(s.from_uuid == "input-0" && s.to_uuid == "h_b"));
+        let stats = crate::stats::ActivationStats::empty();
+        let build = |c: &CreatureExport, seed: u64, unchecked_first: bool| {
+            fresh_sweep(
+                c,
+                &stats,
+                seed,
+                crate::ordering::OrderingConfig::default(),
+                unchecked_first,
+                &[],
+                &PriorHint::none(),
+                &HashMap::new(),
+                &HashSet::new(),
+            )
+            .order
+        };
+        for seed in 0..30u64 {
+            for unchecked_first in [false, true] {
+                let before = build(&full, seed, unchecked_first);
+                for edited in [&no_neuron, &no_edge] {
+                    let after = build(edited, seed, unchecked_first);
+                    let kept: Vec<String> = before
+                        .iter()
+                        .filter(|v| after.contains(v))
+                        .cloned()
+                        .collect();
+                    assert_eq!(
+                        kept, after,
+                        "seed {seed} unchecked_first={unchecked_first}: survivors reordered"
+                    );
+                }
+            }
+        }
     }
 
     /// Issue #135 puts every synapse in the seeded pool and Issue #138 walks

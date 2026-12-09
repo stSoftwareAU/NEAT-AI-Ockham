@@ -321,6 +321,13 @@ ranking at an even rate, so no ordering strategy needs a per-synapse feature
 vector, and the same `(creature, statistics, seed)` reproduces the same mixed
 order and the same `permutationIdentity`.
 
+Under the random control (the default) the unbiased visits of both kinds — every
+hidden neuron and every unranked synapse — form one stream ordered by
+`explore_key` (Issue #316). The ranked edges take the synapse slots the even
+interleave gives the head of the synapse list, and every other slot is filled
+from that stream. Removing an unrelated neuron or edge therefore never
+reorders two surviving unbiased visits, whatever their kinds.
+
 No threshold decides which edges enter the pool. Every ordinary synapse is a
 visit, whatever its weight or contribution, because the full-corpus scorer is
 the sole acceptance gate — and a **typed** synapse is a visit too. Weight and
@@ -388,9 +395,12 @@ wrapper): a distinct pair that
   min for a measured hidden neuron or input wire, `0` for a constant).
 
 Ranked edges sort by `|weight| × source range`, smallest first, ties broken by
-visit key, and sit ahead of the explore-key-ordered remainder within the synapse half of the
-walk. Every other pair keeps that order behind them. The interleave with hidden
-neurons is unchanged.
+visit key, and take the first synapse slots of the even interleave with hidden
+neurons. Under a ranking strategy every other pair follows them in the
+remaining synapse slots, in explore-key order. Under the random control (the
+default) every slot the ranked edges do not take, neuron or synapse, is filled
+from one explore-key stream of hidden neurons and unranked edges (Issue #316),
+so an unranked edge can come before a ranked one.
 
 A ranked edge is treated differently at three points:
 
@@ -1809,14 +1819,15 @@ not shuffled. Each visit is ordered by `explore_key(seed, visit key)` — SHA-25
 over a domain tag, the seed and the visit's own key (hidden UUID or synapse
 visit key), ties by key. The whole walk therefore does not depend on how the
 creature file enumerates neurons or synapses, or on process, host or restart.
-Within each explore-key-ordered list — the random control order of hidden
-neurons, the unranked synapse visits, and the age stream's ties — adding or
-removing another visit cannot move the survivors either. Where the walk mixes
-lists (the neuron/synapse interleave, the ranked prefix, the alternation of the
-priority and age streams), a topology edit can shift where one list's visits
-fall against another's, because those mixes follow the counts. The ranked
-synapse prefix (#308) is unchanged, as is the neuron/synapse interleave (an
-even rate from the counts, phase from the seed).
+Under the random control the hidden neurons and the unranked synapse visits
+share one explore-key stream, so adding or removing a visit cannot move two
+survivors against each other, whatever their kinds; with no screen history the
+unchecked-first layer keeps that order too. The priority layer is placed by
+counts: the ranked synapse prefix (#308) keeps the synapse slots of the even
+neuron/synapse interleave, a ranking strategy's neuron order keeps that
+interleave, and the priority/age alternation takes turns. So a topology edit can
+shift a ranked edge, a strategy-ranked neuron, or a visit whose screen history
+places it in the age stream, against the explore-key visits around it.
 
 A sweep rebuilt after an accept or after exhausting the walk keeps the same
 seed, so the survivors keep their order; coverage still advances because what
