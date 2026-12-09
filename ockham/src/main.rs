@@ -54,7 +54,7 @@ struct Cli {
     /// Stop after this many experiments (in addition to the wall-clock budget).
     #[arg(long)]
     max_experiments: Option<u64>,
-    /// RNG seed (drawn from OS entropy when absent; printed for replay).
+    /// Sweep seed. When absent it is derived from the training-corpus identity, so every run over the same corpus walks the same order; printed for replay.
     #[arg(long)]
     seed: Option<u64>,
     /// Candidate creatures generated per sampled sweep batch.

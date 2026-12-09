@@ -22,6 +22,7 @@ use neat_core::{
     parse_synapse_type,
 };
 use serde::{Deserialize, Serialize};
+use sha2::{Digest, Sha256};
 
 use crate::ablation::growth_units;
 use crate::cascade::{CascadeEstimate, CascadeIndex};
@@ -292,7 +293,42 @@ impl SplitMix64 {
     }
 }
 
-/// Hidden-neuron UUIDs shuffled with `seed` — the random control order.
+/// The exploration rank of one visit (Issue #316).
+///
+/// A domain-separated SHA-256 over `seed` and the visit's own key, first eight
+/// digest bytes big-endian. It depends only on the seed and that key, so it
+/// ignores enumeration order and every other visit: adding or removing a
+/// candidate never moves the relative order of the survivors.
+pub fn explore_key(seed: u64, visit: &str) -> u64 {
+    let mut hasher = Sha256::new();
+    hasher.update(b"neat-ai-ockham/explore-key/v1\0");
+    hasher.update(seed.to_le_bytes());
+    hasher.update(visit.as_bytes());
+    let digest = hasher.finalize();
+    let mut head = [0u8; 8];
+    head.copy_from_slice(&digest[..8]);
+    u64::from_be_bytes(head)
+}
+
+/// The default sweep seed when `--seed` is absent (Issue #316).
+///
+/// Derived from the training-corpus identity, so one corpus fixes the order
+/// and a new corpus scrambles it.
+pub fn exploration_seed(corpus_identity: &str) -> u64 {
+    let mut hasher = Sha256::new();
+    hasher.update(b"neat-ai-ockham/corpus-seed/v1\0");
+    hasher.update(corpus_identity.as_bytes());
+    let digest = hasher.finalize();
+    let mut head = [0u8; 8];
+    head.copy_from_slice(&digest[..8]);
+    u64::from_be_bytes(head)
+}
+
+/// Hidden-neuron UUIDs ordered by [`explore_key`] — the random control order.
+///
+/// Each UUID's rank depends only on `seed` and itself (ties by UUID), so the
+/// order is independent of how the creature enumerates its neurons and removing
+/// one neuron never moves another (Issue #316).
 pub fn random_order(creature: &CreatureExport, seed: u64) -> Vec<String> {
     let mut order: Vec<String> = creature
         .neurons
@@ -300,7 +336,7 @@ pub fn random_order(creature: &CreatureExport, seed: u64) -> Vec<String> {
         .filter(|n| n.neuron_type == "hidden")
         .map(|n| n.uuid.clone())
         .collect();
-    SplitMix64(seed).shuffle(&mut order);
+    order.sort_by_cached_key(|uuid| (explore_key(seed, uuid), uuid.clone()));
     order
 }
 
@@ -321,8 +357,9 @@ pub fn random_order(creature: &CreatureExport, seed: u64) -> Vec<String> {
 /// kept accepting single-synapse deletions of exactly that shape which a
 /// uniform shuffle reached late and a 1% screen could not see.
 ///
-/// The rest keep the seeded shuffle, on a stream of its own, so adding an edge
-/// cannot reshuffle the neuron order the strategies produced for the same seed.
+/// The rest are ordered by [`explore_key`] of their visit key (Issue #316), so
+/// adding an edge cannot move any other visit, and the neuron order the
+/// strategies produced for the same seed is untouched.
 /// The orderings rank hidden neurons on feature vectors and keep doing exactly
 /// that (#107). The sweep applies a deterministic interleave to this order, so
 /// the same seed reproduces the same mixed order.
@@ -342,7 +379,7 @@ pub fn synapse_order(creature: &CreatureExport, stats: &ActivationStats, seed: u
         }
     }
     ranked.sort_by(|a, b| a.0.total_cmp(&b.0).then_with(|| a.1.cmp(&b.1)));
-    SplitMix64(seed ^ SYNAPSE_STREAM).shuffle(&mut rest);
+    rest.sort_by_cached_key(|key| (explore_key(seed, key), key.clone()));
     let mut order: Vec<String> = ranked.into_iter().map(|(_, key)| key).collect();
     order.extend(rest);
     order
@@ -465,9 +502,6 @@ pub fn ranked_edge_product(
 ) -> Option<f64> {
     RankedEdges::new(creature, stats).product(from, to)
 }
-
-/// Stream separator between the neuron shuffle and the synapse shuffle (#135).
-const SYNAPSE_STREAM: u64 = 0x5359_4E41_5053_4553;
 
 /// Per-creature ranking signals, built once for the strategies that read them.
 ///
@@ -609,7 +643,7 @@ fn outgoing_weight_sum(creature: &CreatureExport, uuid: &str) -> f64 {
 /// Slot `i` is filled from the random order while the random share so far is
 /// below `quota`; otherwise it takes the next unused ranked neuron. The result
 /// is always a permutation of the same UUIDs.
-fn blend(ranked: Vec<String>, random: &[String], quota: f64) -> Vec<String> {
+pub(crate) fn blend(ranked: Vec<String>, random: &[String], quota: f64) -> Vec<String> {
     if quota <= 0.0 {
         return ranked;
     }
@@ -1844,5 +1878,83 @@ mod tests {
             .synapses
             .push(crate::fixtures::typed_synapse("h2", "d", 0.1, "negative"));
         assert!(ranked_edge_product(&creature, &stats, "h2", "d").is_none());
+    }
+
+    /// Eight hidden neurons, each fed by the input and feeding the output.
+    ///
+    /// Unmeasured statistics rank no edge, so every synapse is in the
+    /// explore-key tail (Issue #316).
+    fn fan_of(n: usize) -> CreatureExport {
+        let mut neurons: Vec<NeuronExport> = (0..n)
+            .map(|i| neuron("hidden", &format!("h{i}"), 0.0, Some("TANH")))
+            .collect();
+        neurons.push(neuron("output", "output-0", 0.0, Some("IDENTITY")));
+        let mut synapses = Vec::new();
+        for i in 0..n {
+            synapses.push(synapse("input-0", &format!("h{i}"), 1.0));
+            synapses.push(synapse(&format!("h{i}"), "output-0", 1.0));
+        }
+        creature(1, 1, neurons, synapses)
+    }
+
+    #[test]
+    fn exploration_orders_ignore_enumeration_order() {
+        let forward = fan_of(8);
+        let mut reversed = forward.clone();
+        reversed.neurons.reverse();
+        reversed.synapses.reverse();
+        assert_eq!(
+            random_order(&forward, 17),
+            random_order(&reversed, 17),
+            "the random order depends on how neurons are listed"
+        );
+        let stats = ActivationStats::empty();
+        assert_eq!(
+            synapse_order(&forward, &stats, 17),
+            synapse_order(&reversed, &stats, 17),
+            "the synapse order depends on how synapses are listed"
+        );
+    }
+
+    #[test]
+    fn removing_an_unrelated_visit_leaves_the_survivors_in_order() {
+        let full = fan_of(8);
+        let stats = ActivationStats::empty();
+        let before = random_order(&full, 5);
+        let mut smaller = full.clone();
+        smaller.neurons.retain(|n| n.uuid != "h3");
+        smaller
+            .synapses
+            .retain(|s| s.from_uuid != "h3" && s.to_uuid != "h3");
+        let expected: Vec<String> = before.iter().filter(|u| *u != "h3").cloned().collect();
+        assert_eq!(random_order(&smaller, 5), expected);
+
+        let tail_before = synapse_order(&full, &stats, 5);
+        let dropped = crate::sweep::synapse_key("input-0", "h2");
+        let mut fewer = full.clone();
+        fewer
+            .synapses
+            .retain(|s| !(s.from_uuid == "input-0" && s.to_uuid == "h2"));
+        let expected: Vec<String> = tail_before
+            .iter()
+            .filter(|k| **k != dropped)
+            .cloned()
+            .collect();
+        assert_eq!(synapse_order(&fewer, &stats, 5), expected);
+    }
+
+    #[test]
+    fn a_corpus_identity_fixes_the_seed_and_a_new_corpus_scrambles_the_order() {
+        assert_eq!(exploration_seed("corpus-a"), exploration_seed("corpus-a"));
+        let (a, b) = (exploration_seed("corpus-a"), exploration_seed("corpus-b"));
+        assert_ne!(a, b);
+        let creature = fan_of(8);
+        assert_ne!(random_order(&creature, a), random_order(&creature, b));
+        assert_ne!(
+            synapse_order(&creature, &ActivationStats::empty(), a),
+            synapse_order(&creature, &ActivationStats::empty(), b)
+        );
+        assert_eq!(explore_key(a, "h1"), explore_key(a, "h1"));
+        assert_ne!(explore_key(a, "h1"), explore_key(b, "h1"));
     }
 }

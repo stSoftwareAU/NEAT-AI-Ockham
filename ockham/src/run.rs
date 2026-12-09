@@ -32,7 +32,7 @@ use crate::scorer::DirectoryScorer;
 use crate::screening::{ProgressiveConfig, screen_progressive};
 use crate::signature::{DiscoveryReport, MergeIndex, discover};
 use crate::stats::{ActivationStats, ensure_activation_stats};
-use crate::sweep::{CandidateKind, SampledWinner, Sweep, SweepCandidate, draw_seed, propose};
+use crate::sweep::{CandidateKind, SampledWinner, Sweep, SweepCandidate, propose};
 use crate::tags::{CreatureMeta, OckhamProgress};
 use crate::{crate_version, log};
 
@@ -925,12 +925,22 @@ fn ockham_loop(
     cancel: &CancelToken,
 ) -> Result<LoopOut, String> {
     let journal_path = config.output_dir.join("experiments.jsonl");
-    let seed = config.seed.unwrap_or_else(draw_seed);
+    // One corpus, one order (Issue #316): with no `--seed` the sweep seed is
+    // derived from the training-corpus identity, so every run over the same
+    // corpus walks the same exploration order and a new corpus scrambles it.
+    let seed = config
+        .seed
+        .unwrap_or_else(|| crate::ordering::exploration_seed(&corpus.identity));
     let ordering = config.ordering_config();
     let started = clock.now();
     let opening_hidden = incumbent.hidden_neurons();
     log::info(&format!(
-        "loop seed={seed}  ordering={}  randomQuota={}  hidden={}  budget={}s  candidates={}",
+        "loop seed={seed} ({})  ordering={}  randomQuota={}  hidden={}  budget={}s  candidates={}",
+        if config.seed.is_some() {
+            "explicit"
+        } else {
+            "derived from the corpus identity"
+        },
         ordering.strategy,
         ordering.random_quota,
         incumbent.hidden_neurons(),
@@ -947,6 +957,10 @@ fn ockham_loop(
     let mut store = None;
     let mut known = Vec::new();
     let mut screens: Vec<Screened> = Vec::new();
+    // Latest screen time of each visit across every corpus epoch (Issue #316).
+    // Scheduling evidence for the age stream only: it is never coverage, so it
+    // cannot suppress a visit. Empty without a store or with unreadable screens.
+    let mut lifetime_last_seen: HashMap<String, u64> = HashMap::new();
     // Complete passes the fleet had already recorded over this epoch when the
     // run opened (Issue #140). A floor for an epoch that predates the markers:
     // a pass that finished before they were filed left nothing to count.
@@ -1000,6 +1014,10 @@ fn ockham_loop(
                             skipped.join(", ")
                         ));
                     }
+                    lifetime_last_seen = crate::learnings::latest_screen_by_uuid(&records)
+                        .into_iter()
+                        .map(|(key, screened)| (key.to_string(), screened.unix_secs))
+                        .collect();
                     let epoch = crate::learnings::current_epoch_screens(records, &corpus.identity);
                     log::info(&format!(
                         "screens: {} of {history} record(s) from {} are current-epoch \
@@ -1146,6 +1164,7 @@ fn ockham_loop(
         unchecked_first,
         &screens,
         &prior,
+        &lifetime_last_seen,
     );
     journal::append(
         &journal_path,
@@ -1182,6 +1201,10 @@ fn ockham_loop(
     let mut pass_candidates = 0usize;
     let mut screened_batches = 0u64;
     let mut replay_done = false;
+    // A replay pass is followed by one sweep batch before the next pass, so a
+    // long list of old-corpus ranked-edge hypotheses (each scored alone, one
+    // per pass) cannot spend the whole chunk (Issue #316).
+    let mut replay_waits = false;
     let mut replay_skipped = HashSet::new();
     // A replay accept ends the search, not the run's coverage duty (Issue #91).
     // While this is set the run keeps screening on the budget the accept left
@@ -1278,7 +1301,8 @@ fn ockham_loop(
                 progress.count()
             ));
         }
-        if !replay_done && !reserving && !coverage_tail {
+        if !replay_done && !reserving && !coverage_tail && !replay_waits {
+            replay_waits = true;
             // A confirmed win on a tagged uuid replays like any other (#63):
             // a tag describes where a neuron came from, it does not earn it a
             // place.
@@ -1573,11 +1597,12 @@ fn ockham_loop(
                                         &incumbent,
                                         &activation,
                                         &merges,
-                                        seed.wrapping_add(accepts).wrapping_add(restarts),
+                                        seed,
                                         ordering,
                                         unchecked_first,
                                         &screens,
                                         &prior,
+                                        &lifetime_last_seen,
                                         clock,
                                         deadline,
                                         store.is_some(),
@@ -1628,11 +1653,12 @@ fn ockham_loop(
                             &incumbent,
                             &activation,
                             &merges,
-                            seed.wrapping_add(accepts).wrapping_add(restarts),
+                            seed,
                             ordering,
                             unchecked_first,
                             &screens,
                             &prior,
+                            &lifetime_last_seen,
                             clock,
                             deadline,
                             store.is_some(),
@@ -1690,11 +1716,12 @@ fn ockham_loop(
             sweep = fresh_sweep(
                 &incumbent.creature,
                 &activation,
-                seed.wrapping_add(accepts).wrapping_add(restarts),
+                seed,
                 ordering,
                 unchecked_first,
                 &screens,
                 &prior,
+                &lifetime_last_seen,
             );
             log::info(&format!(
                 "sweep exhausted over {} hidden neuron(s); restart {restarts}, {} newly screened so far",
@@ -1758,6 +1785,7 @@ fn ockham_loop(
             )
         };
         pass_candidates += candidates.len();
+        replay_waits = false;
         // What the sweep reached, whatever came of it (Issue #140). Filing a
         // screen record is not the same as visiting: a revisit files nothing,
         // so counted from the records alone a run re-screening a finished
@@ -2243,11 +2271,12 @@ fn ockham_loop(
                         &incumbent,
                         &activation,
                         &merges,
-                        seed.wrapping_add(accepts).wrapping_add(restarts),
+                        seed,
                         ordering,
                         unchecked_first,
                         &screens,
                         &prior,
+                        &lifetime_last_seen,
                         &mut sweep,
                         &mut pool,
                         &mut pass_candidates,
@@ -2546,6 +2575,7 @@ fn open_coverage_tail(
     unchecked_first: bool,
     screens: &[Screened],
     prior: &PriorHint<'_>,
+    last_seen: &HashMap<String, u64>,
     clock: &dyn Clock,
     deadline: Instant,
     has_store: bool,
@@ -2568,6 +2598,7 @@ fn open_coverage_tail(
         unchecked_first,
         screens,
         prior,
+        last_seen,
         sweep,
         pool,
         pass_candidates,
@@ -2596,6 +2627,7 @@ fn restart_after_accept(
     unchecked_first: bool,
     screens: &[Screened],
     prior: &PriorHint<'_>,
+    last_seen: &HashMap<String, u64>,
     sweep: &mut Sweep,
     pool: &mut Vec<BundleMember>,
     pass_candidates: &mut usize,
@@ -2608,6 +2640,7 @@ fn restart_after_accept(
         unchecked_first,
         screens,
         prior,
+        last_seen,
     );
     *pass_candidates = 0;
     *pool = standing_pool(pool, &incumbent.creature, activation, merges);
@@ -2619,6 +2652,11 @@ fn restart_after_accept(
 /// post-accept restart and the exhausted-sweep restart must all order the
 /// permutation the same way, or a restart would silently drop the
 /// coverage-driven selection the run started with.
+///
+/// The seed is passed through unchanged on every restart (Issue #316), so a
+/// restart never reorders the survivors; in-run coverage still advances because
+/// `screens` grows and block B holds what was screened. `last_seen` is the
+/// lifetime screen time per visit, scheduling evidence for the age stream only.
 fn fresh_sweep(
     creature: &CreatureExport,
     activation: &ActivationStats,
@@ -2627,16 +2665,21 @@ fn fresh_sweep(
     unchecked_first: bool,
     screens: &[Screened],
     prior: &PriorHint<'_>,
+    last_seen: &HashMap<String, u64>,
 ) -> Sweep {
     // The seeded pool holds every synapse visit (#135) and the run now walks
     // them: a pure edge cut is screened, scored and accepted exactly as a
     // neuron cut is (Issue #138), so nothing is dropped here and
     // `Event::Start` reports no deferral.
     let mut sweep = Sweep::with_ordering(creature, activation, seed, ordering);
-    if unchecked_first {
-        prefer_unchecked(&mut sweep, screens, creature);
-    }
+    // Old-corpus wins go first, so they lead the priority stream that
+    // `prefer_unchecked` alternates with its age stream: they get at most every
+    // other slot of the unchecked block rather than the absolute front, and an
+    // unchecked old win still leads it (Issue #316).
     prefer_prior_corpus(&mut sweep, prior, screens, creature);
+    if unchecked_first {
+        prefer_unchecked(&mut sweep, screens, creature, last_seen);
+    }
     sweep
 }
 
@@ -2673,6 +2716,11 @@ impl PriorHint<'_> {
 }
 
 /// Move old-corpus wins to the front of the sweep's unvisited tail (Issue #88).
+///
+/// Run **before** the unchecked-first reorder (Issue #316): the wins then lead
+/// the priority stream that reorder alternates with its age stream, so they get
+/// at most every other slot of the unchecked block rather than the absolute
+/// front, and cannot starve never-visited or long-unvisited visits.
 ///
 /// A hidden neuron the fleet removed under earlier training data, still on the
 /// incumbent and unchecked under this corpus, is the likeliest thing on the
@@ -2766,8 +2814,15 @@ fn skip_reason_tally(skips: &[crate::sweep::SweepSkip]) -> String {
 ///
 /// Selection only: nothing here removes a neuron from the sweep, so a run that
 /// runs out of never-screened neurons recycles the stalest ones instead of
-/// stopping. With no screen records the order is unchanged.
-fn prefer_unchecked(sweep: &mut Sweep, screens: &[Screened], creature: &CreatureExport) {
+/// stopping. With no screen records the unchecked block still alternates the
+/// strategy order with the age stream (Issue #316); `last_seen` is lifetime
+/// scheduling evidence, never current-epoch coverage.
+fn prefer_unchecked(
+    sweep: &mut Sweep,
+    screens: &[Screened],
+    creature: &CreatureExport,
+    last_seen: &HashMap<String, u64>,
+) {
     let screened = screened_uuids(screens, creature);
     let oldest = oldest_screened_first(screens, creature);
     let deferred = sweep.order[sweep.next..]
@@ -2775,7 +2830,7 @@ fn prefer_unchecked(sweep: &mut Sweep, screens: &[Screened], creature: &Creature
         .filter(|uuid| screened.contains(*uuid))
         .count();
     let unchecked = sweep.remaining() - deferred;
-    sweep.prefer_unchecked(&screened, &oldest);
+    sweep.prefer_unchecked(&screened, &oldest, last_seen);
     log::info(&format!(
         "coverage: {unchecked} unchecked first, {deferred} already screened deferred"
     ));
@@ -7278,6 +7333,7 @@ mod tests {
             false,
             &[],
             &PriorHint::none(),
+            &HashMap::new(),
         );
         assert_eq!(
             walked.order, pooled.order,
@@ -8681,6 +8737,7 @@ mod tests {
             true,
             &screens,
             &PriorHint::none(),
+            &HashMap::new(),
         );
         // Only the neurons carry screen records here, so the never-checked edge
         // visits (#138) lead the walk and the neurons follow, stalest first —

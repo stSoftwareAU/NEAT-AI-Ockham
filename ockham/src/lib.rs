@@ -141,7 +141,7 @@ pub use stats::{
 pub use substitute::{ConstantSubstitution, SubstitutionSkip, substitute_constant};
 pub use sweep::{
     CandidateKind, ScreenConfig, ScreenOutcome, ScreenRejection, ScreenedLoser, Sweep,
-    SweepCandidate, draw_seed, parse_synapse_key, screen_batch, synapse_key,
+    SweepCandidate, parse_synapse_key, screen_batch, synapse_key,
 };
 pub use tags::{CreatureMeta, OckhamProgress, ockham_progress_message};
 pub use telemetry::{CANDIDATE_LOG_FORMAT_VERSION, CandidateOutcome, CandidateRecord, RunStamp};

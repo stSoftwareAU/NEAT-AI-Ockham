@@ -44,15 +44,6 @@ use crate::signature::MergeIndex;
 use crate::stats::{ActivationStats, source_value};
 use crate::substitute::substitute_constant;
 
-/// Draw a seed from the clock and process id when the user omitted `--seed`.
-pub fn draw_seed() -> u64 {
-    let nanos = std::time::SystemTime::now()
-        .duration_since(std::time::UNIX_EPOCH)
-        .map(|d| d.as_nanos() as u64)
-        .unwrap_or(0);
-    nanos ^ u64::from(std::process::id()).wrapping_shl(32) ^ 0xA5A5_A5A5_A5A5_A5A5
-}
-
 /// Separator inside a synapse visit key — ASCII UNIT SEPARATOR, `U+001F`.
 ///
 /// A control character precisely because a neuron UUID is a label: NEAT-AI-core
@@ -475,23 +466,51 @@ impl Sweep {
     ///
     /// The tail becomes two blocks, and every UUID stays in exactly one of them:
     ///
-    /// - **A** — UUIDs with no screen record, in ordering-strategy order.
+    /// - **A** — UUIDs with no current-epoch screen record. Its order alternates
+    ///   two streams (Issue #316), starting with the first: the **priority**
+    ///   stream is block A in its incoming order (the ordering strategy, with
+    ///   any prior-corpus preference already applied), and the **age** stream is
+    ///   block A sorted never-visited first, then longest-unvisited by
+    ///   `last_seen`, ties by [`crate::ordering::explore_key`]. Half the slots
+    ///   therefore go to age, so neither a ranked prefix nor old-corpus wins can
+    ///   monopolise the unchecked block. Each visit appears once.
     /// - **B** — UUIDs in `screened`, ordered by `oldest_first`
     ///   ([`crate::learnings::oldest_screened_first`]); any not named there keep
     ///   their ordering-strategy order behind the ones that are.
+    ///
+    /// `last_seen` maps a visit key to the latest unix time it was screened in
+    /// **any** corpus epoch. It is scheduling evidence only: it never moves a
+    /// visit into block B and never drops one, so an old-corpus screen does not
+    /// count as current coverage. An empty map degrades the age stream to
+    /// explore-key order.
     ///
     /// This reprioritises the sweep, it never shrinks it: the result is a
     /// permutation of the same tail, so a run that exhausts block A rolls
     /// straight into re-screening the stalest neurons instead of stopping.
     /// Already-visited entries and [`Self::permutation_identity`] are untouched.
-    pub fn prefer_unchecked(&mut self, screened: &HashSet<String>, oldest_first: &[String]) {
+    pub fn prefer_unchecked(
+        &mut self,
+        screened: &HashSet<String>,
+        oldest_first: &[String],
+        last_seen: &HashMap<String, u64>,
+    ) {
         self.unchecked_first = true;
         if self.next >= self.order.len() {
             return;
         }
         let tail = self.order.split_off(self.next);
-        let (mut unchecked, mut deferred): (Vec<String>, Vec<String>) =
+        let (priority, mut deferred): (Vec<String>, Vec<String>) =
             tail.into_iter().partition(|uuid| !screened.contains(uuid));
+        let mut age = priority.clone();
+        // `None` (never visited in any epoch) sorts before every `Some` time.
+        age.sort_by_cached_key(|v| {
+            (
+                last_seen.get(v).copied(),
+                crate::ordering::explore_key(self.seed, v),
+                v.clone(),
+            )
+        });
+        let mut unchecked = crate::ordering::blend(age, &priority, 0.5);
         let staleness: HashMap<&str, usize> = oldest_first
             .iter()
             .enumerate()
@@ -1587,7 +1606,7 @@ mod tests {
         for cfg in every_ordering() {
             let mut sweep = Sweep::with_ordering(&creature, &stats, 3, cfg);
             assert!(!sweep.unchecked_first);
-            sweep.prefer_unchecked(&screened, &oldest);
+            sweep.prefer_unchecked(&screened, &oldest, &HashMap::new());
             assert!(sweep.unchecked_first);
             let mut got = sweep.order.clone();
             got.sort();
@@ -1599,6 +1618,58 @@ mod tests {
         }
     }
 
+    /// Assert `got` is block A reordered by the two-stream alternation (#316).
+    ///
+    /// Checked from literal properties rather than by re-running the blend:
+    /// `got` is a permutation of `strategy_order`, slot 0 is the strategy's
+    /// first visit, the even slots keep strategy order and the odd slots keep
+    /// age order (no `last_seen`, so explore-key order).
+    fn assert_alternates(strategy_order: &[String], got: &[String], seed: u64, what: &str) {
+        let mut a = strategy_order.to_vec();
+        let mut g = got.to_vec();
+        a.sort();
+        g.sort();
+        assert_eq!(a, g, "{what}: block A must stay a permutation");
+        if strategy_order.is_empty() {
+            return;
+        }
+        assert_eq!(
+            got[0], strategy_order[0],
+            "{what}: slot 0 is the priority stream"
+        );
+        let strategy_rank: HashMap<&str, usize> = strategy_order
+            .iter()
+            .enumerate()
+            .map(|(i, v)| (v.as_str(), i))
+            .collect();
+        let mut age = strategy_order.to_vec();
+        age.sort_by_key(|v| (crate::ordering::explore_key(seed, v), v.clone()));
+        let age_rank: HashMap<&str, usize> = age
+            .iter()
+            .enumerate()
+            .map(|(i, v)| (v.as_str(), i))
+            .collect();
+        let even: Vec<usize> = got
+            .iter()
+            .step_by(2)
+            .map(|v| strategy_rank[v.as_str()])
+            .collect();
+        let odd: Vec<usize> = got
+            .iter()
+            .skip(1)
+            .step_by(2)
+            .map(|v| age_rank[v.as_str()])
+            .collect();
+        assert!(
+            even.windows(2).all(|w| w[0] < w[1]),
+            "{what}: even slots must follow strategy order: {even:?}"
+        );
+        assert!(
+            odd.windows(2).all(|w| w[0] < w[1]),
+            "{what}: odd slots must follow age order: {odd:?}"
+        );
+    }
+
     #[test]
     fn unchecked_keep_strategy_order_and_screened_recycle_oldest_first() {
         let creature = six_hidden();
@@ -1608,17 +1679,20 @@ mod tests {
         for cfg in every_ordering() {
             let mut sweep = Sweep::with_ordering(&creature, &stats, 8, cfg);
             let before = sweep.order.clone();
-            sweep.prefer_unchecked(&screened, &oldest);
+            sweep.prefer_unchecked(&screened, &oldest, &HashMap::new());
             let block_a: Vec<String> = before
                 .iter()
                 .filter(|u| !screened.contains(*u))
                 .cloned()
                 .collect();
-            assert_eq!(
+            // Issue #316: block A is no longer the strategy order alone; its
+            // slots alternate the strategy stream and the age stream. The
+            // block membership and the block B order are unchanged.
+            assert_alternates(
+                &block_a,
                 &sweep.order[..block_a.len()],
-                block_a.as_slice(),
-                "block A must keep {} order",
-                cfg.strategy
+                8,
+                &format!("{} block A", cfg.strategy),
             );
             assert_eq!(
                 &sweep.order[block_a.len()..],
@@ -1629,18 +1703,79 @@ mod tests {
     }
 
     #[test]
-    fn an_empty_screen_set_leaves_the_order_unchanged() {
+    fn an_empty_screen_set_keeps_every_visit_and_alternates_the_two_streams() {
         let creature = six_hidden();
         let stats = varied_stats(&creature);
         for cfg in every_ordering() {
             let mut sweep = Sweep::with_ordering(&creature, &stats, 21, cfg);
             let before = sweep.order.clone();
-            sweep.prefer_unchecked(&HashSet::new(), &[]);
+            sweep.prefer_unchecked(&HashSet::new(), &[], &HashMap::new());
+            // Issue #316: a cold cache used to leave the order untouched; it now
+            // interleaves the age stream, so only the permutation is invariant.
+            assert_alternates(
+                &before,
+                &sweep.order,
+                21,
+                &format!("{} quota={}", cfg.strategy, cfg.random_quota),
+            );
+        }
+    }
+
+    #[test]
+    fn old_epoch_history_orders_the_age_slots_but_never_suppresses_a_visit() {
+        let creature = six_hidden();
+        let stats = varied_stats(&creature);
+        let mut sweep = Sweep::with_ordering(&creature, &stats, 6, OrderingConfig::default());
+        let everything = sweep.order.clone();
+        let n = everything.len();
+        assert!(n >= 9, "{everything:?}");
+        // The strategy stream reaches the front of the walk first, so the three
+        // visits at its far end can only be pulled forward by age.
+        let (x, y, z) = (
+            everything[n - 3].clone(),
+            everything[n - 2].clone(),
+            everything[n - 1].clone(),
+        );
+        // X was last seen long ago, Y recently, Z never; the rest more recently still.
+        let mut last_seen: HashMap<String, u64> = everything[..n - 3]
+            .iter()
+            .map(|v| (v.clone(), 1_000_000))
+            .collect();
+        last_seen.insert(x.clone(), 10);
+        last_seen.insert(y.clone(), 9_000);
+        sweep.prefer_unchecked(&HashSet::new(), &[], &last_seen);
+        // Slot 0 is the priority stream; the age slots are 1, 3, 5.
+        assert_eq!(sweep.order[0], everything[0]);
+        assert_eq!(
+            [&sweep.order[1], &sweep.order[3], &sweep.order[5]],
+            [&z, &x, &y],
+            "age slots must run never-visited, oldest, then recent: {:?}",
+            sweep.order
+        );
+        // Old-epoch history never drops a visit or moves it to block B.
+        let mut got = sweep.order.clone();
+        got.sort();
+        let mut want = everything;
+        want.sort();
+        assert_eq!(got, want);
+    }
+
+    #[test]
+    fn enumeration_order_does_not_change_the_sweep_or_its_identity() {
+        let forward = six_hidden();
+        let mut reversed = forward.clone();
+        reversed.neurons.reverse();
+        reversed.synapses.reverse();
+        let stats = varied_stats(&forward);
+        for cfg in every_ordering() {
+            let a = Sweep::with_ordering(&forward, &stats, 31, cfg);
+            let b = Sweep::with_ordering(&reversed, &stats, 31, cfg);
             assert_eq!(
-                sweep.order, before,
-                "a cold cache must not change {} quota={}",
+                a.order, b.order,
+                "{} quota={}",
                 cfg.strategy, cfg.random_quota
             );
+            assert_eq!(a.permutation_identity, b.permutation_identity);
         }
     }
 
@@ -1657,8 +1792,8 @@ mod tests {
         };
         let mut a = Sweep::with_ordering(&creature, &stats, 17, cfg);
         let mut b = Sweep::with_ordering(&creature, &stats, 17, cfg);
-        a.prefer_unchecked(&screened, &oldest);
-        b.prefer_unchecked(&screened, &oldest);
+        a.prefer_unchecked(&screened, &oldest, &HashMap::new());
+        b.prefer_unchecked(&screened, &oldest, &HashMap::new());
         assert_eq!(a.order, b.order);
         assert_eq!(a.permutation_identity, b.permutation_identity);
     }
@@ -1674,7 +1809,11 @@ mod tests {
         // about the ranking rather than about whichever visit the mix put
         // first (#135).
         neuron_visits_only(&mut sweep);
-        sweep.prefer_unchecked(&uuid_set(&["h0", "h1"]), &uuid_list(&["h1", "h0"]));
+        sweep.prefer_unchecked(
+            &uuid_set(&["h0", "h1"]),
+            &uuid_list(&["h1", "h0"]),
+            &HashMap::new(),
+        );
         assert_ne!(
             sweep.order[0], "h0",
             "the reorder must actually move the tail"
@@ -1696,7 +1835,7 @@ mod tests {
         let all: Vec<&str> = ["h0", "h1", "h2", "h3", "h4", "h5"].into();
         let mut sweep = Sweep::new(&creature, 5);
         neuron_visits_only(&mut sweep);
-        sweep.prefer_unchecked(&uuid_set(&all), &uuid_list(&all));
+        sweep.prefer_unchecked(&uuid_set(&all), &uuid_list(&all), &HashMap::new());
         assert_eq!(
             sweep.order,
             uuid_list(&all),
@@ -1723,7 +1862,7 @@ mod tests {
         assert_eq!(batch.len() + skips.len(), sweep.next);
         let visited: Vec<String> = sweep.order[..sweep.next].to_vec();
         let screened = uuid_set(&visited.iter().map(String::as_str).collect::<Vec<_>>());
-        sweep.prefer_unchecked(&screened, &visited);
+        sweep.prefer_unchecked(&screened, &visited, &HashMap::new());
         assert_eq!(
             sweep.order[..sweep.next],
             visited[..],
@@ -2606,7 +2745,11 @@ mod tests {
         assert_eq!(sweep.order[sweep.next], key);
 
         let before = sweep.order.clone();
-        sweep.prefer_unchecked(&HashSet::from([key.clone()]), std::slice::from_ref(&key));
+        sweep.prefer_unchecked(
+            &HashSet::from([key.clone()]),
+            std::slice::from_ref(&key),
+            &HashMap::new(),
+        );
         assert_eq!(
             sweep.order.last(),
             Some(&key),

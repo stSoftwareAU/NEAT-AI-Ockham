@@ -37,8 +37,10 @@ The current Rust implementation includes:
   neuron** — 0.1 growth units — is accepted on the full-corpus scorer alone
   (#138), and the journal, `report`, the bundle plans and the candidate-log
   tally all account for it;
-- seeded random-without-replacement sweeps over every visit — hidden neurons
-  and synapses alike;
+- corpus-seeded, hash-keyed sweeps over every visit — hidden neurons and
+  synapses alike; the seed is derived from the training corpus unless `--seed`
+  is given, and a visit's place in the order depends only on the seed and its
+  own key;
 - default batches of 100 candidates screened on a 5% scorer sample;
 - full-corpus scoring of every sampled winner plus grouped pruning bundles —
   combination plans built over **every** winner, not one nested prefix chain;
@@ -130,7 +132,7 @@ known-good creature
         └── sampled hidden-neuron + input activation statistics
         │
         ▼
-seeded ordering of visits — hidden neurons and synapses (random control by default)
+corpus-seeded, hash-keyed ordering of visits — hidden neurons and synapses (random control by default)
         │
         ▼
 ~100 pruning candidates
@@ -314,10 +316,10 @@ holds every hidden-neuron UUID *and* one visit key per distinct synapse pair the
 incumbent carries. The strategies in [candidate ordering](#candidate-ordering)
 go on ranking hidden neurons on their feature vectors; the synapse keys are
 ordered by `ordering::synapse_order` — [ranked edges](#ranked-edges) first, then
-the rest shuffled from the same seed — and interleaved into that ranking at an
-even rate, so no ordering strategy needs a per-synapse feature vector, and the
-same `(creature, statistics, seed)` reproduces the same mixed order and the same
-`permutationIdentity`.
+the rest ordered by `explore_key(seed, visit key)` — and interleaved into that
+ranking at an even rate, so no ordering strategy needs a per-synapse feature
+vector, and the same `(creature, statistics, seed)` reproduces the same mixed
+order and the same `permutationIdentity`.
 
 No threshold decides which edges enter the pool. Every ordinary synapse is a
 visit, whatever its weight or contribution, because the full-corpus scorer is
@@ -335,7 +337,7 @@ collide with a visit key or be mistaken for one by a keyed store.
 ```mermaid
 flowchart LR
     H["hidden UUIDs<br/>ranked by the ordering"] --> M["interleave<br/>even rate, order-preserving"]
-    S["synapse visit keys<br/>ranked prefix, then seeded shuffle"] --> M
+    S["synapse visit keys<br/>ranked prefix, then explore-key order"] --> M
     M --> O["Sweep::order<br/>one permutation of every visit"]
     O -->|neuron visit| N["identity → merge →<br/>ablation → constant"]
     O -->|synapse visit| E["source value → core prune_synapse"]
@@ -386,8 +388,8 @@ wrapper): a distinct pair that
   min for a measured hidden neuron or input wire, `0` for a constant).
 
 Ranked edges sort by `|weight| × source range`, smallest first, ties broken by
-visit key, and sit ahead of the seeded shuffle within the synapse half of the
-walk. Every other pair keeps the shuffle behind them. The interleave with hidden
+visit key, and sit ahead of the explore-key-ordered remainder within the synapse half of the
+walk. Every other pair keeps that order behind them. The interleave with hidden
 neurons is unchanged.
 
 A ranked edge is treated differently at three points:
@@ -1191,7 +1193,9 @@ stalest neurons. Four rules hold it up.
   The reserve is claimed inside the budget: the batch starts before the
   deadline and no scorer call is started after it, so the soft-budget contract
   is untouched — the reserved screen may finish past the deadline exactly as any
-  other in-flight call does. Its size is deliberately
+  other in-flight call does. Separately, after each replay pass that does not finish the replay stage, the
+  run fills and screens one sweep batch before the next replay pass (see
+  [Corpus-seeded exploration](#corpus-seeded-exploration)). Its size is deliberately
   the smallest that can exist, exactly one batch, because the cost falls on
   full-corpus scoring, which is where accepts actually come from — reserve too
   much and the fleet screens diligently while pruning nothing, which looks like
@@ -1680,8 +1684,9 @@ The `sweep:` percentage and strict pass semantics are unchanged.
   opened (the existing revisit figure), plus repeat attempts within this run on
   a key it had already reached. The three sum to the run's visit attempts.
 - **Ordering** (`ordering:`) names the strategy, seed and unchecked-first flag
-  the run actually used. It makes no claim about a corpus-seeded policy, which
-  is Issue #316 and is still open.
+  the run actually used. The seed shown is the corpus-derived one
+  (`exploration_seed` of the training corpus identity) unless `--seed` was
+  given; see [Corpus-seeded exploration](#corpus-seeded-exploration).
 - **Unavailable.** If the screen log cannot be read, or an unreadable legacy
   `screens-<identity>` directory had to be skipped so the history is incomplete,
   `lifetime:` renders `unavailable (reason)` in place of the three lines, the
@@ -1751,24 +1756,85 @@ The still-unvisited tail is **partitioned**, never filtered — it stays a
 permutation of the same UUIDs, so a run that exhausts the never-screened block
 rolls straight into re-screening the stalest neurons instead of stopping:
 
-- **block A** — UUIDs with no screen record, in ordering-strategy order;
-- **block B** — already-screened UUIDs, oldest-screened first.
+- **block A** — visits with no screen record under the current corpus. It
+  alternates, slot by slot starting with the priority stream, between two
+  streams over the same visits:
+  - the **priority stream** — the ordering strategy's order, with the
+    [ranked synapses](#ranked-edges) (#308) at the head of the synapse half and
+    [old-corpus wins](#old-corpus-priority) moved to its front;
+  - the **age stream** — never-visited-in-any-epoch first, then longest since
+    last screened across every corpus epoch (from the full fleet screen history
+    in the learnings cache), ties by explore key. With no readable history it is
+    just the explore-key order;
+  - a visit already taken by one stream is skipped by the other;
+- **block B** — visits already screened in the current epoch, oldest-screened
+  first. It follows all of block A.
+
+Old-epoch screen records are scheduling evidence only: they feed the age stream,
+never move a visit out of block A, never count as current-epoch coverage, and
+never suppress or accept a cut.
 
 ```mermaid
 flowchart LR
-    O["ordering-strategy tail"] --> S{"screen record?"}
-    S -->|no| A["block A — unchecked,<br/>strategy order"]
+    O["ordering-strategy tail"] --> S{"screen record<br/>under this corpus?"}
+    S -->|no| A["block A — unchecked"]
     S -->|yes| B["block B — recycled,<br/>oldest screened first"]
-    A --> V["visitation order"]
+    A --> P["priority stream<br/>strategy order, old-corpus wins first"]
+    A --> G["age stream<br/>never visited, then longest since screened"]
+    P -->|odd slots| M["block A order<br/>alternating, duplicates skipped"]
+    G -->|even slots| M
+    M --> V["visitation order"]
     B --> V
 ```
 
 The flag defaults to on with `--learnings-dir` and off without it: with no
 screen store there is no coverage state to prefer, and the order is then
-identical to the raw seeded permutation. The `permutation_identity` in the
+identical to the raw seeded hash-keyed order. The `permutation_identity` in the
 journal is hashed **before** this reorder, so `--ordering` comparisons stay
 valid; the `start` record carries `unchecked_first` so a run is reconstructable.
 Known-failure skips still apply on top; a tag never skips a neuron (#87).
+
+### Corpus-seeded exploration
+
+Unless `--seed` is given, the sweep seed is `exploration_seed(corpus identity)`:
+the first 8 bytes of a domain-separated SHA-256 of the training corpus
+identity. It is not drawn from the clock or the process, so every run over the
+same corpus walks the same order on any host, and a new corpus scrambles it. An
+explicit `--seed` still overrides it; the seed is printed and journalled, so
+passing a recorded seed back as `--seed` replays the order.
+
+The random control order of hidden neurons and the unranked synapse visits are
+not shuffled. Each visit is ordered by `explore_key(seed, visit key)` — SHA-256
+over a domain tag, the seed and the visit's own key (hidden UUID or synapse
+visit key), ties by key. The relative order of surviving visits therefore does
+not depend on how the creature file enumerates neurons or synapses, on process,
+host or restart, or on unrelated topology edits: adding or removing another
+visit cannot move them. The ranked synapse prefix (#308) is unchanged, as is the
+neuron/synapse interleave (an even rate from the counts, phase from the seed).
+
+A sweep rebuilt after an accept or after exhausting the walk keeps the same
+seed, so the survivors keep their order; coverage still advances because what
+this run screened moves to the recycled block.
+
+Between replay passes the run yields to the sweep: after each replay pass that
+does not finish the replay stage, it fills and screens one sweep batch before
+the next pass. Ranked-edge wins replay one per pass, so a long list of them —
+old-corpus hypotheses included — can no longer spend the whole budget before the
+sweep starts.
+
+```mermaid
+flowchart LR
+    C["training corpus identity"] --> E["exploration_seed<br/>(--seed overrides)"]
+    E --> K["explore_key(seed, visit key)<br/>per hidden UUID / synapse visit"]
+    K --> P["priority stream<br/>strategy order, ranked edges,<br/>old-corpus wins first"]
+    K --> G["age stream<br/>never visited, then longest<br/>since screened, ties by key"]
+    P --> A["block A — alternating,<br/>priority first"]
+    G --> A
+    A --> B["block B — screened this epoch,<br/>stalest first"]
+```
+
+No scoring, screening threshold or acceptance rule changed, and there is no new
+flag.
 
 ### Old-corpus priority
 
@@ -1782,7 +1848,9 @@ training data, which makes it a better first guess than a neuron with no history
 at all.
 
 So Ockham reads every sibling `corpus-*` directory under `--learnings-dir` and
-moves that set to the **front** of the screening queue, ahead of block A:
+moves that set to the front of the **priority stream**, so the winners lead
+block A's priority slots and take at most every other slot of block A (the age
+stream has the rest):
 
 - **qualifying** — *any* foreign-corpus record for the uuid is `Accepted`, or is
   a *confirmed but not applied* win: a `Rejected` record whose measured
@@ -1811,12 +1879,12 @@ flowchart LR
     Q -->|no| X["not a hint —<br/>old rejections never demote"]
     Q -->|yes| R{"still on the incumbent<br/>and unchecked here?"}
     R -->|no| X
-    R -->|yes| F["front of the queue,<br/>best Δ first"]
+    R -->|yes| F["lead the priority stream,<br/>best Δ first —<br/>every other slot of block A"]
     F --> V["screen → full corpus<br/>(unchanged gates)"]
 ```
 
 The flag defaults to on with `--learnings-dir` and off without it, and
-`--old-corpus-first=false` disables it. The count moved to the front is logged
+`--old-corpus-first=false` disables it. The count moved to the front of the priority stream is logged
 beside the coverage line — `coverage: 7 neuron(s) prioritised from older corpus
 caches (#88)` — so the reordering is observable in every run's log.
 
@@ -2023,7 +2091,7 @@ Common options:
 | `--learnings-replay` | `0` | Max known-win UUIDs to replay before the random sweep; `0` = all still present on the incumbent. |
 | `--max-consecutive-scorer-failures` | `3` | Abort after this many consecutive scorer failures. |
 | `--min-improvement` | `1e-6` | Strict authoritative improvement required locally. A [ranked edge](#ranked-edges) needs only a strictly higher full-corpus score. |
-| `--seed` | drawn | Reproducible random sweep seed. |
+| `--seed` | corpus-derived | Sweep seed. When absent it is `exploration_seed(corpus identity)` — the first 8 bytes of a domain-separated SHA-256 of the training corpus identity — so every run over the same corpus walks the same order on any host and a new corpus scrambles it. An explicit value overrides it; the seed is printed and journalled, so passing a recorded seed back replays the order. |
 | `--unchecked-first` | on with `--learnings-dir`, off without | Screen never-checked neurons first, then recycle the stalest; see [Unchecked-first selection](#unchecked-first-selection). Set `--unchecked-first=false` to keep the raw seeded permutation. |
 | `--old-corpus-first` | on with `--learnings-dir`, off without | Read what older corpus epochs learnt: check the hidden neurons they once removed before the rest, and replay their confirmed winners early as hypotheses; see [Old-corpus priority](#old-corpus-priority). Evidence only — every one is re-scored against the current corpus, and no historical record can suppress or accept a cut. Set `--old-corpus-first=false` to disable. |
 | `--ordering` | `random` | Named candidate ordering; see [Candidate ordering](#candidate-ordering). |
@@ -2066,7 +2134,8 @@ scoring exactly as it does under the random control.
 | `composite` | Highest hand-built **expected pruning value**: every signal above read together; see [Composite and learned priority](#composite-and-learned-priority). |
 | `learned` | The same economics with `P` from a fitted model (`--ordering-model`). |
 
-Every strategy starts from the seeded random permutation and then applies a
+Every strategy starts from the seeded, hash-keyed random order (each visit
+sorted by `explore_key(seed, visit key)`, not shuffled) and then applies a
 **stable** sort by its ranking key, so ties keep an unbiased random order and
 the whole visitation order is reproducible from `(--seed, --ordering,
 --ordering-random-quota)`. The permutation identity recorded in the journal
@@ -2086,7 +2155,7 @@ scorer-verified wins sooner — which is what the report below measures.
 
 ```mermaid
 flowchart LR
-    S[seed] --> P[random permutation]
+    S[seed] --> P[hash-keyed random order]
     P --> R{ordering}
     R -->|random| V[visitation order]
     R -->|ranked| K[stable sort by signal] --> Q[blend random quota] --> V
