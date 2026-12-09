@@ -34,7 +34,9 @@ use crate::clock::Clock;
 use crate::collapse::{CollapseOptions, CollapseSkip, collapse_identity};
 use crate::incumbent::sha256_hex;
 use crate::merge::{MergeSkip, merge_correlated};
-use crate::ordering::{Ordering, OrderingConfig, RankedEdges, hidden_order, synapse_order};
+use crate::ordering::{
+    Ordering, OrderingConfig, RankedEdges, explore_key, hidden_order, synapse_order_parts,
+};
 use crate::prune::{
     GroupMember, PruneDetail, PrunedCandidate, prune_edge, prune_hidden_group, prune_hidden_neuron,
     removed_weight,
@@ -43,15 +45,6 @@ use crate::scorer::{DirectoryScorer, ScorerMode};
 use crate::signature::MergeIndex;
 use crate::stats::{ActivationStats, source_value};
 use crate::substitute::substitute_constant;
-
-/// Draw a seed from the clock and process id when the user omitted `--seed`.
-pub fn draw_seed() -> u64 {
-    let nanos = std::time::SystemTime::now()
-        .duration_since(std::time::UNIX_EPOCH)
-        .map(|d| d.as_nanos() as u64)
-        .unwrap_or(0);
-    nanos ^ u64::from(std::process::id()).wrapping_shl(32) ^ 0xA5A5_A5A5_A5A5_A5A5
-}
 
 /// Separator inside a synapse visit key — ASCII UNIT SEPARATOR, `U+001F`.
 ///
@@ -379,10 +372,18 @@ impl Sweep {
     /// The order is always a permutation of every hidden UUID **and** every
     /// synapse visit key: an ordering reprioritises the sweep, it never shrinks
     /// it. The strategies rank the hidden neurons ([`hidden_order`]); the
-    /// synapse keys come from [`synapse_order`] — the edges ranked by
-    /// `|weight| × source range` first (Issue #308), the rest shuffled from the
-    /// same `seed` — and are interleaved deterministically, so no strategy needs
-    /// a per-synapse feature vector to mix edges into the walk.
+    /// synapse keys come from [`crate::ordering::synapse_order`] — the edges
+    /// ranked by `|weight| × source range` first (Issue #308), the rest in
+    /// explore-key order — and are interleaved deterministically, so no
+    /// strategy needs a per-synapse feature vector to mix edges into the walk.
+    ///
+    /// Under the random control (Issue #316) the unbiased visits of both kinds
+    /// — every hidden neuron and every unranked edge — form one stream sorted
+    /// by [`explore_key`], so the relative order of any two of them depends
+    /// only on their own keys and survives an unrelated topology edit. The
+    /// ranked edges are priority: they keep the synapse slots the count-based
+    /// interleave gives the head of the synapse list. A ranking strategy's
+    /// neuron order is priority too, so it keeps the count-based interleave.
     pub fn with_ordering(
         creature: &CreatureExport,
         stats: &ActivationStats,
@@ -390,8 +391,14 @@ impl Sweep {
         cfg: OrderingConfig<'_>,
     ) -> Self {
         let neurons = hidden_order(creature, stats, cfg, seed);
-        let synapses = synapse_order(creature, stats, seed);
-        let order = interleave_visits(neurons, synapses, interleave_phase(seed));
+        let (ranked, rest) = synapse_order_parts(creature, stats, seed);
+        let order = if cfg.strategy == Ordering::Random {
+            interleave_by_key(neurons, ranked, rest, seed)
+        } else {
+            let mut synapses = ranked;
+            synapses.extend(rest);
+            interleave_visits(neurons, synapses, interleave_phase(seed))
+        };
         // The strategy that actually ranked, so a permutation identity always
         // names the ranking behind it (#107).
         let strategy = cfg.effective_strategy();
@@ -475,23 +482,42 @@ impl Sweep {
     ///
     /// The tail becomes two blocks, and every UUID stays in exactly one of them:
     ///
-    /// - **A** — UUIDs with no screen record, in ordering-strategy order.
+    /// - **A** — UUIDs with no current-epoch screen record. Its order alternates
+    ///   two streams (Issue #316), starting with the first: the **priority**
+    ///   stream is block A in its incoming order (the ordering strategy, with
+    ///   any prior-corpus preference already applied), and the **age** stream is
+    ///   block A sorted never-visited first, then longest-unvisited by
+    ///   `last_seen`, ties by [`crate::ordering::explore_key`]. Half the slots
+    ///   therefore go to age, so neither a ranked prefix nor old-corpus wins can
+    ///   monopolise the unchecked block. Each visit appears once.
     /// - **B** — UUIDs in `screened`, ordered by `oldest_first`
     ///   ([`crate::learnings::oldest_screened_first`]); any not named there keep
     ///   their ordering-strategy order behind the ones that are.
+    ///
+    /// `last_seen` maps a visit key to the latest unix time it was screened in
+    /// **any** corpus epoch. It is scheduling evidence only: it never moves a
+    /// visit into block B and never drops one, so an old-corpus screen does not
+    /// count as current coverage. An empty map degrades the age stream to
+    /// explore-key order.
     ///
     /// This reprioritises the sweep, it never shrinks it: the result is a
     /// permutation of the same tail, so a run that exhausts block A rolls
     /// straight into re-screening the stalest neurons instead of stopping.
     /// Already-visited entries and [`Self::permutation_identity`] are untouched.
-    pub fn prefer_unchecked(&mut self, screened: &HashSet<String>, oldest_first: &[String]) {
+    pub fn prefer_unchecked(
+        &mut self,
+        screened: &HashSet<String>,
+        oldest_first: &[String],
+        last_seen: &HashMap<String, u64>,
+    ) {
         self.unchecked_first = true;
         if self.next >= self.order.len() {
             return;
         }
         let tail = self.order.split_off(self.next);
-        let (mut unchecked, mut deferred): (Vec<String>, Vec<String>) =
+        let (priority, mut deferred): (Vec<String>, Vec<String>) =
             tail.into_iter().partition(|uuid| !screened.contains(uuid));
+        let mut unchecked = self.explore_blend(priority, last_seen);
         let staleness: HashMap<&str, usize> = oldest_first
             .iter()
             .enumerate()
@@ -501,6 +527,74 @@ impl Sweep {
         deferred.sort_by_key(|uuid| staleness.get(uuid.as_str()).copied().unwrap_or(usize::MAX));
         self.order.append(&mut unchecked);
         self.order.append(&mut deferred);
+    }
+
+    /// Alternate `priority` with its age order, priority first (Issue #316).
+    ///
+    /// The age order is never visited in any epoch first, then longest
+    /// unvisited by `last_seen`, ties by [`crate::ordering::explore_key`]; with
+    /// an empty `last_seen` that is plain corpus-seeded explore-key order. Half
+    /// the slots go to each, so a persistent ranked prefix or old-corpus wins
+    /// cannot take a whole short budget. A permutation of `priority`.
+    fn explore_blend(
+        &self,
+        priority: Vec<String>,
+        last_seen: &HashMap<String, u64>,
+    ) -> Vec<String> {
+        let mut age = priority.clone();
+        // `None` (never visited in any epoch) sorts before every `Some` time.
+        age.sort_by_cached_key(|v| {
+            (
+                last_seen.get(v).copied(),
+                crate::ordering::explore_key(self.seed, v),
+                v.clone(),
+            )
+        });
+        crate::ordering::blend(age, &priority, 0.5)
+    }
+
+    /// Reserve bounded corpus-seeded exploration without unchecked-first (#316).
+    ///
+    /// The unchecked-first layer is the only other place that gives the age
+    /// stream slots, and it is off with `--unchecked-first=false` and by
+    /// default without a learnings cache. Without it a persistent ranked prefix
+    /// (#308) or a run of old-corpus wins leads the walk, and a short budget
+    /// never reaches past it. This takes the same turns between the unvisited
+    /// tail in its incoming order and its age order, so half the slots reach
+    /// visits the priority order would not, however long its prefix. `last_seen`
+    /// orders the age slots when a cache supplies it; without one they follow
+    /// the corpus-seeded explore-key order, which a new corpus changes.
+    ///
+    /// A permutation of the tail: it never drops a visit and leaves
+    /// [`Self::permutation_identity`] and [`Self::unchecked_first`] untouched,
+    /// since no screen record is read. Scoring and acceptance are unaffected.
+    pub fn prefer_exploration(&mut self, last_seen: &HashMap<String, u64>) {
+        if self.next >= self.order.len() {
+            return;
+        }
+        let tail = self.order.split_off(self.next);
+        let mut blended = self.explore_blend(tail, last_seen);
+        self.order.append(&mut blended);
+    }
+
+    /// Move the unvisited tail's entries that `visited` holds behind the rest.
+    ///
+    /// Selection only; used when unchecked-first is off so a rebuilt sweep does
+    /// not re-walk what this run already reached (Issue #316). A stable
+    /// partition of `order[next..]`: keys not in `visited` come first, keys in
+    /// it after, each group keeping its current relative order. It is a
+    /// permutation and never drops a visit. Returns how many were deferred.
+    pub fn defer_visited(&mut self, visited: &HashSet<String>) -> usize {
+        if self.next >= self.order.len() || visited.is_empty() {
+            return 0;
+        }
+        let tail = self.order.split_off(self.next);
+        let (mut fresh, mut seen): (Vec<String>, Vec<String>) =
+            tail.into_iter().partition(|uuid| !visited.contains(uuid));
+        let deferred = seen.len();
+        self.order.append(&mut fresh);
+        self.order.append(&mut seen);
+        deferred
     }
 
     /// Build up to `size` valid candidates, refilling past skips.
@@ -661,28 +755,78 @@ fn interleave_phase(seed: u64) -> f64 {
 /// (#107) could never be visited first. It is a fraction in `[0, 1)`, so the
 /// even rate itself is unchanged — only the offset the pattern starts from.
 fn interleave_visits(neurons: Vec<String>, synapses: Vec<String>, phase: f64) -> Vec<String> {
-    if neurons.is_empty() || synapses.is_empty() {
-        let mut out = neurons;
-        out.extend(synapses);
-        return out;
+    let pattern = interleave_pattern(neurons.len(), synapses.len(), phase);
+    let (mut neurons, mut synapses) = (neurons.into_iter(), synapses.into_iter());
+    pattern
+        .into_iter()
+        .filter_map(|take_synapse| {
+            if take_synapse {
+                synapses.next()
+            } else {
+                neurons.next()
+            }
+        })
+        .collect()
+}
+
+/// Which slots of a `neurons + synapses` walk [`interleave_visits`] gives a
+/// synapse (`true`) and which a neuron (`false`) (#135).
+fn interleave_pattern(neurons: usize, synapses: usize, phase: f64) -> Vec<bool> {
+    let total = neurons + synapses;
+    if neurons == 0 || synapses == 0 {
+        return vec![synapses > 0; total];
     }
-    let total = neurons.len() + synapses.len();
-    let quota = synapses.len() as f64 / total as f64;
+    let quota = synapses as f64 / total as f64;
     let mut out = Vec::with_capacity(total);
     let (mut at_neuron, mut at_synapse) = (0usize, 0usize);
     while out.len() < total {
-        let take_synapse = at_synapse < synapses.len()
-            && (at_neuron >= neurons.len()
+        let take_synapse = at_synapse < synapses
+            && (at_neuron >= neurons
                 || (at_synapse as f64 + phase) < quota * (out.len() + 1) as f64);
         if take_synapse {
-            out.push(synapses[at_synapse].clone());
             at_synapse += 1;
         } else {
-            out.push(neurons[at_neuron].clone());
             at_neuron += 1;
         }
+        out.push(take_synapse);
     }
     out
+}
+
+/// The random-control walk: ranked edges in their synapse slots, every other
+/// slot from one explore-key stream (Issue #316).
+///
+/// `neurons` and `rest` are the random hidden order and the unranked synapse
+/// tail. They are merged into one stream sorted by
+/// `(explore_key(seed, visit), visit)`, so the relative order of two unbiased
+/// visits — whatever their kinds — depends only on their own keys: removing an
+/// unrelated neuron or edge never reorders the survivors. `ranked` is the
+/// #308 priority prefix and takes the first `ranked.len()` synapse slots of the
+/// count-based [`interleave_pattern`], exactly where the head of the synapse
+/// list landed before. The result is a permutation of all three inputs.
+fn interleave_by_key(
+    neurons: Vec<String>,
+    ranked: Vec<String>,
+    rest: Vec<String>,
+    seed: u64,
+) -> Vec<String> {
+    let mut unbiased = neurons;
+    let n_neurons = unbiased.len();
+    let n_synapses = ranked.len() + rest.len();
+    unbiased.extend(rest);
+    unbiased.sort_by_cached_key(|visit| (explore_key(seed, visit), visit.clone()));
+    let pattern = interleave_pattern(n_neurons, n_synapses, interleave_phase(seed));
+    let (mut ranked, mut unbiased) = (ranked.into_iter().peekable(), unbiased.into_iter());
+    pattern
+        .into_iter()
+        .filter_map(|synapse_slot| {
+            if synapse_slot && ranked.peek().is_some() {
+                ranked.next()
+            } else {
+                unbiased.next()
+            }
+        })
+        .collect()
 }
 
 /// Whether `uuid` carries an `IDENTITY` squash — an exact-fold opportunity.
@@ -1571,6 +1715,57 @@ mod tests {
     }
 
     #[test]
+    fn defer_visited_keeps_both_groups_in_order_and_is_a_permutation() {
+        let creature = six_hidden();
+        let mut sweep = Sweep::new(&creature, 3);
+        let before = sweep.order.clone();
+        sweep.next = 1;
+        let visited: HashSet<String> = [before[0].clone(), before[2].clone(), before[4].clone()]
+            .into_iter()
+            .collect();
+        let deferred = sweep.defer_visited(&visited);
+        // `before[0]` is already behind `next`, so only two tail entries move.
+        assert_eq!(deferred, 2);
+        let mut expected = vec![before[0].clone()];
+        expected.extend(
+            before[1..]
+                .iter()
+                .filter(|u| !visited.contains(*u))
+                .cloned(),
+        );
+        expected.extend(before[1..].iter().filter(|u| visited.contains(*u)).cloned());
+        assert_eq!(sweep.order, expected);
+        let mut a = sweep.order.clone();
+        let mut b = before;
+        a.sort();
+        b.sort();
+        assert_eq!(a, b, "a permutation, nothing dropped");
+    }
+
+    #[test]
+    fn defer_visited_with_an_empty_set_leaves_the_order_unchanged() {
+        let creature = six_hidden();
+        let mut sweep = Sweep::new(&creature, 3);
+        let before = sweep.order.clone();
+        assert_eq!(sweep.defer_visited(&HashSet::new()), 0);
+        assert_eq!(sweep.order, before);
+    }
+
+    #[test]
+    fn defer_visited_leaves_already_visited_entries_untouched() {
+        let creature = six_hidden();
+        let mut sweep = Sweep::new(&creature, 3);
+        let before = sweep.order.clone();
+        sweep.next = 3;
+        let visited: HashSet<String> = before.iter().cloned().collect();
+        assert_eq!(sweep.defer_visited(&visited), before.len() - 3);
+        assert_eq!(sweep.order, before, "an all-visited tail keeps its order");
+        let visited: HashSet<String> = [before[1].clone()].into_iter().collect();
+        assert_eq!(sweep.defer_visited(&visited), 0);
+        assert_eq!(&sweep.order[..3], &before[..3]);
+    }
+
+    #[test]
     fn prefer_unchecked_is_a_permutation_under_every_ordering_and_quota() {
         let creature = six_hidden();
         let stats = varied_stats(&creature);
@@ -1587,7 +1782,7 @@ mod tests {
         for cfg in every_ordering() {
             let mut sweep = Sweep::with_ordering(&creature, &stats, 3, cfg);
             assert!(!sweep.unchecked_first);
-            sweep.prefer_unchecked(&screened, &oldest);
+            sweep.prefer_unchecked(&screened, &oldest, &HashMap::new());
             assert!(sweep.unchecked_first);
             let mut got = sweep.order.clone();
             got.sort();
@@ -1599,6 +1794,58 @@ mod tests {
         }
     }
 
+    /// Assert `got` is block A reordered by the two-stream alternation (#316).
+    ///
+    /// Checked from literal properties rather than by re-running the blend:
+    /// `got` is a permutation of `strategy_order`, slot 0 is the strategy's
+    /// first visit, the even slots keep strategy order and the odd slots keep
+    /// age order (no `last_seen`, so explore-key order).
+    fn assert_alternates(strategy_order: &[String], got: &[String], seed: u64, what: &str) {
+        let mut a = strategy_order.to_vec();
+        let mut g = got.to_vec();
+        a.sort();
+        g.sort();
+        assert_eq!(a, g, "{what}: block A must stay a permutation");
+        if strategy_order.is_empty() {
+            return;
+        }
+        assert_eq!(
+            got[0], strategy_order[0],
+            "{what}: slot 0 is the priority stream"
+        );
+        let strategy_rank: HashMap<&str, usize> = strategy_order
+            .iter()
+            .enumerate()
+            .map(|(i, v)| (v.as_str(), i))
+            .collect();
+        let mut age = strategy_order.to_vec();
+        age.sort_by_key(|v| (crate::ordering::explore_key(seed, v), v.clone()));
+        let age_rank: HashMap<&str, usize> = age
+            .iter()
+            .enumerate()
+            .map(|(i, v)| (v.as_str(), i))
+            .collect();
+        let even: Vec<usize> = got
+            .iter()
+            .step_by(2)
+            .map(|v| strategy_rank[v.as_str()])
+            .collect();
+        let odd: Vec<usize> = got
+            .iter()
+            .skip(1)
+            .step_by(2)
+            .map(|v| age_rank[v.as_str()])
+            .collect();
+        assert!(
+            even.windows(2).all(|w| w[0] < w[1]),
+            "{what}: even slots must follow strategy order: {even:?}"
+        );
+        assert!(
+            odd.windows(2).all(|w| w[0] < w[1]),
+            "{what}: odd slots must follow age order: {odd:?}"
+        );
+    }
+
     #[test]
     fn unchecked_keep_strategy_order_and_screened_recycle_oldest_first() {
         let creature = six_hidden();
@@ -1608,17 +1855,20 @@ mod tests {
         for cfg in every_ordering() {
             let mut sweep = Sweep::with_ordering(&creature, &stats, 8, cfg);
             let before = sweep.order.clone();
-            sweep.prefer_unchecked(&screened, &oldest);
+            sweep.prefer_unchecked(&screened, &oldest, &HashMap::new());
             let block_a: Vec<String> = before
                 .iter()
                 .filter(|u| !screened.contains(*u))
                 .cloned()
                 .collect();
-            assert_eq!(
+            // Issue #316: block A is no longer the strategy order alone; its
+            // slots alternate the strategy stream and the age stream. The
+            // block membership and the block B order are unchanged.
+            assert_alternates(
+                &block_a,
                 &sweep.order[..block_a.len()],
-                block_a.as_slice(),
-                "block A must keep {} order",
-                cfg.strategy
+                8,
+                &format!("{} block A", cfg.strategy),
             );
             assert_eq!(
                 &sweep.order[block_a.len()..],
@@ -1629,17 +1879,207 @@ mod tests {
     }
 
     #[test]
-    fn an_empty_screen_set_leaves_the_order_unchanged() {
+    fn an_empty_screen_set_keeps_every_visit_and_alternates_the_two_streams() {
         let creature = six_hidden();
         let stats = varied_stats(&creature);
         for cfg in every_ordering() {
             let mut sweep = Sweep::with_ordering(&creature, &stats, 21, cfg);
             let before = sweep.order.clone();
-            sweep.prefer_unchecked(&HashSet::new(), &[]);
+            sweep.prefer_unchecked(&HashSet::new(), &[], &HashMap::new());
+            // Issue #316: a cold cache used to leave the order untouched; it now
+            // interleaves the age stream, so only the permutation is invariant.
+            assert_alternates(
+                &before,
+                &sweep.order,
+                21,
+                &format!("{} quota={}", cfg.strategy, cfg.random_quota),
+            );
+        }
+    }
+
+    /// Issue #316: exploration without unchecked-first needs no screen set and
+    /// keeps every visit, alternating the incoming order with the age order.
+    #[test]
+    fn prefer_exploration_alternates_the_streams_and_keeps_every_visit() {
+        let creature = six_hidden();
+        let stats = varied_stats(&creature);
+        for cfg in every_ordering() {
+            let mut sweep = Sweep::with_ordering(&creature, &stats, 21, cfg);
+            let before = sweep.order.clone();
+            sweep.prefer_exploration(&HashMap::new());
+            assert!(!sweep.unchecked_first, "no screen record is read");
+            assert_alternates(
+                &before,
+                &sweep.order,
+                21,
+                &format!("{} quota={}", cfg.strategy, cfg.random_quota),
+            );
+        }
+        // Visits already made stay where they are.
+        let mut sweep = Sweep::new(&creature, 4);
+        let before = sweep.order.clone();
+        sweep.next = 3;
+        sweep.prefer_exploration(&HashMap::new());
+        assert_eq!(&sweep.order[..3], &before[..3]);
+        assert_alternates(&before[3..], &sweep.order[3..], 4, "unvisited tail");
+    }
+
+    #[test]
+    fn old_epoch_history_orders_the_age_slots_but_never_suppresses_a_visit() {
+        let creature = six_hidden();
+        let stats = varied_stats(&creature);
+        let mut sweep = Sweep::with_ordering(&creature, &stats, 6, OrderingConfig::default());
+        let everything = sweep.order.clone();
+        let n = everything.len();
+        assert!(n >= 9, "{everything:?}");
+        // The strategy stream reaches the front of the walk first, so the three
+        // visits at its far end can only be pulled forward by age.
+        let (x, y, z) = (
+            everything[n - 3].clone(),
+            everything[n - 2].clone(),
+            everything[n - 1].clone(),
+        );
+        // X was last seen long ago, Y recently, Z never; the rest more recently still.
+        let mut last_seen: HashMap<String, u64> = everything[..n - 3]
+            .iter()
+            .map(|v| (v.clone(), 1_000_000))
+            .collect();
+        last_seen.insert(x.clone(), 10);
+        last_seen.insert(y.clone(), 9_000);
+        sweep.prefer_unchecked(&HashSet::new(), &[], &last_seen);
+        // Slot 0 is the priority stream; the age slots are 1, 3, 5.
+        assert_eq!(sweep.order[0], everything[0]);
+        assert_eq!(
+            [&sweep.order[1], &sweep.order[3], &sweep.order[5]],
+            [&z, &x, &y],
+            "age slots must run never-visited, oldest, then recent: {:?}",
+            sweep.order
+        );
+        // Old-epoch history never drops a visit or moves it to block B.
+        let mut got = sweep.order.clone();
+        got.sort();
+        let mut want = everything;
+        want.sort();
+        assert_eq!(got, want);
+    }
+
+    #[test]
+    fn enumeration_order_does_not_change_the_sweep_or_its_identity() {
+        let forward = six_hidden();
+        let mut reversed = forward.clone();
+        reversed.neurons.reverse();
+        reversed.synapses.reverse();
+        let stats = varied_stats(&forward);
+        for cfg in every_ordering() {
+            let a = Sweep::with_ordering(&forward, &stats, 31, cfg);
+            let b = Sweep::with_ordering(&reversed, &stats, 31, cfg);
             assert_eq!(
-                sweep.order, before,
-                "a cold cache must not change {} quota={}",
+                a.order, b.order,
+                "{} quota={}",
                 cfg.strategy, cfg.random_quota
+            );
+            assert_eq!(a.permutation_identity, b.permutation_identity);
+        }
+    }
+
+    /// `order` with every visit not in `keep` dropped, relative order kept.
+    fn survivors(order: &[String], keep: &[String]) -> Vec<String> {
+        order.iter().filter(|v| keep.contains(v)).cloned().collect()
+    }
+
+    /// `creature` without hidden neuron `uuid` and every edge touching it.
+    fn without_neuron(creature: &CreatureExport, uuid: &str) -> CreatureExport {
+        let mut out = creature.clone();
+        out.neurons.retain(|n| n.uuid != uuid);
+        out.synapses
+            .retain(|s| s.from_uuid != uuid && s.to_uuid != uuid);
+        out
+    }
+
+    /// `creature` without the one edge `from → to`.
+    fn without_edge(creature: &CreatureExport, from: &str, to: &str) -> CreatureExport {
+        let mut out = creature.clone();
+        out.synapses
+            .retain(|s| !(s.from_uuid == from && s.to_uuid == to));
+        out
+    }
+
+    /// Issue #316: under the default random ordering, with nothing ranked and no
+    /// history, removing an unrelated neuron or edge never reorders the
+    /// surviving visits of the walk the run uses, across both kinds. Before
+    /// the fix the count-based neuron/synapse interleave moved them.
+    #[test]
+    fn an_unrelated_topology_edit_never_reorders_the_surviving_walk() {
+        let full = six_hidden();
+        let stats = ActivationStats::empty();
+        for seed in 0..40u64 {
+            let before = Sweep::with_ordering(&full, &stats, seed, OrderingConfig::default());
+            for edited in [
+                without_neuron(&full, "h4"),
+                without_edge(&full, "h3", "output-1"),
+                without_edge(&full, "input-0", "h1"),
+            ] {
+                let after = Sweep::with_ordering(&edited, &stats, seed, OrderingConfig::default());
+                assert_eq!(
+                    survivors(&before.order, &after.order),
+                    after.order,
+                    "seed {seed}: the surviving visits kept their relative order"
+                );
+                // With no screen history the unchecked-first layer keeps it too.
+                let mut a = before.clone();
+                let mut b = after.clone();
+                a.prefer_unchecked(&HashSet::new(), &[], &HashMap::new());
+                b.prefer_unchecked(&HashSet::new(), &[], &HashMap::new());
+                assert_eq!(survivors(&a.order, &b.order), b.order, "seed {seed}");
+                assert_eq!(a.order, before.order, "seed {seed}: no history, no reorder");
+            }
+        }
+    }
+
+    /// Issue #316: with ranked edges present, the ranked prefix is priority and
+    /// keeps its own order, and the unbiased visits of both kinds — every
+    /// hidden neuron and unranked edge — still keep theirs after an unrelated
+    /// edit, because they share one explore-key stream.
+    #[test]
+    fn an_unrelated_edit_keeps_the_unbiased_visits_in_key_order_beside_ranked_edges() {
+        let full = six_hidden();
+        let stats = varied_stats(&full);
+        let (ranked, _) = crate::ordering::synapse_order_parts(&full, &stats, 0);
+        assert!(!ranked.is_empty(), "the fixture ranks some edges");
+        for seed in 0..40u64 {
+            let before = Sweep::with_ordering(&full, &stats, seed, OrderingConfig::default());
+            let edited = without_edge(&full, "input-0", "h1");
+            let after = Sweep::with_ordering(&edited, &stats, seed, OrderingConfig::default());
+            let (ranked_after, rest_after) =
+                crate::ordering::synapse_order_parts(&edited, &stats, seed);
+            let is_ranked = |v: &String| ranked_after.contains(v);
+            let unbiased_after: Vec<String> = after
+                .order
+                .iter()
+                .filter(|v| !is_ranked(v))
+                .cloned()
+                .collect();
+            assert_eq!(
+                survivors(&before.order, &unbiased_after),
+                unbiased_after,
+                "seed {seed}: unbiased survivors kept their relative order"
+            );
+            let mut by_key = unbiased_after.clone();
+            by_key.sort_by_cached_key(|v| (explore_key(seed, v), v.clone()));
+            assert_eq!(
+                unbiased_after, by_key,
+                "seed {seed}: one key order, both kinds"
+            );
+            assert!(rest_after.iter().all(|k| unbiased_after.contains(k)));
+            let ranked_in_walk: Vec<String> = after
+                .order
+                .iter()
+                .filter(|v| is_ranked(v))
+                .cloned()
+                .collect();
+            assert_eq!(
+                ranked_in_walk, ranked_after,
+                "seed {seed}: ranked prefix order"
             );
         }
     }
@@ -1657,8 +2097,8 @@ mod tests {
         };
         let mut a = Sweep::with_ordering(&creature, &stats, 17, cfg);
         let mut b = Sweep::with_ordering(&creature, &stats, 17, cfg);
-        a.prefer_unchecked(&screened, &oldest);
-        b.prefer_unchecked(&screened, &oldest);
+        a.prefer_unchecked(&screened, &oldest, &HashMap::new());
+        b.prefer_unchecked(&screened, &oldest, &HashMap::new());
         assert_eq!(a.order, b.order);
         assert_eq!(a.permutation_identity, b.permutation_identity);
     }
@@ -1674,7 +2114,11 @@ mod tests {
         // about the ranking rather than about whichever visit the mix put
         // first (#135).
         neuron_visits_only(&mut sweep);
-        sweep.prefer_unchecked(&uuid_set(&["h0", "h1"]), &uuid_list(&["h1", "h0"]));
+        sweep.prefer_unchecked(
+            &uuid_set(&["h0", "h1"]),
+            &uuid_list(&["h1", "h0"]),
+            &HashMap::new(),
+        );
         assert_ne!(
             sweep.order[0], "h0",
             "the reorder must actually move the tail"
@@ -1696,7 +2140,7 @@ mod tests {
         let all: Vec<&str> = ["h0", "h1", "h2", "h3", "h4", "h5"].into();
         let mut sweep = Sweep::new(&creature, 5);
         neuron_visits_only(&mut sweep);
-        sweep.prefer_unchecked(&uuid_set(&all), &uuid_list(&all));
+        sweep.prefer_unchecked(&uuid_set(&all), &uuid_list(&all), &HashMap::new());
         assert_eq!(
             sweep.order,
             uuid_list(&all),
@@ -1723,7 +2167,7 @@ mod tests {
         assert_eq!(batch.len() + skips.len(), sweep.next);
         let visited: Vec<String> = sweep.order[..sweep.next].to_vec();
         let screened = uuid_set(&visited.iter().map(String::as_str).collect::<Vec<_>>());
-        sweep.prefer_unchecked(&screened, &visited);
+        sweep.prefer_unchecked(&screened, &visited, &HashMap::new());
         assert_eq!(
             sweep.order[..sweep.next],
             visited[..],
@@ -2606,7 +3050,11 @@ mod tests {
         assert_eq!(sweep.order[sweep.next], key);
 
         let before = sweep.order.clone();
-        sweep.prefer_unchecked(&HashSet::from([key.clone()]), std::slice::from_ref(&key));
+        sweep.prefer_unchecked(
+            &HashSet::from([key.clone()]),
+            std::slice::from_ref(&key),
+            &HashMap::new(),
+        );
         assert_eq!(
             sweep.order.last(),
             Some(&key),

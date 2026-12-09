@@ -32,7 +32,7 @@ use crate::scorer::DirectoryScorer;
 use crate::screening::{ProgressiveConfig, screen_progressive};
 use crate::signature::{DiscoveryReport, MergeIndex, discover};
 use crate::stats::{ActivationStats, ensure_activation_stats};
-use crate::sweep::{CandidateKind, SampledWinner, Sweep, SweepCandidate, draw_seed, propose};
+use crate::sweep::{CandidateKind, SampledWinner, Sweep, SweepCandidate, propose};
 use crate::tags::{CreatureMeta, OckhamProgress};
 use crate::{crate_version, log};
 
@@ -925,12 +925,22 @@ fn ockham_loop(
     cancel: &CancelToken,
 ) -> Result<LoopOut, String> {
     let journal_path = config.output_dir.join("experiments.jsonl");
-    let seed = config.seed.unwrap_or_else(draw_seed);
+    // One corpus, one order (Issue #316): with no `--seed` the sweep seed is
+    // derived from the training-corpus identity, so every run over the same
+    // corpus walks the same exploration order and a new corpus scrambles it.
+    let seed = config
+        .seed
+        .unwrap_or_else(|| crate::ordering::exploration_seed(&corpus.identity));
     let ordering = config.ordering_config();
     let started = clock.now();
     let opening_hidden = incumbent.hidden_neurons();
     log::info(&format!(
-        "loop seed={seed}  ordering={}  randomQuota={}  hidden={}  budget={}s  candidates={}",
+        "loop seed={seed} ({})  ordering={}  randomQuota={}  hidden={}  budget={}s  candidates={}",
+        if config.seed.is_some() {
+            "explicit"
+        } else {
+            "derived from the corpus identity"
+        },
         ordering.strategy,
         ordering.random_quota,
         incumbent.hidden_neurons(),
@@ -947,6 +957,10 @@ fn ockham_loop(
     let mut store = None;
     let mut known = Vec::new();
     let mut screens: Vec<Screened> = Vec::new();
+    // Latest screen time of each visit across every corpus epoch (Issue #316).
+    // Scheduling evidence for the age stream only: it is never coverage, so it
+    // cannot suppress a visit. Empty without a store or with unreadable screens.
+    let mut lifetime_last_seen: HashMap<String, u64> = HashMap::new();
     // Complete passes the fleet had already recorded over this epoch when the
     // run opened (Issue #140). A floor for an epoch that predates the markers:
     // a pass that finished before they were filed left nothing to count.
@@ -1000,6 +1014,10 @@ fn ockham_loop(
                             skipped.join(", ")
                         ));
                     }
+                    lifetime_last_seen = crate::learnings::latest_screen_by_uuid(&records)
+                        .into_iter()
+                        .map(|(key, screened)| (key.to_string(), screened.unix_secs))
+                        .collect();
                     let epoch = crate::learnings::current_epoch_screens(records, &corpus.identity);
                     log::info(&format!(
                         "screens: {} of {history} record(s) from {} are current-epoch \
@@ -1134,6 +1152,9 @@ fn ockham_loop(
     // Classified against the store as read, before this run's own records are
     // merged into it at report time (Issue #317).
     let mut progress = crate::coverage::ScreenProgress::new(&screens).with_history(&screen_history);
+    // Every visit this run's sweeps reached, for rebuilds with unchecked-first
+    // off (Issue #316).
+    let mut run_visited: HashSet<String> = HashSet::new();
     // How far each visit got, stage by stage (Issue #162). `progress` counts
     // the visits themselves, so the funnel head is taken from it at the end
     // rather than counted twice here.
@@ -1146,6 +1167,8 @@ fn ockham_loop(
         unchecked_first,
         &screens,
         &prior,
+        &lifetime_last_seen,
+        &HashSet::new(),
     );
     journal::append(
         &journal_path,
@@ -1182,6 +1205,10 @@ fn ockham_loop(
     let mut pass_candidates = 0usize;
     let mut screened_batches = 0u64;
     let mut replay_done = false;
+    // A replay pass is followed by one sweep batch before the next pass, so a
+    // long list of old-corpus ranked-edge hypotheses (each scored alone, one
+    // per pass) cannot spend the whole chunk (Issue #316).
+    let mut replay_waits = false;
     let mut replay_skipped = HashSet::new();
     // A replay accept ends the search, not the run's coverage duty (Issue #91).
     // While this is set the run keeps screening on the budget the accept left
@@ -1278,7 +1305,8 @@ fn ockham_loop(
                 progress.count()
             ));
         }
-        if !replay_done && !reserving && !coverage_tail {
+        if !replay_done && !reserving && !coverage_tail && !replay_waits {
+            replay_waits = true;
             // A confirmed win on a tagged uuid replays like any other (#63):
             // a tag describes where a neuron came from, it does not earn it a
             // place.
@@ -1573,11 +1601,13 @@ fn ockham_loop(
                                         &incumbent,
                                         &activation,
                                         &merges,
-                                        seed.wrapping_add(accepts).wrapping_add(restarts),
+                                        seed,
                                         ordering,
                                         unchecked_first,
                                         &screens,
                                         &prior,
+                                        &lifetime_last_seen,
+                                        &run_visited,
                                         clock,
                                         deadline,
                                         store.is_some(),
@@ -1628,11 +1658,13 @@ fn ockham_loop(
                             &incumbent,
                             &activation,
                             &merges,
-                            seed.wrapping_add(accepts).wrapping_add(restarts),
+                            seed,
                             ordering,
                             unchecked_first,
                             &screens,
                             &prior,
+                            &lifetime_last_seen,
+                            &run_visited,
                             clock,
                             deadline,
                             store.is_some(),
@@ -1690,11 +1722,13 @@ fn ockham_loop(
             sweep = fresh_sweep(
                 &incumbent.creature,
                 &activation,
-                seed.wrapping_add(accepts).wrapping_add(restarts),
+                seed,
                 ordering,
                 unchecked_first,
                 &screens,
                 &prior,
+                &lifetime_last_seen,
+                &run_visited,
             );
             log::info(&format!(
                 "sweep exhausted over {} hidden neuron(s); restart {restarts}, {} newly screened so far",
@@ -1758,6 +1792,7 @@ fn ockham_loop(
             )
         };
         pass_candidates += candidates.len();
+        replay_waits = false;
         // What the sweep reached, whatever came of it (Issue #140). Filing a
         // screen record is not the same as visiting: a revisit files nothing,
         // so counted from the records alone a run re-screening a finished
@@ -1770,6 +1805,7 @@ fn ockham_loop(
             .chain(skips.iter().map(|s| s.uuid.as_str()))
         {
             progress.visit(uuid);
+            run_visited.insert(uuid.to_string());
         }
         // The same walk, split by how far it got (Issue #162): a visit the
         // razor could build nothing from cost no scorer time and is counted
@@ -2243,11 +2279,13 @@ fn ockham_loop(
                         &incumbent,
                         &activation,
                         &merges,
-                        seed.wrapping_add(accepts).wrapping_add(restarts),
+                        seed,
                         ordering,
                         unchecked_first,
                         &screens,
                         &prior,
+                        &lifetime_last_seen,
+                        &run_visited,
                         &mut sweep,
                         &mut pool,
                         &mut pass_candidates,
@@ -2546,6 +2584,8 @@ fn open_coverage_tail(
     unchecked_first: bool,
     screens: &[Screened],
     prior: &PriorHint<'_>,
+    last_seen: &HashMap<String, u64>,
+    run_visited: &HashSet<String>,
     clock: &dyn Clock,
     deadline: Instant,
     has_store: bool,
@@ -2568,6 +2608,8 @@ fn open_coverage_tail(
         unchecked_first,
         screens,
         prior,
+        last_seen,
+        run_visited,
         sweep,
         pool,
         pass_candidates,
@@ -2596,6 +2638,8 @@ fn restart_after_accept(
     unchecked_first: bool,
     screens: &[Screened],
     prior: &PriorHint<'_>,
+    last_seen: &HashMap<String, u64>,
+    run_visited: &HashSet<String>,
     sweep: &mut Sweep,
     pool: &mut Vec<BundleMember>,
     pass_candidates: &mut usize,
@@ -2608,6 +2652,8 @@ fn restart_after_accept(
         unchecked_first,
         screens,
         prior,
+        last_seen,
+        run_visited,
     );
     *pass_candidates = 0;
     *pool = standing_pool(pool, &incumbent.creature, activation, merges);
@@ -2619,6 +2665,14 @@ fn restart_after_accept(
 /// post-accept restart and the exhausted-sweep restart must all order the
 /// permutation the same way, or a restart would silently drop the
 /// coverage-driven selection the run started with.
+///
+/// The seed is passed through unchanged on every restart (Issue #316), so a
+/// restart never reorders the survivors. With unchecked-first on, in-run
+/// coverage still advances because `screens` grows and block B holds what this
+/// run screened; with it off, `defer_visited` moves what this run already
+/// reached (`run_visited`) behind the unvisited ones. `last_seen` is the
+/// lifetime screen time per visit, scheduling evidence for the age stream only.
+#[allow(clippy::too_many_arguments)]
 fn fresh_sweep(
     creature: &CreatureExport,
     activation: &ActivationStats,
@@ -2627,16 +2681,28 @@ fn fresh_sweep(
     unchecked_first: bool,
     screens: &[Screened],
     prior: &PriorHint<'_>,
+    last_seen: &HashMap<String, u64>,
+    run_visited: &HashSet<String>,
 ) -> Sweep {
     // The seeded pool holds every synapse visit (#135) and the run now walks
     // them: a pure edge cut is screened, scored and accepted exactly as a
     // neuron cut is (Issue #138), so nothing is dropped here and
     // `Event::Start` reports no deferral.
     let mut sweep = Sweep::with_ordering(creature, activation, seed, ordering);
-    if unchecked_first {
-        prefer_unchecked(&mut sweep, screens, creature);
-    }
+    // Old-corpus wins go first, so they lead the priority stream that
+    // `prefer_unchecked` alternates with its age stream: they get at most every
+    // other slot of the unchecked block rather than the absolute front, and an
+    // unchecked old win still leads it (Issue #316).
     prefer_prior_corpus(&mut sweep, prior, screens, creature);
+    if unchecked_first {
+        prefer_unchecked(&mut sweep, screens, creature, last_seen);
+    } else {
+        // Without unchecked-first nothing else bounds the priority prefix, so
+        // take turns with corpus-seeded exploration here (Issue #316); then
+        // what this run already reached goes behind the unvisited rest.
+        sweep.prefer_exploration(last_seen);
+        sweep.defer_visited(run_visited);
+    }
     sweep
 }
 
@@ -2673,6 +2739,11 @@ impl PriorHint<'_> {
 }
 
 /// Move old-corpus wins to the front of the sweep's unvisited tail (Issue #88).
+///
+/// Run **before** the unchecked-first reorder (Issue #316): the wins then lead
+/// the priority stream that reorder alternates with its age stream, so they get
+/// at most every other slot of the unchecked block rather than the absolute
+/// front, and cannot starve never-visited or long-unvisited visits.
 ///
 /// A hidden neuron the fleet removed under earlier training data, still on the
 /// incumbent and unchecked under this corpus, is the likeliest thing on the
@@ -2766,8 +2837,15 @@ fn skip_reason_tally(skips: &[crate::sweep::SweepSkip]) -> String {
 ///
 /// Selection only: nothing here removes a neuron from the sweep, so a run that
 /// runs out of never-screened neurons recycles the stalest ones instead of
-/// stopping. With no screen records the order is unchanged.
-fn prefer_unchecked(sweep: &mut Sweep, screens: &[Screened], creature: &CreatureExport) {
+/// stopping. With no screen records the unchecked block still alternates the
+/// strategy order with the age stream (Issue #316); `last_seen` is lifetime
+/// scheduling evidence, never current-epoch coverage.
+fn prefer_unchecked(
+    sweep: &mut Sweep,
+    screens: &[Screened],
+    creature: &CreatureExport,
+    last_seen: &HashMap<String, u64>,
+) {
     let screened = screened_uuids(screens, creature);
     let oldest = oldest_screened_first(screens, creature);
     let deferred = sweep.order[sweep.next..]
@@ -2775,7 +2853,7 @@ fn prefer_unchecked(sweep: &mut Sweep, screens: &[Screened], creature: &Creature
         .filter(|uuid| screened.contains(*uuid))
         .count();
     let unchecked = sweep.remaining() - deferred;
-    sweep.prefer_unchecked(&screened, &oldest);
+    sweep.prefer_unchecked(&screened, &oldest, last_seen);
     log::info(&format!(
         "coverage: {unchecked} unchecked first, {deferred} already screened deferred"
     ));
@@ -4833,13 +4911,18 @@ mod tests {
         let store = screens_store(&learnings_dir, &train);
         seed_screens(&store, &[("h_a", 10), ("h_b", 20)]);
 
-        let cfg = unchecked_first_cfg(
+        let mut cfg = unchecked_first_cfg(
             creature,
             train.clone(),
             tmp.path().join("out"),
             learnings_dir,
             None,
         );
+        // Issue #316: a two-visit batch now takes one strategy slot and one age
+        // slot, so h_c is no longer guaranteed a place in it. A batch that spans
+        // the whole unchecked block (10 visits) keeps the claim: every unchecked
+        // visit, h_c included, is screened before h_a or h_b are revisited.
+        cfg.candidates = 10;
         assert!(cfg.unchecked_first_enabled(), "--learnings-dir turns it on");
         establish_run(&cfg, &ScriptedScorer::ok(0.50, 0.50)).unwrap();
 
@@ -5419,7 +5502,12 @@ mod tests {
         let learnings_dir = tmp.path().join("learnings");
         let store = screens_store(&learnings_dir, &train);
         seed_verdicts(&store, &[("h_a", Outcome::Accepted, None, 10)]);
-        let cfg = coverage_tail_cfg(creature, train, tmp.path().join("out"), learnings_dir, 2, 4);
+        let mut cfg =
+            coverage_tail_cfg(creature, train, tmp.path().join("out"), learnings_dir, 2, 4);
+        // Issue #316: neurons and unranked edges now share one explore-key
+        // stream, and at seed 1 the tail's six visits are all edges; seed 2
+        // reaches both kinds, which is what this test is about.
+        cfg.seed = Some(2);
         let scorer = ScriptedScorer {
             baseline_score: 0.50,
             candidate_score: Some(0.80),
@@ -5451,7 +5539,9 @@ mod tests {
                 .iter()
                 .filter(|v| crate::sweep::parse_synapse_key(v).is_none())
                 .collect::<Vec<_>>(),
-            vec!["h_b", "h_c"],
+            // Issue #316: the tail's batches alternate the strategy and age
+            // streams over one explore-key order of both kinds, at seed 2.
+            vec!["h_b", "h_e"],
             "the tail advances neuron coverage too: {screened:?}"
         );
         assert_eq!(run.newly_screened, 6);
@@ -5688,10 +5778,12 @@ mod tests {
         let store = screens_store(&learnings_dir, &train);
         seed_verdicts(&store, &[("h_a", Outcome::Accepted, None, 10)]);
         seed_screens(&store, &[("h_c", 10), ("h_d", 20), ("h_e", 30)]);
-        // The edge half of the pool is already checked, so h_b is the only
-        // never-screened visit and the ordering question is about neurons.
+        // The edge half of the pool is already checked. Cutting h_a adds one
+        // never-screened bypass edge, `input-0 → output-0`, so block A holds h_b
+        // and that edge, in explore-key order (Issue #316); a two-visit batch
+        // reaches both and no stale neuron.
         seed_synapse_screens(&store, &["h_a", "h_b", "h_c", "h_d", "h_e"], 10);
-        let cfg = coverage_tail_cfg(creature, train, tmp.path().join("out"), learnings_dir, 1, 2);
+        let cfg = coverage_tail_cfg(creature, train, tmp.path().join("out"), learnings_dir, 2, 2);
         let scorer = ScriptedScorer {
             baseline_score: 0.50,
             candidate_score: Some(0.80),
@@ -5703,7 +5795,8 @@ mod tests {
         assert_eq!(
             neurons_screened_this_run(&store, 30),
             vec!["h_b"],
-            "h_b is the only never-screened neuron left, so it goes first"
+            "h_b is the only never-screened neuron left, so it goes first: {:?}",
+            screened_this_run(&store, 30)
         );
     }
 
@@ -5882,7 +5975,7 @@ mod tests {
     }
 
     #[test]
-    fn unchecked_first_off_keeps_the_seeded_permutation() {
+    fn unchecked_first_off_ignores_coverage_but_keeps_bounded_exploration() {
         let tmp = tempfile::tempdir().unwrap();
         let uuids = ["h_a", "h_b", "h_c", "h_d"];
         let (creature, train) = hidden_paths(tmp.path(), &uuids);
@@ -5899,21 +5992,27 @@ mod tests {
         );
         establish_run(&cfg, &ScriptedScorer::ok(0.50, 0.50)).unwrap();
 
-        // The raw seeded walk, edges included (#138): with the flag off the run
-        // must take it from the front, whatever the coverage cache holds.
-        let walked = Sweep::with_ordering(
+        // The seeded walk, edges included (#138), with the bounded exploration
+        // slots of Issue #316 and no coverage partition: with the flag off the
+        // two seeded screens above are not block B, so they get no deferral.
+        // The cache's lifetime times still order the age slots.
+        let mut seeded = Sweep::with_ordering(
             &hidden_creature(&uuids),
             &ActivationStats::empty(),
             1,
             crate::ordering::OrderingConfig::default(),
-        )
-        .order;
+        );
+        seeded.prefer_exploration(&HashMap::from([
+            ("h_a".to_string(), 10),
+            ("h_b".to_string(), 20),
+        ]));
+        let walked = seeded.order;
         let screened = screened_this_run(&store, 20);
         let mut expected: Vec<String> = walked[..screened.len()].to_vec();
         expected.sort();
         assert_eq!(
             screened, expected,
-            "with the flag off the raw seeded permutation must be untouched"
+            "with the flag off the walk is the seeded permutation plus the exploration slots"
         );
         let journal = std::fs::read_to_string(cfg.output_dir.join("experiments.jsonl")).unwrap();
         assert!(journal.contains(r#""unchecked_first":false"#), "{journal}");
@@ -6108,9 +6207,19 @@ mod tests {
         let old = &epochs[&corpus_identity(&train)];
         let new = &epochs[&corpus_identity(&extended)];
         assert_eq!(old.len(), 2, "the previous epoch's records are still there");
-        assert_eq!(
-            old, new,
-            "the neurons the old epoch checked are eligible again: {epochs:?}"
+        // Issue #316: the new epoch walks the same explicit-seed order, so its
+        // first (strategy-stream) visit is one the old epoch checked, which
+        // shows old-epoch records do not suppress it; the second slot now goes
+        // to the age stream, so it is a visit the old epoch never reached.
+        // Before, both visits were exactly the old pair.
+        assert_eq!(new.len(), 2, "{epochs:?}");
+        assert!(
+            old.iter().any(|v| new.contains(v)),
+            "a visit the old epoch checked is eligible again: {epochs:?}"
+        );
+        assert!(
+            new.iter().any(|v| !old.contains(v)),
+            "the age stream reaches a visit the old epoch never checked: {epochs:?}"
         );
 
         // The artefact names the epoch its figures belong to, so `100%` can be
@@ -6293,10 +6402,13 @@ mod tests {
                     neurons: 0,
                     synapses: 0,
                 },
+                // Issue #316: which two visits the first batch reaches moved
+                // with the alternating streams (it was one neuron and one
+                // edge); the total of two prior-epoch revisits is unchanged.
                 prior_epoch_revisits: crate::coverage::VisitCounts {
                     total: 2,
-                    neurons: 1,
-                    synapses: 1,
+                    neurons: 0,
+                    synapses: 2,
                 },
                 current_epoch_revisits: crate::coverage::VisitCounts {
                     total: 0,
@@ -7237,6 +7349,109 @@ mod tests {
         );
     }
 
+    /// With unchecked-first off nothing else separates a rebuilt sweep from the
+    /// walk the run just made, so the visits the run reached go to the back.
+    #[test]
+    fn a_rebuild_without_a_store_does_not_rewalk_what_the_run_reached() {
+        let creature = crate::fixtures::creature(
+            1,
+            1,
+            vec![
+                crate::fixtures::neuron("hidden", "h_a", 0.0, Some("IDENTITY")),
+                crate::fixtures::neuron("hidden", "h_b", 0.0, Some("IDENTITY")),
+                crate::fixtures::neuron("hidden", "h_c", 0.0, Some("IDENTITY")),
+                crate::fixtures::neuron("output", "output-0", 0.0, Some("IDENTITY")),
+            ],
+            vec![
+                crate::fixtures::synapse("input-0", "h_a", 1.0),
+                crate::fixtures::synapse("input-0", "h_b", 1.0),
+                crate::fixtures::synapse("input-0", "h_c", 1.0),
+                crate::fixtures::synapse("h_a", "output-0", 1.0),
+                crate::fixtures::synapse("h_b", "output-0", 1.0),
+                crate::fixtures::synapse("h_c", "output-0", 1.0),
+            ],
+        );
+        let stats = crate::stats::ActivationStats::empty();
+        let build = |visited: &HashSet<String>| {
+            fresh_sweep(
+                &creature,
+                &stats,
+                9,
+                crate::ordering::OrderingConfig::default(),
+                false,
+                &[],
+                &PriorHint::none(),
+                &HashMap::new(),
+                visited,
+            )
+        };
+        let plain = build(&HashSet::new()).order;
+        assert!(plain.len() > 3);
+        let k = 3;
+        let visited: HashSet<String> = plain[..k].iter().cloned().collect();
+        let rebuilt = build(&visited).order;
+        assert_eq!(
+            rebuilt[0], plain[k],
+            "the rebuild starts past what was reached"
+        );
+        assert_eq!(&rebuilt[rebuilt.len() - k..], &plain[..k]);
+        let mut a = rebuilt.clone();
+        let mut b = plain.clone();
+        a.sort();
+        b.sort();
+        assert_eq!(a, b, "nothing is dropped");
+    }
+
+    /// Issue #316: the sweep a run builds, under the default random ordering
+    /// with no history, keeps its surviving visits in the same relative order
+    /// after an unrelated neuron or edge is removed — across both kinds, with
+    /// unchecked-first on or off.
+    #[test]
+    fn fresh_sweep_keeps_the_surviving_order_after_an_unrelated_topology_edit() {
+        let full = hidden_creature(&["h_a", "h_b", "h_c", "h_d", "h_e", "h_f"]);
+        let mut no_neuron = full.clone();
+        no_neuron.neurons.retain(|n| n.uuid != "h_d");
+        no_neuron
+            .synapses
+            .retain(|s| s.from_uuid != "h_d" && s.to_uuid != "h_d");
+        let mut no_edge = full.clone();
+        no_edge
+            .synapses
+            .retain(|s| !(s.from_uuid == "input-0" && s.to_uuid == "h_b"));
+        let stats = crate::stats::ActivationStats::empty();
+        let build = |c: &CreatureExport, seed: u64, unchecked_first: bool| {
+            fresh_sweep(
+                c,
+                &stats,
+                seed,
+                crate::ordering::OrderingConfig::default(),
+                unchecked_first,
+                &[],
+                &PriorHint::none(),
+                &HashMap::new(),
+                &HashSet::new(),
+            )
+            .order
+        };
+        for seed in 0..30u64 {
+            for unchecked_first in [false, true] {
+                let before = build(&full, seed, unchecked_first);
+                for edited in [&no_neuron, &no_edge] {
+                    let after = build(edited, seed, unchecked_first);
+                    let kept: Vec<String> = before
+                        .iter()
+                        .filter(|v| after.contains(v))
+                        .cloned()
+                        .collect();
+                    assert_eq!(
+                        kept, after,
+                        "seed {seed} unchecked_first={unchecked_first}: survivors reordered"
+                    );
+                }
+            }
+        }
+    }
+
     /// Issue #135 puts every synapse in the seeded pool and Issue #138 walks
     /// them: the sweep the run actually builds carries the edge half of the
     /// permutation its identity names, so an edge cut can be proposed at all.
@@ -7278,6 +7493,8 @@ mod tests {
             false,
             &[],
             &PriorHint::none(),
+            &HashMap::new(),
+            &HashSet::new(),
         );
         assert_eq!(
             walked.order, pooled.order,
@@ -7748,7 +7965,9 @@ mod tests {
             output_dir: tmp.join("out"),
             timeout: Duration::from_secs(30),
             max_experiments: Some(2),
-            seed: Some(1),
+            // Chosen so batch two's own pair is not an overlapping node/edge cut
+            // of one neuron, which would leave no second bundle plan (#316).
+            seed: Some(5),
             candidates: 2,
             screen_sample_rate: None,
             ..test_defaults()
@@ -8681,6 +8900,8 @@ mod tests {
             true,
             &screens,
             &PriorHint::none(),
+            &HashMap::new(),
+            &HashSet::new(),
         );
         // Only the neurons carry screen records here, so the never-checked edge
         // visits (#138) lead the walk and the neurons follow, stalest first —
@@ -9783,5 +10004,453 @@ mod tests {
             Measurement::Measured,
         );
         swept.assert_nothing_blocked("identity_creature");
+    }
+
+    // ---- Issue #316: one corpus, one exploration order ---------------------
+
+    /// A second training corpus whose records differ from `hidden_paths`'.
+    fn other_corpus(tmp: &std::path::Path) -> std::path::PathBuf {
+        let train = tmp.join("train-other");
+        std::fs::create_dir(&train).unwrap();
+        write_bin_file(
+            &train.join("0.bin"),
+            &[(vec![5.0f32], vec![5.0f32]), (vec![6.0], vec![6.0])],
+        )
+        .unwrap();
+        train
+    }
+
+    /// `(seed, permutation_identity)` the journal's start record names.
+    fn start_order(out: &std::path::Path) -> (u64, String) {
+        let start = journal_records(out, "start");
+        assert_eq!(start.len(), 1, "{start:?}");
+        (
+            start[0]["seed"].as_u64().expect("start seed"),
+            start[0]["permutation_identity"]
+                .as_str()
+                .expect("start permutation identity")
+                .to_string(),
+        )
+    }
+
+    fn order_cfg(
+        creature: &std::path::Path,
+        train: &std::path::Path,
+        out: std::path::PathBuf,
+        seed: Option<u64>,
+    ) -> OckhamConfig {
+        OckhamConfig {
+            creature: creature.to_path_buf(),
+            training_data: train.to_path_buf(),
+            output_dir: out,
+            timeout: Duration::from_secs(30),
+            max_experiments: Some(1),
+            seed,
+            candidates: 2,
+            ..test_defaults()
+        }
+    }
+
+    fn corpus_identity_of(train: &std::path::Path) -> String {
+        crate::corpus::corpus_info(train, &TrainingDataConfig::new(1, 1))
+            .unwrap()
+            .identity
+    }
+
+    #[test]
+    fn independent_runs_over_one_corpus_walk_the_same_order() {
+        let tmp = tempfile::tempdir().unwrap();
+        let (creature, train) = hidden_paths(tmp.path(), &["h_a", "h_b", "h_c", "h_d", "h_e"]);
+        let a = order_cfg(&creature, &train, tmp.path().join("out-a"), None);
+        let b = order_cfg(&creature, &train, tmp.path().join("out-b"), None);
+        establish_run(&a, &ScriptedScorer::ok(0.50, 0.50)).unwrap();
+        establish_run(&b, &ScriptedScorer::ok(0.50, 0.50)).unwrap();
+        let (seed_a, identity_a) = start_order(&a.output_dir);
+        let (seed_b, identity_b) = start_order(&b.output_dir);
+        assert_eq!(seed_a, seed_b, "no per-run random seed");
+        assert_eq!(identity_a, identity_b);
+        assert_eq!(
+            seed_a,
+            crate::ordering::exploration_seed(&corpus_identity_of(&train)),
+            "the default seed is the corpus-derived one"
+        );
+    }
+
+    #[test]
+    fn a_changed_corpus_scrambles_the_order() {
+        let tmp = tempfile::tempdir().unwrap();
+        let (creature, train) = hidden_paths(tmp.path(), &["h_a", "h_b", "h_c", "h_d", "h_e"]);
+        let other = other_corpus(tmp.path());
+        let a = order_cfg(&creature, &train, tmp.path().join("out-a"), None);
+        let b = order_cfg(&creature, &other, tmp.path().join("out-b"), None);
+        establish_run(&a, &ScriptedScorer::ok(0.50, 0.50)).unwrap();
+        establish_run(&b, &ScriptedScorer::ok(0.50, 0.50)).unwrap();
+        let (seed_a, identity_a) = start_order(&a.output_dir);
+        let (seed_b, identity_b) = start_order(&b.output_dir);
+        assert_ne!(seed_a, seed_b);
+        assert_ne!(identity_a, identity_b);
+    }
+
+    #[test]
+    fn an_explicit_seed_replays_a_recorded_order() {
+        let tmp = tempfile::tempdir().unwrap();
+        let (creature, train) = hidden_paths(tmp.path(), &["h_a", "h_b", "h_c", "h_d", "h_e"]);
+        let derived = order_cfg(&creature, &train, tmp.path().join("out-a"), None);
+        let recorded = establish_run(&derived, &ScriptedScorer::ok(0.50, 0.50)).unwrap();
+        let (seed_a, identity_a) = start_order(&derived.output_dir);
+        assert_eq!(recorded.seed, seed_a);
+
+        let replay = order_cfg(&creature, &train, tmp.path().join("out-b"), Some(seed_a));
+        establish_run(&replay, &ScriptedScorer::ok(0.50, 0.50)).unwrap();
+        assert_eq!(start_order(&replay.output_dir), (seed_a, identity_a));
+
+        let one = order_cfg(&creature, &train, tmp.path().join("out-c"), Some(42));
+        let two = order_cfg(&creature, &train, tmp.path().join("out-d"), Some(42));
+        establish_run(&one, &ScriptedScorer::ok(0.50, 0.50)).unwrap();
+        establish_run(&two, &ScriptedScorer::ok(0.50, 0.50)).unwrap();
+        assert_eq!(start_order(&one.output_dir), start_order(&two.output_dir));
+        assert_eq!(start_order(&one.output_dir).0, 42, "--seed still overrides");
+    }
+
+    #[test]
+    fn old_epoch_coverage_neither_suppresses_nor_counts_as_current() {
+        let tmp = tempfile::tempdir().unwrap();
+        let uuids = ["h_a", "h_b", "h_c", "h_d"];
+        let (creature, train) = hidden_paths(tmp.path(), &uuids);
+        let learnings_dir = tmp.path().join("learnings");
+        let store = screens_store(&learnings_dir, &train);
+        for visit in crate::sweep::present_visits(&hidden_creature(&uuids)) {
+            store
+                .append_screen(&Screened {
+                    blocked_reason: Default::default(),
+                    version: crate::learnings::SCREENS_FORMAT_VERSION,
+                    uuid: visit,
+                    kind: "identity".into(),
+                    outcome: ScreenOutcomeKind::Loser,
+                    unix_secs: 10,
+                    host: "t".into(),
+                    corpus_identity: Some("an-older-corpus".into()),
+                })
+                .unwrap();
+        }
+        let cfg = OckhamConfig {
+            learnings_dir: Some(learnings_dir),
+            learnings_host: Some("t".into()),
+            ..order_cfg(&creature, &train, tmp.path().join("out"), None)
+        };
+        let run = establish_run(&cfg, &losing_scorer()).unwrap();
+        assert_eq!(run.accepts, 0);
+        assert!(
+            run.newly_screened > 0,
+            "old-epoch coverage must not suppress a visit: {}",
+            run.newly_screened
+        );
+        let filed: Vec<Screened> = store
+            .load_screens()
+            .unwrap()
+            .into_iter()
+            .filter(|s| s.unix_secs > 10)
+            .collect();
+        assert!(!filed.is_empty());
+        assert!(
+            filed
+                .iter()
+                .all(|s| s.corpus_identity.as_deref() == Some(store.corpus_identity())),
+            "the run files current-epoch records: {filed:?}"
+        );
+    }
+
+    #[test]
+    fn corrupt_screen_history_is_nonfatal_and_keeps_the_corpus_order() {
+        let tmp = tempfile::tempdir().unwrap();
+        let (creature, train) = hidden_paths(tmp.path(), &["h_a", "h_b", "h_c"]);
+        let learnings_dir = tmp.path().join("learnings");
+        let store = screens_store(&learnings_dir, &train);
+        std::fs::create_dir_all(store.screens_dir()).unwrap();
+        std::fs::write(store.screens_host_path(), "{this is not json\n").unwrap();
+        let cfg = OckhamConfig {
+            learnings_dir: Some(learnings_dir),
+            learnings_host: Some("t".into()),
+            ..order_cfg(&creature, &train, tmp.path().join("out"), None)
+        };
+        establish_run(&cfg, &ScriptedScorer::ok(0.50, 0.50))
+            .expect("unreadable screen history must never stop the run");
+        assert_eq!(
+            start_order(&cfg.output_dir).0,
+            crate::ordering::exploration_seed(&corpus_identity_of(&train)),
+            "with no readable history the order is the corpus-seeded one"
+        );
+    }
+
+    #[test]
+    fn replay_yields_a_sweep_batch_between_ranked_edge_passes() {
+        let tmp = tempfile::tempdir().unwrap();
+        let (creature, train) = ranked_fan_paths(tmp.path());
+        let learnings_dir = tmp.path().join("learnings");
+        let store = screens_store(&learnings_dir, &train);
+        for (i, from) in ["h1", "h2", "h3"].into_iter().enumerate() {
+            store
+                .append(&crate::learnings::Learning {
+                    version: crate::learnings::LEARNINGS_FORMAT_VERSION,
+                    uuid: crate::sweep::synapse_key(from, "d"),
+                    kind: "synapse".into(),
+                    outcome: Outcome::Accepted,
+                    unix_secs: 10 + i as u64,
+                    host: "t".into(),
+                    full_delta: Some(1e-8),
+                    group: None,
+                })
+                .unwrap();
+        }
+        let cfg = OckhamConfig {
+            creature,
+            training_data: train,
+            output_dir: tmp.path().join("out"),
+            timeout: Duration::from_secs(30),
+            max_experiments: Some(8),
+            seed: Some(1),
+            candidates: 2,
+            learnings_dir: Some(learnings_dir),
+            learnings_host: Some("t".into()),
+            ..test_defaults()
+        };
+        establish_run(&cfg, &losing_scorer()).unwrap();
+        let text = std::fs::read_to_string(cfg.output_dir.join("experiments.jsonl")).unwrap();
+        let kinds: Vec<String> = text
+            .lines()
+            .map(|l| {
+                serde_json::from_str::<serde_json::Value>(l).unwrap()["record"]
+                    .as_str()
+                    .unwrap()
+                    .to_string()
+            })
+            .filter(|k| k == "batch" || k == "full")
+            .collect();
+        let second_full = kinds
+            .iter()
+            .enumerate()
+            .filter(|(_, k)| *k == "full")
+            .nth(1)
+            .map(|(i, _)| i)
+            .expect("at least two replay passes ran");
+        assert!(
+            kinds[..second_full].iter().any(|k| k == "batch"),
+            "a sweep batch must run between replay passes: {kinds:?}"
+        );
+    }
+
+    /// Issue #316: a dense ranked-edge prefix and a short budget, with no
+    /// learnings cache and unchecked-first off. Before the exploration slots
+    /// the ranked edges held every synapse slot of the head, so no unranked
+    /// edge was reachable; now a corpus seed reaches some of them.
+    #[test]
+    fn a_short_budget_reaches_past_a_ranked_prefix_without_unchecked_first_or_a_cache() {
+        use crate::fixtures::{creature, neuron, synapse};
+        let mut neurons = Vec::new();
+        let mut synapses = Vec::new();
+        for i in 0..20 {
+            let id = format!("s{i:02}");
+            neurons.push(neuron("hidden", &id, 0.0, Some("TANH")));
+            synapses.push(synapse("input-0", &id, 1.0));
+            synapses.push(synapse(&id, "dest", 0.5));
+        }
+        neurons.push(neuron("hidden", "dest", 0.0, Some("TANH")));
+        synapses.push(synapse("dest", "output-0", 1.0));
+        for i in 0..8 {
+            let id = format!("u{i:02}");
+            neurons.push(neuron("hidden", &id, 0.0, Some("TANH")));
+            synapses.push(synapse("input-0", &id, 1.0));
+            // Inside the band that already lost, so unranked.
+            synapses.push(synapse(&id, "output-0", 2e-6));
+        }
+        neurons.push(neuron("output", "output-0", 0.0, Some("IDENTITY")));
+        let creature = creature(1, 1, neurons, synapses);
+        let mut stats = stats_of(&creature);
+        for (i, n) in stats.neurons.iter_mut().enumerate() {
+            n.min = -(i as f64 + 1.0);
+            n.max = i as f64 + 1.0;
+        }
+        let (ranked, rest) = crate::ordering::synapse_order_parts(&creature, &stats, 0);
+        assert!(ranked.len() >= 20 && !rest.is_empty());
+        const BUDGET: usize = 8;
+        let unranked_in_head = |order: &[String]| {
+            order
+                .iter()
+                .take(BUDGET)
+                .filter(|v| rest.contains(*v))
+                .count()
+        };
+        let mut reached = 0;
+        for seed in 0..16u64 {
+            // A ranking strategy keeps the ranked edges ahead of the unranked
+            // ones in the synapse half, which is the prefix the issue means.
+            let cfg = crate::ordering::OrderingConfig {
+                strategy: crate::ordering::Ordering::LowVariance,
+                ..crate::ordering::OrderingConfig::default()
+            };
+            let raw = Sweep::with_ordering(&creature, &stats, seed, cfg);
+            assert_eq!(
+                unranked_in_head(&raw.order),
+                0,
+                "seed {seed}: before the exploration slots the head is all prefix"
+            );
+            let fresh = fresh_sweep(
+                &creature,
+                &stats,
+                seed,
+                cfg,
+                false,
+                &[],
+                &PriorHint::none(),
+                &HashMap::new(),
+                &HashSet::new(),
+            );
+            let mut sorted = fresh.order.clone();
+            sorted.sort();
+            let mut expected = raw.order.clone();
+            expected.sort();
+            assert_eq!(sorted, expected, "seed {seed}: a permutation");
+            reached += unranked_in_head(&fresh.order);
+        }
+        assert!(
+            reached > 0,
+            "the exploration slots must reach unranked edges within {BUDGET} visits"
+        );
+    }
+
+    /// Issue #316: the walk over a run of short epochs. Each epoch is a new
+    /// corpus (a new seed) and a fresh sweep over the same creature with a
+    /// small visit budget, as the fleet runs it.
+    #[test]
+    fn repeated_short_epochs_advance_both_visit_kinds_and_beat_no_history() {
+        use crate::fixtures::{creature, neuron, synapse};
+        // Twenty sources feed one smooth destination `dest` (fan 20, weight
+        // 0.5): every edge into it ranks (#308). Eight more neurons sit on
+        // fan-1 paths whose edges stay unranked.
+        let mut neurons = Vec::new();
+        let mut synapses = Vec::new();
+        for i in 0..20 {
+            let id = format!("s{i:02}");
+            neurons.push(neuron("hidden", &id, 0.0, Some("TANH")));
+            synapses.push(synapse("input-0", &id, 1.0));
+            synapses.push(synapse(&id, "dest", 0.5));
+        }
+        neurons.push(neuron("hidden", "dest", 0.0, Some("TANH")));
+        synapses.push(synapse("dest", "output-0", 1.0));
+        for i in 0..8 {
+            let id = format!("u{i:02}");
+            neurons.push(neuron("hidden", &id, 0.0, Some("TANH")));
+            synapses.push(synapse("input-0", &id, 1.0));
+            // Inside the band that already lost, so unranked.
+            synapses.push(synapse(&id, "output-0", 2e-6));
+        }
+        neurons.push(neuron("output", "output-0", 0.0, Some("IDENTITY")));
+        let creature = creature(1, 1, neurons, synapses);
+        let mut stats = stats_of(&creature);
+        for (i, n) in stats.neurons.iter_mut().enumerate() {
+            n.min = -(i as f64 + 1.0);
+            n.max = i as f64 + 1.0;
+        }
+        let edges = crate::ordering::RankedEdges::new(&creature, &stats);
+        let is_ranked = |visit: &str| {
+            crate::sweep::parse_synapse_key(visit)
+                .is_some_and(|(from, to)| edges.product(from, to).is_some())
+        };
+        let hidden = |visit: &str| crate::sweep::parse_synapse_key(visit).is_none();
+
+        let wins = ["s03", "s11", "u02"];
+        let prior_records: Vec<HistoricalLearning> = wins
+            .iter()
+            .map(|uuid| HistoricalLearning {
+                corpus_identity: "corpus-old".into(),
+                learning: crate::learnings::Learning {
+                    version: crate::learnings::LEARNINGS_FORMAT_VERSION,
+                    uuid: (*uuid).into(),
+                    kind: "ablation".into(),
+                    outcome: Outcome::Accepted,
+                    unix_secs: 5,
+                    host: "t".into(),
+                    full_delta: Some(0.1),
+                    group: None,
+                },
+            })
+            .collect();
+
+        const EPOCHS: u64 = 6;
+        const BUDGET: usize = 8;
+        let walk = |remember: bool| -> (Vec<usize>, HashSet<String>) {
+            let mut last_seen: HashMap<String, u64> = HashMap::new();
+            let mut union: HashSet<String> = HashSet::new();
+            let mut growth = Vec::new();
+            for e in 0..EPOCHS {
+                let identity = format!("corpus-{e}");
+                let seed = crate::ordering::exploration_seed(&identity);
+                let prior = PriorHint {
+                    enabled: true,
+                    records: &prior_records,
+                    corpus_identity: &identity,
+                    min_improvement: 1e-6,
+                };
+                let sweep = fresh_sweep(
+                    &creature,
+                    &stats,
+                    seed,
+                    crate::ordering::OrderingConfig::default(),
+                    true,
+                    &[],
+                    &prior,
+                    &last_seen,
+                    &HashSet::new(),
+                );
+                assert_eq!(sweep.old_corpus_first, wins.len());
+                let before = union.len();
+                for visit in sweep.order.iter().take(BUDGET) {
+                    last_seen.insert(visit.clone(), e + 1);
+                    union.insert(visit.clone());
+                }
+                growth.push(union.len() - before);
+                if !remember {
+                    last_seen.clear();
+                }
+            }
+            (growth, union)
+        };
+        let (growth, with_history) = walk(true);
+        let (_, without_history) = walk(false);
+
+        let kinds = |set: &HashSet<String>| {
+            let ranked = set.iter().filter(|v| is_ranked(v)).count();
+            let unranked = set.iter().filter(|v| !hidden(v) && !is_ranked(v)).count();
+            let neurons = set.iter().filter(|v| hidden(v)).count();
+            (neurons, ranked, unranked)
+        };
+        eprintln!(
+            "epochs={EPOCHS} budget={BUDGET}: with history unique={} (neurons, ranked, unranked)={:?} growth={growth:?}; \
+             without history unique={} (neurons, ranked, unranked)={:?}",
+            with_history.len(),
+            kinds(&with_history),
+            without_history.len(),
+            kinds(&without_history),
+        );
+        assert!(
+            growth.iter().all(|g| *g > 0),
+            "the union must grow every epoch: {growth:?}"
+        );
+        let (neurons, ranked, unranked) = kinds(&with_history);
+        assert!(
+            with_history
+                .iter()
+                .any(|v| hidden(v) && !wins.contains(&v.as_str())),
+            "neurons beyond the prior wins are reached: {with_history:?}"
+        );
+        assert!(neurons > wins.len());
+        assert!(ranked >= 1, "a ranked synapse is reached");
+        assert!(unranked >= 1, "an unranked synapse is reached");
+        assert!(
+            with_history.len() > without_history.len(),
+            "history must beat none: {} vs {}",
+            with_history.len(),
+            without_history.len()
+        );
     }
 }
