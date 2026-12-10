@@ -9,7 +9,9 @@ deletion has its own visit key, `synapse␟from␟to␟bare`, so it gets its own
 screen record, cached verdict and full-corpus score. A cached verdict for the
 compensated `prune_edge` cut of the same pair no longer retires the pair
 before the bare deletion has been scored. The compensated candidate is
-unchanged and is still offered as its own visit. Closes #309.
+unchanged and is still offered as its own visit. A bundle plan holds at most
+one of the two siblings, so a plan never fails because its first sibling
+already removed the edge. Closes #309.
 
 ## Spec
 
@@ -54,6 +56,15 @@ unchanged and is still offered as its own visit. Closes #309.
   out of its cache reads. If the compensated cut cannot be compensated (an
   unmeasured, non-constant source), the two siblings build the same creature
   and both are scored. This is accepted as a rare cost.
+- `promote::bundle_plans` lets at most one visit per (from, to) pair into a
+  bundle. Both siblings can win in the same batch, or one can win fresh while
+  the other is carried in the pool. Whichever sibling a plan applies first
+  removes the edge, so `apply_bundle` would read the second as already gone
+  and the whole plan would fail to build. The higher-ranked sibling (larger
+  delta, ties broken by key) is kept, and fresh and carried members are
+  treated the same, because every bundle plan is built here. `visit_present`
+  and `apply_bundle` are unchanged. Replay is not affected: `apply_available`
+  already skips a key whose edge has gone.
 
 ### Undiscoverable Facts
 
@@ -79,9 +90,10 @@ flowchart LR
 
 ## Test Plan
 
-- `./quality.sh < /dev/null` was run on head a303827 and passed (exit 0):
-  fmt, clippy `-D warnings`, 876 lib tests plus the integration and doc
-  tests, rustdoc, and the deny and audit checks.
+- `./quality.sh < /dev/null` was run on the working tree with the
+  `bundle_plans` sibling fix (on top of 6bf3111) and passed (exit 0): fmt,
+  clippy `-D warnings`, 877 lib tests plus the integration and doc tests,
+  rustdoc, and the deny and audit checks.
 - New tests:
   - `ockham/src/prune.rs`:
     - `delete_synapse_removes_only_the_one_edge_and_touches_nothing_else`
@@ -97,6 +109,13 @@ flowchart LR
     - `an_eligible_pair_yields_both_visits_and_each_ineligible_shape_only_the_compensated_one`
     - `a_verdict_avoided_for_the_compensated_key_does_not_hide_the_bare_key`
     - `a_ranked_bare_candidate_carries_its_pairs_range_product_and_is_batched_alone`
+    - `bundle_plans_hold_at_most_one_sibling_per_pair_and_every_plan_builds`:
+      bundle plans built from both siblings of one pair plus another edge
+      winner, once with each sibling ranked first. It asserts that every plan
+      keeps only the stronger sibling and that every plan builds through
+      `apply_bundle`. Before the `bundle_plans` fix it failed on head 6bf3111:
+      the all-winners plan held both siblings and failed to build with
+      "bundle: `synapse␟src␟d` already gone after a prior step".
   - `ockham/src/ordering.rs`:
     - `the_bare_key_follows_the_compensated_key_in_the_ranked_prefix`
 - Edited existing tests. Each change follows from the new visits; no

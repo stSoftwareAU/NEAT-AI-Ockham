@@ -25,7 +25,8 @@ use crate::scorer::{DirectoryScorer, ScoreResult, ScorerMode};
 use crate::signature::MergeIndex;
 use crate::stats::ActivationStats;
 use crate::sweep::{
-    CandidateKind, SampledWinner, SweepCandidate, propose, propose_group, visit_present,
+    CandidateKind, SampledWinner, SweepCandidate, parse_synapse_key, propose, propose_group,
+    visit_present,
 };
 
 /// Most bundle plans one cohort may carry (Issue #55).
@@ -258,6 +259,12 @@ pub struct BundlePlans {
 /// Plans shorter than two are skipped, duplicates are de-duplicated on the
 /// joined uuid key, and the order is deterministic for a given member list —
 /// ties in delta are broken by uuid.
+///
+/// At most one edge visit per ordered pair joins (Issue #309): the compensated
+/// cut and the bare deletion of one edge are separate visits that can both
+/// win, fresh or carried, but whichever a plan applies first removes the edge,
+/// so the other would read as already gone and fail the whole plan. The
+/// higher-ranked sibling is kept.
 pub fn bundle_plans(members: &[BundleMember]) -> BundlePlans {
     let mut ranked = members.to_vec();
     ranked.sort_by(|a, b| {
@@ -265,6 +272,11 @@ pub fn bundle_plans(members: &[BundleMember]) -> BundlePlans {
             .partial_cmp(&a.delta)
             .unwrap_or(std::cmp::Ordering::Equal)
             .then_with(|| a.uuid.cmp(&b.uuid))
+    });
+    let mut pairs: HashSet<(String, String)> = HashSet::new();
+    ranked.retain(|m| {
+        parse_synapse_key(&m.uuid)
+            .is_none_or(|(from, to)| pairs.insert((from.to_owned(), to.to_owned())))
     });
     let ids: Vec<String> = ranked.iter().map(|m| m.uuid.clone()).collect();
     let n = ids.len();
