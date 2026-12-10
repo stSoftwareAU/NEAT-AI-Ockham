@@ -354,7 +354,7 @@ flowchart LR
     M --> O["Sweep::order<br/>one permutation of every visit"]
     O -->|neuron visit| N["identity → merge →<br/>ablation → constant"]
     O -->|synapse visit| E["source value → core prune_synapse"]
-    O -->|"bare-deletion visit"| B["delete_synapse<br/>no bias fold"]
+    O -->|"bare-deletion visit"| B["core prune_synapse<br/>no statistic, no bias fold"]
     N --> C["candidate, or a skip with its blocked reason"]
     E --> C
     B --> C
@@ -442,13 +442,15 @@ sampled screen, and because its visit key is just the pair, that loser verdict
 retired the pair without the plain deletion ever being scored. Each **eligible**
 pair therefore has a second visit key, `synapse␟from␟to␟bare`.
 
-Its candidate (`prune::delete_synapse`) removes only that synapse: the target's
-bias is unchanged, no neuron is removed and no cleanup runs. It still passes
-`validate_creature`, and its `PruneDetail` names the target under `uncompensated`
-with the reason `bare-deletion` and the transform as approximate. This is the
-one edit Ockham makes itself rather than through core, which has no
-uncompensated request (its `prune_synapse` still folds a constant source's value
-with no statistics).
+Its candidate (`prune::prune_edge_uncompensated`) is built by core: the request
+to `prune_synapse` carries no statistic, so core takes its `no-statistics`
+branch, leaves the target's bias unchanged, and still runs its cleanup fixed
+point. It then passes `validate_creature`, and its `PruneDetail` names the
+target under `uncompensated` with the reason `no-statistics` and the transform
+as approximate. Ockham keeps no rewrite of its own for it. Core has no
+dedicated uncompensated request, and a `constant` source is folded by core even
+with no statistics, so a constant source is left to the compensated visit, which
+is already exact for it; a result in which core did fold is refused.
 
 A pair is eligible (`ordering::EdgeShape::bare_deletable`) when
 
@@ -459,7 +461,9 @@ A pair is eligible (`ordering::EdgeShape::bare_deletable`) when
   another discontinuous squash);
 - the destination has at least three incoming synapses, so its fan stays at two
   or more and the last inward synapse is never deleted; and
-- the source has at least two outgoing synapses, so the source neuron stays.
+- the source is an input neuron (never removed, whatever its fan-out) or a
+  hidden neuron with at least two outgoing synapses, so the cut does not strand
+  it and have cleanup remove it. A constant source is not eligible.
 
 The compensated visit is unchanged and stays its own candidate. The two are
 screened, scored and accepted separately: each key has its own screen record and

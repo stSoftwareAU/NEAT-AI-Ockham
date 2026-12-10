@@ -3,9 +3,10 @@
 ## Summary
 
 The sweep now offers a second candidate for each eligible single-synapse pair:
-a **bare deletion** that removes the synapse and changes nothing else. Every
-bias stays as it was, no neuron is removed and no cleanup runs. The bare
-deletion has its own visit key, `synapse␟from␟to␟bare`, so it gets its own
+a **bare deletion** that removes the synapse with no bias compensation. Every
+bias stays as it was and no neuron is removed. Core builds it, through
+`prune_synapse` with no statistic, so core's own cleanup fixed point and
+Ockham's validation guard still run. The bare deletion has its own visit key, `synapse␟from␟to␟bare`, so it gets its own
 screen record, cached verdict and full-corpus score. A cached verdict for the
 compensated `prune_edge` cut of the same pair no longer retires the pair
 before the bare deletion has been scored. The compensated candidate is
@@ -32,11 +33,15 @@ already removed the edge. Closes #309.
   smooth squash (the #308 `has_smooth_squash` rule, which excludes aggregates
   such as MINIMUM, MAXIMUM and IF, and STEP, BIPOLAR and the other
   discontinuous squashes). The destination needs at least three inward
-  synapses, so the last inward synapse is never deleted. The source needs at
-  least two outgoing synapses. That last condition is an assumption: deleting
-  a hidden source's only outgoing edge fails validation, and "do not remove the
-  neuron" rules out the cleanup that would fix it. Inputs and constants are
-  held to the same rule.
+  synapses, so the last inward synapse is never deleted. The source depends on
+  its kind. An **input** neuron is always eligible, whatever its fan-out: it is
+  never removed and validation asks nothing of its outgoing edges, so an
+  input's only outgoing edge into a smooth fan-3 target is covered. A
+  **hidden** source needs at least two outgoing synapses, because deleting its
+  only outgoing edge fails validation and "do not remove the neuron" rules out
+  the cleanup that would fix it. A **constant** source is not eligible, because
+  core folds a fixed source's value even with no statistics, so the compensated
+  cut is already the exact one.
 - `RankedEdges::product` keeps exactly the #308 rule and now reads the
   structural part from `EdgeShape`. A bare key shares its pair's product, so a
   ranked bare deletion uses the existing ranked path: the lenient ranked
@@ -44,12 +49,16 @@ already removed the edge. Closes #309.
   full-corpus score. An unranked bare deletion keeps the ordinary threshold and
   the `--min-improvement` floor. Each sibling is judged only against the
   creature it was cut from.
-- `prune::delete_synapse` is the one edit Ockham makes itself instead of
-  asking core, and `docs/pruning-ownership.md` records the exception. Core's
-  `prune_synapse` folds a constant source's value even when given no
-  statistics, so passing `None` does not give a bare deletion. The result still
-  passes through `validate_creature`. It reports the target under
-  `uncompensated` with reason `bare-deletion`.
+- `prune::prune_edge_uncompensated` builds the bare candidate through core:
+  it calls `prune_edge(.., None, None)`, so neat-core takes its `NoStatistics`
+  branch (no bias fold, no correlated share) and still runs `cleanup_creature_with`.
+  Ockham keeps no rewrite of its own, and `docs/pruning-ownership.md` records
+  the capability as core's, with no exception. The candidate reports the target
+  under `uncompensated` with core's reason `no-statistics`, and `dropped_mean`
+  is `None`. If core did fold (a fixed source) the helper refuses the result
+  rather than passing it off as a bare deletion; eligibility keeps constants
+  out in the first place. A dedicated uncompensated core request for a constant
+  source is a matter for NEAT-AI-core, not for this PR.
 - `parse_synapse_key` returns the endpoints for both key forms, so cascade
   estimates, replay, bundles, throughput and `assumed_kind` treat a bare key as
   the same edge. An older binary parses a bare key as no edge and filters it
@@ -71,8 +80,11 @@ already removed the edge. Closes #309.
 - Intent revalidation: clear — reviewed Develop@7409b71642c6 — since
   2026-12-05T23:37:31Z (issue opened) — 0 overlapping, 0 cited by an owner,
   0 delivered by this issue. Classification: **actionable**.
-- neat-core v0.31.11 has no uncompensated synapse request. I confirmed this
-  by reading `prune_synapse.rs` in the pinned checkout.
+- neat-core v0.31.11 has no dedicated uncompensated synapse request, but
+  `prune_synapse` with no statistic is one for every non-fixed source: it
+  leaves the bias alone and names the target `no-statistics`. For a fixed
+  source (a constant) it folds the value anyway. I confirmed both by reading
+  `prune_synapse.rs` in the pinned checkout.
 
 ## Evidence
 
@@ -83,29 +95,37 @@ flowchart LR
     P["eligible pair (EdgeShape::bare_deletable)"] --> K1["synapse␟from␟to"]
     P --> K2["synapse␟from␟to␟bare"]
     K1 --> C["prune_edge: core folds the mean into the bias"]
-    K2 --> D["delete_synapse: edge alone, bias untouched"]
+    K2 --> D["prune_edge_uncompensated: core, no statistic, bias untouched"]
     C --> S1["own screen record, verdict and full score"]
     D --> S2["own screen record, verdict and full score"]
 ```
 
 ## Test Plan
 
-- `./quality.sh < /dev/null` was run on the working tree with the
-  `bundle_plans` sibling fix (on top of 6bf3111) and passed (exit 0): fmt,
-  clippy `-D warnings`, 877 lib tests plus the integration and doc tests,
-  rustdoc, and the deny and audit checks.
+- On the working tree (on top of c27c6d1) these passed: `cargo fmt --all --check`,
+  `cargo clippy --workspace --all-targets --all-features -- -D warnings`,
+  `cargo test --workspace --all-features` (879 lib tests plus the integration
+  and doc tests) and `markdownlint-cli2`. The deny and audit checks of
+  `quality.sh` and its shell checks were not re-run here; CI runs them on the
+  pushed head.
 - New tests:
   - `ockham/src/prune.rs`:
-    - `delete_synapse_removes_only_the_one_edge_and_touches_nothing_else`
-    - `delete_synapse_differs_from_the_compensated_prune_which_moves_the_bias`
-    - `delete_synapse_without_a_source_value_reports_no_dropped_mean`
-    - `delete_synapse_refuses_an_absent_pair`
+    - `uncompensated_cut_removes_only_the_one_edge_and_touches_no_bias`
+    - `uncompensated_cut_differs_from_the_compensated_prune_which_moves_the_bias`
+    - `uncompensated_cut_keeps_an_input_whose_only_edge_it_removes`
+    - `uncompensated_cut_refuses_a_constant_source_core_folds_anyway`
+    - `uncompensated_cut_refuses_an_absent_pair`
   - `ockham/src/sweep.rs`:
     - `a_bare_deletion_key_round_trips_and_is_told_apart`
     - `proposing_the_bare_key_keeps_the_bias_while_the_compensated_key_moves_it`
     - `a_bare_key_on_an_ineligible_pair_is_blocked` (STEP, BIPOLAR, MINIMUM,
-      MAXIMUM, a typed IF-role edge, fan-in 2, and a source with one outgoing
-      edge)
+      MAXIMUM, a typed IF-role edge, fan-in 2, and a hidden source with one
+      outgoing edge)
+    - `an_inputs_only_outgoing_edge_gets_a_bare_visit_and_a_constants_does_not`:
+      an input whose only outgoing edge feeds a fan-3 smooth target has a bare
+      visit in `edge_visits`, `present_visits` and `visit_present`, proposing it
+      builds a creature with every bias unchanged and the input kept, and a
+      constant source gets only the compensated visit.
     - `an_eligible_pair_yields_both_visits_and_each_ineligible_shape_only_the_compensated_one`
     - `a_verdict_avoided_for_the_compensated_key_does_not_hide_the_bare_key`
     - `a_ranked_bare_candidate_carries_its_pairs_range_product_and_is_batched_alone`
@@ -136,10 +156,17 @@ flowchart LR
     batch size is now 3 instead of 2. The bypass edge now brings two
     never-screened visits. The assertion that the unchecked neuron is screened
     before any stale one is unchanged.
+  - `run::tests::a_search_accept_reports_one_snapshot_in_the_subject_and_the_description`:
+    the expected final snapshot is now 7 of 10 visits (70.0%) instead of 5 of 5
+    (100.0%). Each of the five inputs has one outgoing edge, which is now
+    eligible for a bare deletion, so the snapshot has five more visits. The base
+    behaviour that no longer holds is that those edges have a single visit. What
+    remains is that the subject and the description render one final snapshot,
+    asserted in the same test along with the JSON's agreement with the text.
 - Not observed: the executor did not report the new tests failing on the
   unfixed code. Most of them call functions that did not exist before this
-  change (`delete_synapse`, `bare_deletion_key`, `edge_visits`), so they could
-  not compile on the base.
+  change (`prune_edge_uncompensated`, `bare_deletion_key`, `edge_visits`), so
+  they could not compile on the base.
 
 ## Not done
 

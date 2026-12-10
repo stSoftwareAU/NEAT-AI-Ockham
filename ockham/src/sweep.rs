@@ -39,8 +39,8 @@ use crate::ordering::{
     synapse_order_parts,
 };
 use crate::prune::{
-    GroupMember, PruneDetail, PrunedCandidate, delete_synapse, prune_edge, prune_hidden_group,
-    prune_hidden_neuron, removed_weight,
+    GroupMember, PruneDetail, PrunedCandidate, prune_edge, prune_edge_uncompensated,
+    prune_hidden_group, prune_hidden_neuron, removed_weight,
 };
 use crate::scorer::{DirectoryScorer, ScorerMode};
 use crate::signature::MergeIndex;
@@ -1064,13 +1064,13 @@ fn propose_synapse(
 
 /// The candidate that deletes the edge `from_uuid`→`to_uuid` and nothing else (#309).
 ///
-/// No bias change and no neuron removed. Blocked unless
-/// [`EdgeShape::bare_deletable`] holds, so the typed, discontinuous, aggregate,
-/// last-inward-synapse and last-outgoing-synapse shapes stay on the paths they
-/// already have.
+/// Built by core with no statistic ([`prune_edge_uncompensated`]): no bias
+/// change, and core's own cleanup and Ockham's validation guard still run.
+/// Blocked unless [`EdgeShape::bare_deletable`] holds, so the typed,
+/// discontinuous, aggregate, last-inward-synapse and stranded-source shapes stay
+/// on the paths they already have.
 fn propose_bare_synapse(
     incumbent: &CreatureExport,
-    stats: &ActivationStats,
     from_uuid: &str,
     to_uuid: &str,
 ) -> Result<Proposed, Blocked> {
@@ -1080,8 +1080,7 @@ fn propose_bare_synapse(
             format!("{from_uuid} -> {to_uuid} is not a bare-deletable edge"),
         ));
     }
-    let source = source_value(incumbent, stats, from_uuid).map(|s| s.value);
-    match delete_synapse(incumbent, from_uuid, to_uuid, source) {
+    match prune_edge_uncompensated(incumbent, from_uuid, to_uuid) {
         Ok(built) => Ok(Proposed {
             from_uuid: Some(from_uuid.to_string()),
             to_uuid: Some(to_uuid.to_string()),
@@ -1109,7 +1108,7 @@ pub(crate) fn propose(
         && !incumbent.neurons.iter().any(|n| n.uuid == uuid)
     {
         if is_bare_deletion_key(uuid) {
-            return propose_bare_synapse(incumbent, stats, from_uuid, to_uuid);
+            return propose_bare_synapse(incumbent, from_uuid, to_uuid);
         }
         return propose_synapse(incumbent, stats, from_uuid, to_uuid);
     }
@@ -3727,6 +3726,47 @@ mod tests {
         assert_eq!(second[0].uuid, comp);
         assert_eq!(second[0].range_product, Some(0.5));
     }
+    /// An input is never removed and validation asks nothing of its outgoing
+    /// edges, so an input whose only outgoing edge feeds a smooth fan-3 target
+    /// still gets the bare visit (Issue #309). A constant source does not: core
+    /// folds its fixed value even with no statistics.
+    #[test]
+    fn an_inputs_only_outgoing_edge_gets_a_bare_visit_and_a_constants_does_not() {
+        let (mut creature, _) = bare_creature("TANH", true);
+        creature.input = 2;
+        creature.synapses.push(synapse("input-1", "d", 0.7));
+        let stats = stats_with_inputs(&creature);
+        let bare = bare_deletion_key("input-1", "d");
+        assert!(edge_visits(&creature).contains(&bare));
+        assert!(present_visits(&creature).contains(&bare));
+        assert!(visit_present(&creature, &bare));
+
+        let built = propose(&creature, &stats, MergeIndex::empty(), &bare).unwrap();
+        assert_eq!(built.kind, CandidateKind::Synapse);
+        assert_eq!(built.creature.input, 2, "the input stays");
+        assert_eq!(built.creature.synapses.len(), creature.synapses.len() - 1);
+        assert!(
+            !built
+                .creature
+                .synapses
+                .iter()
+                .any(|s| s.from_uuid == "input-1")
+        );
+        for n in &creature.neurons {
+            assert_eq!(bias_in(&built.creature, &n.uuid), n.bias, "{}", n.uuid);
+        }
+
+        let (mut with_constant, _) = bare_creature("TANH", true);
+        with_constant
+            .neurons
+            .insert(0, neuron("constant", "c0", 1.0, None));
+        with_constant.synapses.push(synapse("c0", "d", 0.6));
+        with_constant.synapses.push(synapse("c0", "output-0", 0.1));
+        let constant_bare = bare_deletion_key("c0", "d");
+        assert!(!edge_visits(&with_constant).contains(&constant_bare));
+        assert!(edge_visits(&with_constant).contains(&synapse_key("c0", "d")));
+    }
+
     /// Both siblings of one pair can win in the same batch, or one can win
     /// fresh while the other is carried. Neither case may put both in one
     /// bundle plan: whichever is applied first removes the edge, so the second

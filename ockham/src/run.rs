@@ -5711,9 +5711,12 @@ mod tests {
         // rebuild — and the experiment cap stops the run while the creature
         // still carries visits, so they are a real snapshot rather than the
         // empty creature an unbounded scripted winner grinds down to (#182).
+        // The snapshot's ten visits are five edges plus a bare deletion for
+        // each: every input's only outgoing edge is eligible (#309), and seven
+        // of the ten had been screened when the experiment cap stopped the run.
         assert_eq!(
             description_sweep(&text),
-            (5, 5, "100.0".to_string()),
+            (7, 10, "70.0".to_string()),
             "the figures are the final snapshot's, not the accept's: {text}"
         );
         assert!(

@@ -875,7 +875,7 @@ fn constant_value(neuron: &NeuronExport) -> Option<f64> {
 ///
 /// The round trip through [`input_uuid`] is what rejects a label that merely
 /// parses — `input-007` is not the wire `compile_creature` would resolve.
-fn is_input_uuid(creature: &CreatureExport, uuid: &str) -> bool {
+pub(crate) fn is_input_uuid(creature: &CreatureExport, uuid: &str) -> bool {
     uuid.strip_prefix("input-")
         .and_then(|index| index.parse::<usize>().ok())
         .is_some_and(|index| index < creature.input && input_uuid(index) == uuid)

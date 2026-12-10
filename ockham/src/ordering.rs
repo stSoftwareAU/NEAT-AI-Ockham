@@ -442,6 +442,7 @@ pub struct EdgeShape<'a> {
     /// Outgoing synapse count per source.
     fan_out: HashMap<&'a str, usize>,
     neurons: HashMap<&'a str, &'a NeuronExport>,
+    creature: &'a CreatureExport,
 }
 
 impl<'a> EdgeShape<'a> {
@@ -468,6 +469,7 @@ impl<'a> EdgeShape<'a> {
             fan_in,
             fan_out,
             neurons,
+            creature,
         }
     }
 
@@ -496,14 +498,28 @@ impl<'a> EdgeShape<'a> {
         Some(edge)
     }
 
-    /// `true` when deleting only the synapse on `(from, to)` is a valid edit
-    /// that touches nothing else (Issue #309).
+    /// `true` when cutting only the synapse on `(from, to)` with no bias
+    /// compensation is a valid edit that removes no neuron (Issue #309).
     ///
-    /// The pair must satisfy the shared shape rule, and the source must carry at
-    /// least two outgoing synapses so the deletion cannot strand it and remove a
-    /// neuron. Inputs and constants are held to the same rule for simplicity.
+    /// The pair must satisfy the shared shape rule, and the source must not be
+    /// one the cut would strand or core would fold regardless:
+    ///
+    /// - an **input** is never removed and validation asks nothing of its
+    ///   outgoing edges, so it is eligible whatever its fan-out;
+    /// - a **hidden** source needs at least two outgoing synapses, since losing
+    ///   its last would leave it dead and cleanup would remove the neuron;
+    /// - a **constant** (or any source whose neuron is not listed) is left out:
+    ///   core folds a fixed source's value even with no statistics, so its
+    ///   compensated cut is already the exact one.
     pub fn bare_deletable(&self, from: &str, to: &str) -> bool {
-        self.single_untyped(from, to).is_some() && self.fan_out.get(from).copied().unwrap_or(0) >= 2
+        if self.single_untyped(from, to).is_none() {
+            return false;
+        }
+        match self.neurons.get(from).map(|n| n.neuron_type.as_str()) {
+            None => crate::stats::is_input_uuid(self.creature, from),
+            Some("hidden") => self.fan_out.get(from).copied().unwrap_or(0) >= 2,
+            Some(_) => false,
+        }
     }
 }
 
