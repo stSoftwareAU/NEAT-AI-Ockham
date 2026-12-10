@@ -38,6 +38,97 @@ fn write_training(dir: &Path, n: usize) {
     write_bin_file(&dir.join("0.bin"), &recs).unwrap();
 }
 
+/// Fake scorer that appends its argument list to `args.log` beside it, then
+/// prints a baseline-only result.
+fn logging_scorer(dir: &Path) -> PathBuf {
+    let path = dir.join("logging_scorer");
+    let script = format!(
+        "#!/bin/sh\nprintf '%s\\n' \"$*\" >> '{}'\ncat <<'EOF'\n{}\nEOF\n",
+        dir.join("args.log").display(),
+        r#"{"baseline":{"score":0.91,"error":0.09,"complexityPenalty":1e-8,"recordCount":4,"costName":"MSE","timeTaken":0.01}}"#
+    );
+    std::fs::write(&path, script).unwrap();
+    let mut perms = std::fs::metadata(&path).unwrap().permissions();
+    perms.set_mode(0o755);
+    std::fs::set_permissions(&path, perms).unwrap();
+    path
+}
+
+/// Issue #310: the documented cohort opt-in is `--scorer-arg=--cohort`. clap
+/// reads a bare `--scorer-arg --cohort` as an unknown Ockham flag, so the
+/// documentation must (and does) use the `=` form, and the scorer must receive
+/// the flag verbatim.
+#[test]
+fn the_documented_cohort_opt_in_reaches_the_scorer() {
+    let tmp = tempfile::tempdir().unwrap();
+    let creature = tmp.path().join("creature.json");
+    std::fs::write(&creature, identity_creature_json(1, 1)).unwrap();
+    let train = tmp.path().join("train");
+    std::fs::create_dir(&train).unwrap();
+    write_training(&train, 4);
+    let scorer = logging_scorer(tmp.path());
+
+    let out = bin()
+        .arg(&creature)
+        .arg(&train)
+        .arg("--output-dir")
+        .arg(tmp.path().join("out"))
+        .arg("--scorer")
+        .arg(&scorer)
+        .arg("--scorer-arg=--cohort")
+        .output()
+        .unwrap();
+    assert!(out.status.success(), "{}", stderr(&out));
+    let log = std::fs::read_to_string(tmp.path().join("args.log")).unwrap();
+    assert!(!log.is_empty(), "the scorer was never called");
+    let carries = |line: &str| line.split_whitespace().any(|a| a == "--cohort");
+    // The exact-cleanup pre-pass scores single creatures that may be published,
+    // so its calls are ordinary (Issue #310); cohort mode reaches the rest.
+    let first = log.lines().next().unwrap();
+    assert!(!carries(first), "the opening baseline is ordinary: {first}");
+    assert!(
+        log.lines().skip(1).any(carries),
+        "--cohort never reached a cohort-mode call: {log}"
+    );
+    for line in log.lines().skip(1) {
+        assert!(carries(line), "later calls carry --cohort: {line}");
+    }
+    // The baseline record names the scorer that produced it: the pre-pass's
+    // ordinary call, so its scorerArgs must omit the flag (Issue #310).
+    let baseline = std::fs::read_to_string(tmp.path().join("out/workspace/baseline.json"))
+        .expect("the run records its authoritative baseline");
+    let record: neat_ai_ockham::AuthoritativeBaseline = serde_json::from_str(&baseline).unwrap();
+    assert!(
+        !record.scorer_args.iter().any(|a| a == "--cohort"),
+        "the baseline record names the scorer that produced it: {baseline}"
+    );
+}
+
+/// The bare form is a usage error, which is why no document may show it.
+#[test]
+fn a_bare_scorer_arg_cohort_is_a_usage_error() {
+    let tmp = tempfile::tempdir().unwrap();
+    let creature = tmp.path().join("creature.json");
+    std::fs::write(&creature, identity_creature_json(1, 1)).unwrap();
+    let train = tmp.path().join("train");
+    std::fs::create_dir(&train).unwrap();
+    write_training(&train, 4);
+    let scorer = logging_scorer(tmp.path());
+
+    let out = bin()
+        .arg(&creature)
+        .arg(&train)
+        .arg("--scorer")
+        .arg(&scorer)
+        .arg("--scorer-arg")
+        .arg("--cohort")
+        .output()
+        .unwrap();
+    assert!(!out.status.success());
+    assert!(stderr(&out).contains("--cohort"), "{}", stderr(&out));
+    assert!(!tmp.path().join("args.log").exists());
+}
+
 #[test]
 fn help_and_version_succeed() {
     let help = bin().arg("--help").output().unwrap();

@@ -92,3 +92,82 @@ fn real_scorer_scores_the_incumbent_baseline() {
         baseline.score
     );
 }
+
+#[test]
+fn real_scorer_cohort_mode_reports_its_note_and_keeps_the_scores() {
+    use neat_ai_ockham::fixtures::hidden_identity_creature;
+    use neat_ai_ockham::scorer::CohortNote;
+
+    let Some(bin) = scorer_binary() else {
+        eprintln!("skipping: no rust_scorer binary (set NEAT_SCORER_BIN)");
+        return;
+    };
+    let tmp = tempfile::tempdir().unwrap();
+    let train = tmp.path().join("train");
+    std::fs::create_dir(&train).unwrap();
+    let recs: Vec<(Vec<f32>, Vec<f32>)> = (0..64)
+        .map(|i| (vec![i as f32 / 64.0], vec![i as f32 / 64.0]))
+        .collect();
+    write_bin_file(&train.join("0.bin"), &recs).unwrap();
+    let dir = tmp.path().join("creatures");
+    std::fs::create_dir(&dir).unwrap();
+    std::fs::write(dir.join("baseline.json"), identity_creature_json(1, 1)).unwrap();
+    std::fs::write(
+        dir.join("c000.json"),
+        neat_core::creature_to_json(&hidden_identity_creature(0.1, 0.9)).unwrap(),
+    )
+    .unwrap();
+
+    let scorer = |args: &[&str]| ExternalScorer {
+        binary: bin.clone(),
+        extra_args: args.iter().map(|s| s.to_string()).collect(),
+    };
+    let run = |args: &[&str]| {
+        scorer(args)
+            .score_directory_reporting(&dir, &train, ScorerMode::Full)
+            .unwrap()
+    };
+
+    // Hosted: the note is reported and the scores match the ordinary path.
+    let ordinary = run(&["--gpu", "off"]);
+    assert_eq!(ordinary.cohort, None);
+    let hosted = run(&["--gpu", "off", "--cohort"]);
+    match &hosted.cohort {
+        Some(CohortNote::Hosted { detail }) => {
+            eprintln!("observed hosted detail: {detail}");
+            assert!(detail.starts_with("2 creatures: "), "detail: {detail}");
+        }
+        other => panic!("expected a hosted note, got {other:?}"),
+    }
+    assert!(ordinary.results.keys().eq(hosted.results.keys()));
+    for (stem, want) in &ordinary.results {
+        let got = &hosted.results[stem];
+        assert!(
+            (got.score - want.score).abs() < 1e-9,
+            "{stem} score {} vs {}",
+            got.score,
+            want.score
+        );
+        assert!(
+            (got.error - want.error).abs() < 1e-9,
+            "{stem} error {} vs {}",
+            got.error,
+            want.error
+        );
+    }
+
+    // Fallback: MAE cannot be hosted, so the scorer reports why and scores as usual.
+    let ordinary_mae = run(&["--gpu", "off", "--cost", "MAE"]);
+    let fallback = run(&["--gpu", "off", "--cost", "MAE", "--cohort"]);
+    match &fallback.cohort {
+        Some(CohortNote::Fallback { reason }) => {
+            eprintln!("observed fallback reason: {reason}");
+            assert!(reason.contains("MAE"), "reason: {reason}");
+        }
+        other => panic!("expected a fallback note, got {other:?}"),
+    }
+    assert!(ordinary_mae.results.keys().eq(fallback.results.keys()));
+    for (stem, want) in &ordinary_mae.results {
+        assert_eq!(fallback.results[stem].score, want.score, "{stem}");
+    }
+}
