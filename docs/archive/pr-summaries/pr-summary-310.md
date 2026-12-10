@@ -62,7 +62,7 @@ flowchart LR
 
 - Added `ockham/tests/real_scorer.rs::real_scorer_cohort_mode_reports_its_note_and_keeps_the_scores`. Against the real binary it checks:
   - an ordinary run carries no note;
-  - `--cohort` yields a `Hosted` note starting `2 creatures: ` with scores and errors within 1e-9 of the ordinary run;
+  - `--cohort` yields a `Hosted` note starting with the text "2 creatures:", with scores and errors within 1e-9 of the ordinary run;
   - `--cost MAE --cohort` yields a `Fallback` whose reason names `MAE`, with scores identical to `--cost MAE` alone.
 
   It passed with `NEAT_SCORER_BIN` pointing at the locally built scorer. CI builds no scorer, so there it skips, like the file's existing test.
