@@ -456,6 +456,32 @@ pub const MAX_CONFIRMED_POOL: usize = 64;
 /// Weight of the newest cohort in the rolling cost estimate (Issue #58).
 const FULL_COST_SMOOTHING: f64 = 0.3;
 
+/// Splits the known wins a replay re-scores into the three ways it judges them.
+///
+/// A ranked edge (it has a range product, Issue #308) is scored alone, on any
+/// strictly higher full score. An unranked bare deletion (Issue #309) is scored
+/// as an individual on its own paired full score and never enters a combined
+/// plan, where another win could carry it. Every other win may be combined.
+fn split_replay_wins(
+    applied: &[String],
+    range_products: &HashMap<String, f64>,
+) -> (Vec<String>, Vec<String>, Vec<String>) {
+    let mut ranked = Vec::new();
+    let mut bare = Vec::new();
+    let mut plain = Vec::new();
+    for uuid in applied {
+        let bucket = if range_products.contains_key(uuid) {
+            &mut ranked
+        } else if crate::sweep::is_bare_deletion_key(uuid) {
+            &mut bare
+        } else {
+            &mut plain
+        };
+        bucket.push(uuid.clone());
+    }
+    (ranked, bare, plain)
+}
+
 /// Safety multiple applied to a cost estimate derived from a screen (Issue #58).
 const SCREEN_FALLBACK_SAFETY: f64 = 1.5;
 
@@ -1396,10 +1422,8 @@ fn ockham_loop(
                     })
                     .collect()
             };
-            let (ranked_applied, plain_applied): (Vec<String>, Vec<String>) = applied
-                .iter()
-                .cloned()
-                .partition(|u| range_products.contains_key(u));
+            let (ranked_applied, bare_applied, plain_applied) =
+                split_replay_wins(&applied, &range_products);
             // The count covers every win that replays across the passes; a ranked edge is scored alone, so the rest wait for a later pass.
             log::info(&format!(
                 "replay: {} of {} known win(s) still on incumbent ({accepted_only} applied elsewhere, {confirmed_only} confirmed only, {from_history} from older corpus epochs — re-scored here)",
@@ -1439,8 +1463,11 @@ fn ockham_loop(
             // Scored as individuals: the lone ranked edge, or the one plain win
             // when there is nothing to combine it with.
             let mut singles: Vec<&String> = lone_ranked.into_iter().collect();
-            if plans.is_empty() && lone_ranked.is_none() {
-                singles.extend(plain_applied.iter());
+            if lone_ranked.is_none() {
+                singles.extend(bare_applied.iter());
+                if plans.is_empty() {
+                    singles.extend(plain_applied.iter());
+                }
             }
             let mut sampled: Vec<SampledWinner> = Vec::new();
             for uuid in singles {
@@ -1512,7 +1539,16 @@ fn ockham_loop(
                     cost.observe_full(full.full_ms, full.entries());
                     tally.observe(&full, config.min_improvement);
                     journal_full(&journal_path, &full, clock, started)?;
-                    if full.winner.is_none() && sampled.is_empty() && plain_applied.len() > 1 {
+                    // The probe covers the plain wins only: a lone ranked edge
+                    // or the bare deletions scored beside the plans do not
+                    // stand in for them.
+                    if full.winner.is_none()
+                        && lone_ranked.is_none()
+                        && sampled
+                            .iter()
+                            .all(|w| crate::sweep::is_bare_deletion_key(&w.candidate.uuid))
+                        && plain_applied.len() > 1
+                    {
                         log::info(&format!(
                             "replay: every plan missed; probing {probe_n} known win(s) individually"
                         ));
@@ -4830,12 +4866,13 @@ mod tests {
     /// the pool is already checked — otherwise the unchecked-first ordering is
     /// answering a different question.
     fn seed_synapse_screens(store: &LearningsStore, uuids: &[&str], unix_secs: u64) {
-        for syn in &hidden_creature(uuids).synapses {
+        // Every edge visit, bare deletions included (Issue #309).
+        for key in crate::sweep::edge_visits(&hidden_creature(uuids)) {
             store
                 .append_screen(&Screened {
                     blocked_reason: Default::default(),
                     version: crate::learnings::SCREENS_FORMAT_VERSION,
-                    uuid: crate::sweep::synapse_key(&syn.from_uuid, &syn.to_uuid),
+                    uuid: key,
                     kind: "synapse".into(),
                     outcome: ScreenOutcomeKind::Loser,
                     unix_secs,
@@ -5547,9 +5584,10 @@ mod tests {
         assert_eq!(run.newly_screened, 6);
         let best = std::fs::read_to_string(cfg.output_dir.join("best.json")).unwrap();
         assert!(
-            // 4 hidden neurons and the 9 ordered synapse pairs left after the
-            // cut are one visit population since Issue #137.
-            best.contains("sweep 6/13"),
+            // 4 hidden neurons, the 9 ordered synapse pairs left after the cut
+            // and the one bare deletion the bypass edge is eligible for are one
+            // visit population since Issue #137 and #309.
+            best.contains("sweep 6/14"),
             "the check-in tag must report the coverage the run finished on, not the \
              coverage at the cut: {best}"
         );
@@ -5709,9 +5747,12 @@ mod tests {
         // rebuild — and the experiment cap stops the run while the creature
         // still carries visits, so they are a real snapshot rather than the
         // empty creature an unbounded scripted winner grinds down to (#182).
+        // The snapshot's ten visits are five edges plus a bare deletion for
+        // each: every input's only outgoing edge is eligible (#309), and seven
+        // of the ten had been screened when the experiment cap stopped the run.
         assert_eq!(
             description_sweep(&text),
-            (5, 5, "100.0".to_string()),
+            (7, 10, "70.0".to_string()),
             "the figures are the final snapshot's, not the accept's: {text}"
         );
         assert!(
@@ -5779,11 +5820,12 @@ mod tests {
         seed_verdicts(&store, &[("h_a", Outcome::Accepted, None, 10)]);
         seed_screens(&store, &[("h_c", 10), ("h_d", 20), ("h_e", 30)]);
         // The edge half of the pool is already checked. Cutting h_a adds one
-        // never-screened bypass edge, `input-0 → output-0`, so block A holds h_b
-        // and that edge, in explore-key order (Issue #316); a two-visit batch
-        // reaches both and no stale neuron.
+        // never-screened bypass edge, `input-0 → output-0`, and its bare deletion
+        // (Issue #309), so block A holds h_b and those two edge visits, in
+        // explore-key order (Issue #316); a three-visit batch reaches all of
+        // them and no stale neuron.
         seed_synapse_screens(&store, &["h_a", "h_b", "h_c", "h_d", "h_e"], 10);
-        let cfg = coverage_tail_cfg(creature, train, tmp.path().join("out"), learnings_dir, 2, 2);
+        let cfg = coverage_tail_cfg(creature, train, tmp.path().join("out"), learnings_dir, 3, 2);
         let scorer = ScriptedScorer {
             baseline_score: 0.50,
             candidate_score: Some(0.80),
@@ -6268,7 +6310,7 @@ mod tests {
             "{complete}"
         );
         assert!(
-            complete.contains("synapses:  8 of 8 edges checked this epoch"),
+            complete.contains("synapses:  8 of 8 edge visits checked this epoch"),
             "{complete}"
         );
         assert!(
@@ -6323,12 +6365,12 @@ mod tests {
         // epoch are current; the other ten were last checked one epoch ago.
         assert!(
             fresh.contains(
-                "lifetime:  100.0% ever checked (all epochs, not a current-corpus score) · neurons 4 of 4 · synapses 8 of 8"
+                "lifetime:  100.0% ever checked (all epochs, not a current-corpus score) · neurons 4 of 4 · edge visits 8 of 8"
             ),
             "{fresh}"
         );
         assert!(
-            fresh.contains("never:     0 never checked · neurons 0 · synapses 0"),
+            fresh.contains("never:     0 never checked · neurons 0 · edge visits 0"),
             "{fresh}"
         );
         assert!(
@@ -10180,6 +10222,33 @@ mod tests {
             crate::ordering::exploration_seed(&corpus_identity_of(&train)),
             "with no readable history the order is the corpus-seeded one"
         );
+    }
+
+    /// Issue #309: an unranked bare deletion is scored on its own, so replay
+    /// keeps it out of the plain wins that `replay_plans` combines.
+    #[test]
+    fn replay_keeps_a_bare_deletion_out_of_the_combined_plain_wins() {
+        let bare = crate::sweep::bare_deletion_key("a", "b");
+        let ranked_bare = crate::sweep::bare_deletion_key("c", "d");
+        let ranked = crate::sweep::synapse_key("e", "f");
+        let plain_edge = crate::sweep::synapse_key("g", "h");
+        let applied: Vec<String> = [
+            "h_a".to_string(),
+            bare.clone(),
+            plain_edge.clone(),
+            ranked_bare.clone(),
+            ranked.clone(),
+        ]
+        .to_vec();
+        let products: HashMap<String, f64> =
+            [(ranked_bare.clone(), 0.5), (ranked.clone(), 0.4)].into();
+        let (r, b, p) = split_replay_wins(&applied, &products);
+        assert_eq!(r, vec![ranked_bare, ranked], "a ranked key stays ranked");
+        assert_eq!(b, vec![bare], "an unranked bare key is its own bucket");
+        assert_eq!(p, vec!["h_a".to_string(), plain_edge]);
+        for plan in replay_plans(&p) {
+            assert!(plan.iter().all(|u| !crate::sweep::is_bare_deletion_key(u)));
+        }
     }
 
     #[test]
