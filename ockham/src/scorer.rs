@@ -447,9 +447,8 @@ mod tests {
         // A stub that prints the JSON map on stdout and one `[cohort]` note on stderr.
         let stub = |name: &str, note: &str| -> PathBuf {
             let path = tmp.path().join(name);
-            let script = format!(
-                "#!/bin/sh\nprintf '%s\\n' '{MAP}'\nprintf '%s\\n' '{note}' >&2\nexit 0\n"
-            );
+            let script =
+                format!("#!/bin/sh\nprintf '%s\\n' '{MAP}'\nprintf '%s\\n' '{note}' >&2\nexit 0\n");
             std::fs::write(&path, script).unwrap();
             std::fs::set_permissions(&path, std::fs::Permissions::from_mode(0o755)).unwrap();
             path

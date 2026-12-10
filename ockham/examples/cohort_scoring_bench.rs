@@ -163,7 +163,12 @@ fn checked(creature: CreatureExport) -> CreatureExport {
     for s in &creature.synapses {
         let from = position[&s.from_uuid];
         let to = position[&s.to_uuid];
-        assert!(from < to, "edge {} -> {} runs backwards", s.from_uuid, s.to_uuid);
+        assert!(
+            from < to,
+            "edge {} -> {} runs backwards",
+            s.from_uuid,
+            s.to_uuid
+        );
     }
     creature
 }
@@ -172,6 +177,7 @@ fn checked(creature: CreatureExport) -> CreatureExport {
 ///
 /// Every fifth hidden neuron (counting across both layers) is dead wood. With
 /// `mean` set, one MEAN neuron reads four layer-1 neurons and feeds `output-0`.
+/// Every hidden neuron is given at least one outward edge so the fixture validates.
 fn layered(seed: u64, mean: bool) -> CreatureExport {
     const INPUTS: usize = 32;
     const HIDDEN_PER_LAYER: usize = 96;
@@ -212,6 +218,27 @@ fn layered(seed: u64, mean: bool) -> CreatureExport {
     for uuid in &outputs {
         neurons.push(neuron("output", uuid, 0.0, Some("IDENTITY")));
         wire_fan_in(&mut rng, &layer2, uuid, OUTPUT_FAN_IN, &dead, &mut synapses);
+    }
+    // Random fan-in can leave a hidden neuron without outward edges, which fails validation.
+    for (layer, targets) in [(&layer1, &layer2), (&layer2, &outputs)] {
+        for (i, from) in layer.iter().enumerate() {
+            if synapses.iter().any(|s| &s.from_uuid == from) {
+                continue;
+            }
+            let to = &targets[i % targets.len()];
+            if synapses
+                .iter()
+                .any(|s| &s.from_uuid == from && &s.to_uuid == to)
+            {
+                continue;
+            }
+            let w = if dead.contains(from) {
+                dead_weight(&mut rng)
+            } else {
+                weight(&mut rng)
+            };
+            synapses.push(synapse(from, to, w));
+        }
     }
     checked(creature(INPUTS, OUTPUTS, neurons, synapses))
 }
@@ -302,7 +329,10 @@ fn write_corpus(
     outputs: usize,
     seed: u64,
 ) -> Result<(), String> {
-    assert!((1..=2).contains(&outputs), "corpus targets cover one or two outputs");
+    assert!(
+        (1..=2).contains(&outputs),
+        "corpus targets cover one or two outputs"
+    );
     let mut rng = Lcg::new(seed ^ SALT_CORPUS);
     let rows: Vec<(Vec<f32>, Vec<f32>)> = (0..records)
         .map(|_| {
@@ -771,14 +801,11 @@ fn run_seed(
     let creature = shape.build(seed);
     let root = tmp.join(format!("{}-{seed}", shape.name()));
     let train = root.join("train");
-    write_corpus(
+    write_corpus(&train, args.records, creature.input, creature.output, seed)?;
+    let corpus = corpus_info(
         &train,
-        args.records,
-        creature.input,
-        creature.output,
-        seed,
+        &TrainingDataConfig::new(creature.input, creature.output),
     )?;
-    let corpus = corpus_info(&train, &TrainingDataConfig::new(creature.input, creature.output))?;
     let checksum = sha256_hex(
         creature_to_json(&creature)
             .map_err(|e| e.to_string())?
@@ -832,7 +859,10 @@ fn run_seed(
     let cohort_rec = RecordingScorer::new(cohort_scorer());
     let cohort = screen_arm(&ctx, &cohort_rec, &root.join("cohort"), &batch, seed)?;
 
-    eprintln!("[{} seed {seed}] arm hybrid (cohort rank + ordinary verify)", shape.name());
+    eprintln!(
+        "[{} seed {seed}] arm hybrid (cohort rank + ordinary verify)",
+        shape.name()
+    );
     let hybrid_cohort_rec = RecordingScorer::new(cohort_scorer());
     let hybrid_ordinary_rec = RecordingScorer::new(ordinary_scorer());
     let hybrid = hybrid_arm(
@@ -877,10 +907,7 @@ fn run_seed(
         totals: [ordinary_total, cohort.total_ms(), hybrid_total],
         gains: [ordinary.gain, cohort.gain, hybrid.gain],
         screen_diff: screen.max_abs_delta_diff,
-        parity: screen.rank
-            && screen.win
-            && screen.same_candidates
-            && promote_winner,
+        parity: screen.rank && screen.win && screen.same_candidates && promote_winner,
         hybrid_match,
         hybrid_fits,
     };
@@ -952,8 +979,7 @@ fn main() {
     };
     let mut out = args.out.as_ref().map(|path| {
         BufWriter::new(
-            File::create(path)
-                .unwrap_or_else(|e| fail(&format!("{}: {e}", path.display()))),
+            File::create(path).unwrap_or_else(|e| fail(&format!("{}: {e}", path.display()))),
         )
     });
     let tmp = tempfile::tempdir().unwrap_or_else(|e| fail(&format!("workspace: {e}")));
