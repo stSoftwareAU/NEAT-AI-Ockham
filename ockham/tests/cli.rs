@@ -93,6 +93,15 @@ fn the_documented_cohort_opt_in_reaches_the_scorer() {
     for line in log.lines().skip(1) {
         assert!(carries(line), "later calls carry --cohort: {line}");
     }
+    // The baseline record names the scorer that produced it: the pre-pass's
+    // ordinary call, so its scorerArgs must omit the flag (Issue #310).
+    let baseline = std::fs::read_to_string(tmp.path().join("out/workspace/baseline.json"))
+        .expect("the run records its authoritative baseline");
+    let record: neat_ai_ockham::AuthoritativeBaseline = serde_json::from_str(&baseline).unwrap();
+    assert!(
+        !record.scorer_args.iter().any(|a| a == "--cohort"),
+        "the baseline record names the scorer that produced it: {baseline}"
+    );
 }
 
 /// The bare form is a usage error, which is why no document may show it.

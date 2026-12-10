@@ -368,6 +368,21 @@ fn exact_cleanup_pre_pass(
     // verification), which also prices the baseline as two ordinary creatures.
     let ordinary = scorer.without_cohort();
     let scorer: &dyn DirectoryScorer = ordinary.as_deref().unwrap_or(scorer);
+    // The recorded args must name the scorer that produced the baseline: in
+    // cohort mode the pre-pass scores with the ordinary scorer, so `--cohort`
+    // is dropped from the record too (Issue #310, no publication without
+    // ordinary verification).
+    let baseline_args: Vec<String> = ordinary
+        .as_ref()
+        .map(|_| {
+            config
+                .scorer_args
+                .iter()
+                .filter(|a| a.as_str() != crate::scorer::COHORT_FLAG)
+                .cloned()
+                .collect()
+        })
+        .unwrap_or_else(|| config.scorer_args.clone());
     let score = |who: &Incumbent| {
         establish_baseline(
             clock,
@@ -375,7 +390,7 @@ fn exact_cleanup_pre_pass(
             &config.training_data,
             corpus,
             scorer,
-            &config.scorer_args,
+            &baseline_args,
             workspace,
         )
     };
@@ -8671,8 +8686,20 @@ mod tests {
             std::collections::BTreeMap<String, crate::scorer::ScoreResult>,
             crate::scorer::ScorerError,
         > {
+            // The opening baseline holds one creature in both modes, so it is
+            // charged at the ordinary delay in both: the control arm pays the
+            // same 8s baseline as the cohort arm, and the two differ only by
+            // the confirmation reserve.
+            let lone = std::fs::read_dir(creature_dir)
+                .map(|rd| {
+                    rd.flatten()
+                        .filter(|e| e.path().extension().and_then(|e| e.to_str()) == Some("json"))
+                        .count()
+                })
+                .unwrap_or(0)
+                == 1;
             ScriptedScorer {
-                delay_per_creature: if self.ordinary {
+                delay_per_creature: if self.ordinary || lone {
                     self.ordinary_delay
                 } else {
                     self.cohort_delay
@@ -8700,8 +8727,10 @@ mod tests {
         }
     }
 
-    /// Whether a run launched a full cohort, with the opening baseline costing
-    /// `ordinary_delay` (and so the ordinary confirmation of a win).
+    /// Whether a run launched a full cohort. The opening baseline costs
+    /// `ordinary_delay` in both modes (it holds one creature), so the control
+    /// arm pays the same baseline as the cohort arm; only the cohort arm also
+    /// prices the ordinary confirmation of a win.
     fn cohort_clock_run_launches_a_cohort(ordinary_delay: Duration, cohort_mode: bool) -> bool {
         let tmp = tempfile::tempdir().unwrap();
         let (creature, train) = hidden_paths(tmp.path(), &["h_a", "h_b", "h_c", "h_d"]);

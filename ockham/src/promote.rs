@@ -1023,6 +1023,11 @@ mod tests {
         ordinary_score: f64,
         ordinary: bool,
         calls: std::sync::Arc<std::sync::Mutex<Vec<&'static str>>>,
+        /// Per-creature delay spent on `clock` (Issue #214); with a clock the
+        /// confirmation's `confirm_ms` is this delay times the two creatures
+        /// it scores.
+        delay_per_creature: std::time::Duration,
+        clock: Option<crate::clock::ManualClock>,
     }
 
     impl DirectoryScorer for CohortStub {
@@ -1042,6 +1047,8 @@ mod tests {
             stem_scores.insert("winner".into(), self.ordinary_score);
             ScriptedScorer {
                 stem_scores,
+                delay_per_creature: self.delay_per_creature,
+                clock: self.clock.clone(),
                 ..ScriptedScorer::ok(0.50, 0.50)
             }
             .score_directory(creature_dir, training_dir, mode)
@@ -1058,7 +1065,10 @@ mod tests {
             Some(Box::new(CohortStub {
                 ordinary: true,
                 calls: self.calls.clone(),
-                ..*self
+                cohort_score: self.cohort_score,
+                ordinary_score: self.ordinary_score,
+                delay_per_creature: self.delay_per_creature,
+                clock: self.clock.clone(),
             }))
         }
     }
@@ -1079,6 +1089,8 @@ mod tests {
             ordinary_score,
             ordinary: false,
             calls: calls.clone(),
+            delay_per_creature: std::time::Duration::ZERO,
+            clock: None,
         };
         let out = evaluate_full(
             &SystemClock,
@@ -1106,7 +1118,9 @@ mod tests {
 
     /// The confirmation is a scorer call of its own, so its time is reported
     /// for the run's deadline arithmetic (Issue #310); an ordinary scorer has
-    /// none to report.
+    /// none to report. The value is the charged time of the ordinary call:
+    /// two creatures at the scorer's per-creature delay, so a stub that
+    /// reports a constant cannot pass this test.
     #[test]
     fn the_confirmation_time_is_reported_only_when_one_ran() {
         let run = |ordinary: bool| {
@@ -1116,14 +1130,17 @@ mod tests {
             let one = vec![sampled(batch.into_iter().next().unwrap(), 0.90, 0.50)];
             let tmp = tempfile::tempdir().unwrap();
             let best = tmp.path().join("best.json");
+            let clock = crate::clock::ManualClock::new();
             let scorer = CohortStub {
                 cohort_score: 0.80,
                 ordinary_score: 0.79,
                 ordinary,
                 calls: Default::default(),
+                delay_per_creature: std::time::Duration::from_millis(7),
+                clock: Some(clock.clone()),
             };
-            evaluate_full(
-                &SystemClock,
+            let out = evaluate_full(
+                &clock,
                 &scorer,
                 tmp.path(),
                 &incumbent,
@@ -1131,10 +1148,16 @@ mod tests {
                 &one,
                 FullConfig::new(1e-6, &tmp.path().join("full"), Some(&best)),
             )
-            .unwrap()
+            .unwrap();
+            out.confirm_ms
         };
-        assert!(run(false).confirm_ms.is_some(), "cohort mode confirms");
-        assert!(run(true).confirm_ms.is_none(), "ordinary mode does not");
+        assert_eq!(
+            run(false),
+            Some(14),
+            "the confirmation scores two creatures, so its time is two \
+             per-creature delays"
+        );
+        assert!(run(true).is_none(), "ordinary mode does not confirm");
     }
 
     #[test]
@@ -1159,6 +1182,8 @@ mod tests {
             ordinary_score: 0.0,
             ordinary: true,
             calls: calls.clone(),
+            delay_per_creature: std::time::Duration::ZERO,
+            clock: None,
         };
         let out = evaluate_full(
             &SystemClock,
