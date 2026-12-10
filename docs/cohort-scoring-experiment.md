@@ -9,7 +9,9 @@ adds, and a benchmark of cohort scoring against ordinary directory scoring.
 ## Audit of the existing wrapper
 
 `ExternalScorer` appends every `--scorer-arg` value verbatim to each scorer call:
-the baseline, each sampled screen and each full-corpus cohort. So
+each sampled screen and each full-corpus cohort, and the baseline too unless the
+exact-cleanup pre-pass scores it (see [Publication needs ordinary
+verification](#publication-needs-ordinary-verification)). So
 `--scorer-arg=--cohort` already turns cohort mode on. There is no new Ockham
 flag. The `=` form is required: clap reads a bare `--scorer-arg --cohort` as an
 unknown Ockham flag and exits with a usage error, which
@@ -182,6 +184,16 @@ score. The call holds three creatures, so cohort mode would save nothing there.
 Covered by `ockham/src/reentry.rs::a_frontier_win_seen_only_in_cohort_mode_writes_no_population_candidate`
 and `a_frontier_win_the_ordinary_scorer_confirms_is_published`.
 
+The exact-cleanup pre-pass publishes too. When it changes the creature it scores
+the original and the compacted creature, adopts the compacted one unless its
+score is lower, and writes the adopted creature to `best.json`. It therefore
+scores both with the ordinary scorer (`without_cohort()` when the run is in
+cohort mode), never on a cohort score. Each call holds one creature, so cohort
+mode would save nothing there, and the opening baseline then matches the two
+ordinary creatures that the confirmation reserve prices. Covered by
+`ockham/src/run.rs::the_pre_pass_judges_the_compacted_creature_by_the_ordinary_scorer`
+and `ockham/tests/cli.rs::the_documented_cohort_opt_in_reaches_the_scorer`.
+
 ### The confirmation is not free, and the deadline pays for it
 
 The confirmation scores two creatures with nothing shared, so it is not cheap
@@ -203,8 +215,10 @@ The run's wall-clock budget accounts for it as well:
   run stops with reason `budget`, and the win is left in the screen cache for
   the next run, as for any cohort that cannot finish.
 
-Covered by `ockham/src/run.rs::a_cohort_mode_budget_pays_for_the_ordinary_confirmation`
-and `ockham/src/promote.rs::the_confirmation_time_is_reported_only_when_one_ran`.
+Covered by `ockham/src/run.rs::a_cohort_mode_budget_pays_for_the_ordinary_confirmation`,
+`ockham/src/run.rs::a_cohort_mode_run_starts_no_cohort_it_cannot_also_confirm`
+(a fake-clock run of the whole loop with a cohort-mode scorer) and
+`ockham/src/promote.rs::the_confirmation_time_is_reported_only_when_one_ran`.
 
 ## Conclusion
 

@@ -81,11 +81,17 @@ fn the_documented_cohort_opt_in_reaches_the_scorer() {
     assert!(out.status.success(), "{}", stderr(&out));
     let log = std::fs::read_to_string(tmp.path().join("args.log")).unwrap();
     assert!(!log.is_empty(), "the scorer was never called");
-    for line in log.lines() {
-        assert!(
-            line.split_whitespace().any(|a| a == "--cohort"),
-            "every scorer call carries --cohort: {line}"
-        );
+    let carries = |line: &str| line.split_whitespace().any(|a| a == "--cohort");
+    // The exact-cleanup pre-pass scores single creatures that may be published,
+    // so its calls are ordinary (Issue #310); cohort mode reaches the rest.
+    let first = log.lines().next().unwrap();
+    assert!(!carries(first), "the opening baseline is ordinary: {first}");
+    assert!(
+        log.lines().skip(1).any(carries),
+        "--cohort never reached a cohort-mode call: {log}"
+    );
+    for line in log.lines().skip(1) {
+        assert!(carries(line), "later calls carry --cohort: {line}");
     }
 }
 

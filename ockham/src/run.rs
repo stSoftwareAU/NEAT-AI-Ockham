@@ -362,6 +362,12 @@ fn exact_cleanup_pre_pass(
         log::warn(&format!("exact cleanup: {note}"));
     }
 
+    // Each call holds one creature, so cohort mode saves nothing here, and the
+    // compacted creature may be published on these scores alone: they are the
+    // ordinary scorer's (Issue #310, no publication without ordinary
+    // verification), which also prices the baseline as two ordinary creatures.
+    let ordinary = scorer.without_cohort();
+    let scorer: &dyn DirectoryScorer = ordinary.as_deref().unwrap_or(scorer);
     let score = |who: &Incumbent| {
         establish_baseline(
             clock,
@@ -3876,6 +3882,74 @@ mod tests {
             recorded.score, run.baseline.score,
             "the original's record stands"
         );
+    }
+
+    /// A cohort-mode scorer for [`NeuronCountScorer`]: its cohort-mode score
+    /// prefers fewer neurons and its ordinary score prefers more, so a compacted
+    /// creature wins on the first and loses on the second (Issue #310).
+    struct CohortNeuronCount {
+        ordinary: bool,
+    }
+
+    impl crate::scorer::DirectoryScorer for CohortNeuronCount {
+        fn score_directory(
+            &self,
+            creature_dir: &std::path::Path,
+            training_dir: &std::path::Path,
+            mode: crate::scorer::ScorerMode,
+        ) -> Result<
+            std::collections::BTreeMap<String, crate::scorer::ScoreResult>,
+            crate::scorer::ScorerError,
+        > {
+            let per_neuron = if self.ordinary { 0.05 } else { -0.05 };
+            NeuronCountScorer { per_neuron }.score_directory(creature_dir, training_dir, mode)
+        }
+
+        fn identity(&self) -> String {
+            "cohort-neuron-count".into()
+        }
+
+        fn without_cohort(&self) -> Option<Box<dyn crate::scorer::DirectoryScorer>> {
+            (!self.ordinary).then(|| {
+                Box::new(CohortNeuronCount { ordinary: true })
+                    as Box<dyn crate::scorer::DirectoryScorer>
+            })
+        }
+    }
+
+    /// Issue #310: the pre-pass may publish the compacted creature, so it is
+    /// judged by the ordinary scorer, never by cohort-mode scores alone.
+    #[test]
+    fn the_pre_pass_judges_the_compacted_creature_by_the_ordinary_scorer() {
+        let tmp = tempfile::tempdir().unwrap();
+        let (creature, train) = tagged_identity_chain(tmp.path());
+        let cfg = cleanup_config(creature, train, tmp.path().join("out"), true);
+        // Cohort-mode scores would keep the 2-neuron creature (0.4 > 0.35); the
+        // ordinary scores reject it (0.6 < 0.65).
+        let run = establish_run(&cfg, &CohortNeuronCount { ordinary: false }).unwrap();
+
+        let report = run.exact_cleanup.expect("the pre-pass reports");
+        assert!(!report.changed);
+        assert!(
+            report.rejected.iter().any(|r| r.contains("below")),
+            "{:?}",
+            report.rejected
+        );
+        assert!(
+            (run.baseline.score - 0.65).abs() <= 1e-9,
+            "the baseline is the ordinary score: {}",
+            run.baseline.score
+        );
+        let filed: crate::canonical::CleanupReport = serde_json::from_str(
+            &std::fs::read_to_string(cfg.output_dir.join(EXACT_CLEANUP_FILE)).unwrap(),
+        )
+        .unwrap();
+        assert_eq!(filed, report);
+        let best: serde_json::Value = serde_json::from_str(
+            &std::fs::read_to_string(cfg.output_dir.join("best.json")).unwrap(),
+        )
+        .unwrap();
+        assert_eq!(best["neurons"].as_array().unwrap().len(), 3);
     }
 
     /// Fails to score any creature with fewer neurons than `original`.
@@ -8572,6 +8646,118 @@ mod tests {
             !journal.contains(r#""record":"full""#),
             "no cohort may be launched: {journal}"
         );
+    }
+
+    /// A scorer in cohort mode on the injected clock: cohort-mode calls cost
+    /// `cohort_delay` per creature, and the ordinary scorer it hands back for
+    /// the confirmation costs `ordinary_delay` per creature (Issue #310).
+    struct CohortClockScorer {
+        clock: ManualClock,
+        cohort_delay: Duration,
+        ordinary_delay: Duration,
+        /// This is the ordinary scorer (no further cohort mode).
+        ordinary: bool,
+        /// Whether `without_cohort` hands an ordinary scorer back at all.
+        cohort_mode: bool,
+    }
+
+    impl crate::scorer::DirectoryScorer for CohortClockScorer {
+        fn score_directory(
+            &self,
+            creature_dir: &std::path::Path,
+            training_dir: &std::path::Path,
+            mode: crate::scorer::ScorerMode,
+        ) -> Result<
+            std::collections::BTreeMap<String, crate::scorer::ScoreResult>,
+            crate::scorer::ScorerError,
+        > {
+            ScriptedScorer {
+                delay_per_creature: if self.ordinary {
+                    self.ordinary_delay
+                } else {
+                    self.cohort_delay
+                },
+                clock: Some(self.clock.clone()),
+                baseline_score: 0.50,
+                candidate_score: Some(0.80),
+                ..ScriptedScorer::ok(0.50, 0.50)
+            }
+            .score_directory(creature_dir, training_dir, mode)
+        }
+
+        fn identity(&self) -> String {
+            "cohort-clock".into()
+        }
+
+        fn without_cohort(&self) -> Option<Box<dyn crate::scorer::DirectoryScorer>> {
+            (self.cohort_mode && !self.ordinary).then(|| {
+                Box::new(CohortClockScorer {
+                    clock: self.clock.clone(),
+                    ordinary: true,
+                    ..*self
+                }) as Box<dyn crate::scorer::DirectoryScorer>
+            })
+        }
+    }
+
+    /// Whether a run launched a full cohort, with the opening baseline costing
+    /// `ordinary_delay` (and so the ordinary confirmation of a win).
+    fn cohort_clock_run_launches_a_cohort(ordinary_delay: Duration, cohort_mode: bool) -> bool {
+        let tmp = tempfile::tempdir().unwrap();
+        let (creature, train) = hidden_paths(tmp.path(), &["h_a", "h_b", "h_c", "h_d"]);
+        let cfg = OckhamConfig {
+            creature,
+            training_data: train,
+            output_dir: tmp.path().join("out"),
+            timeout: Duration::from_secs(20),
+            seed: Some(1),
+            candidates: 4,
+            screen_sample_rate: Some(0.01),
+            exact_cleanup: true,
+            ..test_defaults()
+        };
+        let clock = ManualClock::new();
+        let scorer = CohortClockScorer {
+            clock: clock.clone(),
+            // A screen of five creatures prices a full-corpus creature at
+            // 1.5s, so a cohort needs 3s beyond the apply reserve.
+            cohort_delay: Duration::from_millis(10),
+            ordinary_delay,
+            ordinary: false,
+            cohort_mode,
+        };
+        let run = establish_run_with_clock(&cfg, &scorer, &clock).unwrap();
+        let journal = std::fs::read_to_string(cfg.output_dir.join("experiments.jsonl")).unwrap();
+        let launched = journal.contains(r#""record":"full""#);
+        if !launched {
+            assert_eq!(run.stop_reason, "budget", "{journal}");
+        }
+        launched
+    }
+
+    /// Issue #310: the ordinary confirmation of a cohort-mode win is a scorer
+    /// call of its own, so a run that can pay for a cohort but not for the
+    /// cohort plus its confirmation starts none, and one that can pay for both
+    /// does. Deleting `cost.confirms` or the confirmation's reserve fails it.
+    #[test]
+    fn a_cohort_mode_run_starts_no_cohort_it_cannot_also_confirm() {
+        // Cheap confirmation: 0.1s opening baseline, ample budget for both.
+        assert!(cohort_clock_run_launches_a_cohort(
+            Duration::from_millis(100),
+            true
+        ));
+        // Costly confirmation: the 8s opening baseline prices it at 16s, more
+        // than the 20s budget leaves once it has been scored.
+        assert!(!cohort_clock_run_launches_a_cohort(
+            Duration::from_secs(8),
+            true
+        ));
+        // Control: the same costs with no cohort mode have no confirmation to
+        // pay for, and the same budget launches the cohort.
+        assert!(cohort_clock_run_launches_a_cohort(
+            Duration::from_secs(8),
+            false
+        ));
     }
 
     #[test]
