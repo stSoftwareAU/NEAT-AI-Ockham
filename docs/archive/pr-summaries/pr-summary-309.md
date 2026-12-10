@@ -49,6 +49,17 @@ already removed the edge. Closes #309.
   full-corpus score. An unranked bare deletion keeps the ordinary threshold and
   the `--min-improvement` floor. Each sibling is judged only against the
   creature it was cut from.
+- Coverage counts **edge visits**. `coverage::synapse_visits` returns
+  `sweep::edge_visits`, so the `synapses` figure (kept under that key in
+  `coverage.json`, with `synapsesChecked`) is one per ordered pair plus one per
+  bare-eligible pair, and an eligible pair counts twice. Every published label
+  now says `edge visits` instead of edges: the `Coverage::synapses` doc, the
+  `sweep` subject clause (`N/M edge visits`), the `synapses:` line of
+  `coverage.txt` (`N of M edge visits checked this epoch`), the `snapshot:`
+  arithmetic (`H hidden + E edge visits = V visits`) and the `lifetime:` and
+  `never:` lines. The README coverage section, its mermaid node and the
+  `docs/grq-integration.md` snapshot line say the same. No JSON key changed, so
+  an older `coverage.json` still reads.
 - `prune::prune_edge_uncompensated` builds the bare candidate through core:
   it calls `prune_edge(.., None, None)`, so neat-core takes its `NoStatistics`
   branch (no bias fold, no correlated share) and still runs `cleanup_creature_with`.
@@ -103,9 +114,9 @@ flowchart LR
 
 ## Test Plan
 
-- On the working tree (on top of c27c6d1) these passed: `cargo fmt --all --check`,
+- On the working tree (on top of d76b34f) these passed: `cargo fmt --all --check`,
   `cargo clippy --workspace --all-targets --all-features -- -D warnings`,
-  `cargo test --workspace --all-features` (879 lib tests plus the integration
+  `cargo test --workspace --all-features` (880 lib tests plus the integration
   and doc tests) and `markdownlint-cli2`. The deny and audit checks of
   `quality.sh` and its shell checks were not re-run here; CI runs them on the
   pushed head.
@@ -137,10 +148,22 @@ flowchart LR
       `apply_bundle`. Before the `bundle_plans` fix it failed on head 6bf3111:
       the all-winners plan held both siblings and failed to build with
       "bundle: `synapse␟src␟d` already gone after a prior step".
+  - `ockham/src/coverage.rs`:
+    - `a_bare_eligible_pair_counts_two_edge_visits_and_the_lines_say_so`: three
+      inputs into one smooth fan-3 output are 3 edges and 6 edge visits. It
+      pins the summary clause, the `synapses:` line and the snapshot
+      arithmetic (`0 hidden + 6 edge visits = 6 visits`).
   - `ockham/src/ordering.rs`:
     - `the_bare_key_follows_the_compensated_key_in_the_ranked_prefix`
 - Edited existing tests. Each change follows from the new visits; no
   assertion was removed:
+  - `coverage::tests` and `run::tests` that pin published text (the
+    `synapses:`, `snapshot:`, `lifetime:` and `never:` lines and the subject
+    clause): the base behaviour that no longer holds is the noun `edges` (or
+    `synapses`) for a figure that now counts bare visits as well. What remains
+    is every figure and the line layout, unchanged. The new wording is covered
+    by `ockham/src/coverage.rs::a_bare_eligible_pair_counts_two_edge_visits_and_the_lines_say_so`
+    and the edited tests themselves.
   - `ordering::tests::synapse_order_covers_every_distinct_pair_exactly_once`,
     the `prefix` helper and
     `synapse_order_on_a_large_creature_is_a_permutation_with_a_sorted_ranked_prefix`:

@@ -6274,7 +6274,7 @@ mod tests {
             "{complete}"
         );
         assert!(
-            complete.contains("synapses:  8 of 8 edges checked this epoch"),
+            complete.contains("synapses:  8 of 8 edge visits checked this epoch"),
             "{complete}"
         );
         assert!(
@@ -6329,12 +6329,12 @@ mod tests {
         // epoch are current; the other ten were last checked one epoch ago.
         assert!(
             fresh.contains(
-                "lifetime:  100.0% ever checked (all epochs, not a current-corpus score) · neurons 4 of 4 · synapses 8 of 8"
+                "lifetime:  100.0% ever checked (all epochs, not a current-corpus score) · neurons 4 of 4 · edge visits 8 of 8"
             ),
             "{fresh}"
         );
         assert!(
-            fresh.contains("never:     0 never checked · neurons 0 · synapses 0"),
+            fresh.contains("never:     0 never checked · neurons 0 · edge visits 0"),
             "{fresh}"
         );
         assert!(

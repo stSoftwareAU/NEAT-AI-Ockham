@@ -127,7 +127,13 @@ pub struct Coverage {
     pub checkable: usize,
     /// Visit keys with at least one screen record — neurons and synapses.
     pub checked: usize,
-    /// Synapse visits on the current incumbent: one per ordered edge pair.
+    /// Edge visits on the current incumbent: one per ordered edge pair, plus
+    /// one bare-deletion visit for each pair eligible for it (Issue #309).
+    ///
+    /// The figure is a count of **visits**, not of distinct edges: an eligible
+    /// pair carries two keys (the compensated cut and the bare deletion), so
+    /// it is counted twice. The key keeps its name so `coverage.json` stays
+    /// readable; every published label calls it `edge visits`.
     ///
     /// The edge half of [`Self::checkable`] (Issue #137). Every ordered pair
     /// is counted, typed or not: since Issue #182 the shared engine
@@ -140,7 +146,7 @@ pub struct Coverage {
     /// reading as no synapse visits rather than as a failed parse.
     #[serde(default)]
     pub synapses: usize,
-    /// Synapse visit keys with at least one screen record.
+    /// Edge visit keys (compensated or bare) with at least one screen record.
     ///
     /// The synapse share of [`Self::checked`], reported beside the total rather
     /// than carved out of it: `checked` stays the whole visit numerator so
@@ -198,11 +204,11 @@ impl Coverage {
 
     /// One-line progress summary — a log line beside the run's other figures.
     ///
-    /// `sweep 1204/5013 checked (24.0% of epoch), 7 cut, 330/2000 synapses,
+    /// `sweep 1204/5013 checked (24.0% of epoch), 7 cut, 330/2000 edge visits,
     /// 42 tagged`. The `X/Y` denominator is [`Self::checkable`], so it always
     /// agrees with the percentage, and `of epoch` says what the percentage is a
     /// percentage *of* (Issue #102) — the corpus in hand, not Ockham's whole
-    /// task. The synapse clause names the edge half of that denominator (#137)
+    /// task. The edge-visit clause names the edge half of that denominator (#137)
     /// and the tagged clause counts neurons inside it (#74); each is omitted
     /// when it has nothing to report, so a creature with no synapse visits
     /// renders exactly the line it did before.
@@ -216,7 +222,7 @@ impl Coverage {
         );
         if self.synapses > 0 {
             out.push_str(&format!(
-                ", {}/{} synapses",
+                ", {}/{} edge visits",
                 self.synapses_checked, self.synapses
             ));
         }
@@ -266,7 +272,7 @@ impl Coverage {
     /// ```text
     /// 🪒 Ockham neuron screening coverage
     /// sweep:     1204 of 5013 visits (24.0% of epoch)
-    /// synapses:  330 of 2000 edges checked this epoch
+    /// synapses:  330 of 2000 edge visits checked this epoch
     /// epoch:     corpus 6fc028da — coverage counts this corpus only
     /// cut:       7 this run
     /// unchecked: 3809 remaining this epoch (~39 runs at 100/run)
@@ -336,7 +342,7 @@ impl Coverage {
         ));
         if self.synapses > 0 {
             out.push_str(&format!(
-                "{:<11}{} of {} edges checked this epoch\n",
+                "{:<11}{} of {} edge visits checked this epoch\n",
                 "synapses:", self.synapses_checked, self.synapses
             ));
         }
@@ -1225,16 +1231,16 @@ impl Snapshot {
     /// The description line, naming the stage, the creature and the population.
     ///
     /// ```text
-    /// snapshot:  final · creature 6fc028da · 4 hidden + 9 synapses = 13 visits
+    /// snapshot:  final · creature 6fc028da · 4 hidden + 9 edge visits = 13 visits
     /// ```
     ///
     /// The arithmetic is spelled out because the three counts are the ones a
-    /// reader most needs to know are of one creature: `hidden + synapses`
+    /// reader most needs to know are of one creature: `hidden + edge visits`
     /// **is** the `sweep:` denominator, so a line that did not add up would be
     /// two snapshots mixed rather than one reported.
     fn line(&self, coverage: &Coverage) -> String {
         format!(
-            "{:<11}{} · creature {} · {} hidden + {} synapses = {} visits",
+            "{:<11}{} · creature {} · {} hidden + {} edge visits = {} visits",
             "snapshot:",
             self.stage.label(),
             short_id(&self.creature),
@@ -1475,8 +1481,8 @@ impl CoverageReport {
 /// empty store.
 ///
 /// ```text
-/// lifetime:  95.9% ever checked (all epochs, not a current-corpus score) · neurons 4000 of 4012 · synapses 66796 of 69822
-/// never:     3038 never checked · neurons 12 · synapses 3026
+/// lifetime:  95.9% ever checked (all epochs, not a current-corpus score) · neurons 4000 of 4012 · edge visits 66796 of 69822
+/// never:     3038 never checked · neurons 12 · edge visits 3026
 /// staleness: epochs since last visit · 0: 35806 · 1: 20000 · 2-4: 9000 · 5+: 5990 · unknown: 0 · oldest 33
 /// ```
 fn lifetime_lines(lifetime: &Lifetime) -> Vec<String> {
@@ -1497,7 +1503,7 @@ fn lifetime_lines(lifetime: &Lifetime) -> Vec<String> {
             }
             vec![
                 format!(
-                    "{:<11}{:.1}% ever checked (all epochs, not a current-corpus score) · neurons {} of {} · synapses {} of {}",
+                    "{:<11}{:.1}% ever checked (all epochs, not a current-corpus score) · neurons {} of {} · edge visits {} of {}",
                     "lifetime:",
                     figures.percent(),
                     figures.neurons_checked_ever,
@@ -1506,7 +1512,7 @@ fn lifetime_lines(lifetime: &Lifetime) -> Vec<String> {
                     figures.synapses
                 ),
                 format!(
-                    "{:<11}{} never checked · neurons {} · synapses {}",
+                    "{:<11}{} never checked · neurons {} · edge visits {}",
                     "never:",
                     figures.never_checked,
                     figures.neurons_never_checked,
@@ -3177,6 +3183,53 @@ mod tests {
         assert_eq!(cov.unchecked(), 3);
     }
 
+    /// Issue #309: an eligible pair carries a second, bare-deletion key, so the
+    /// `synapses` figure counts edge **visits**, not distinct edges, and every
+    /// published line says so. Three inputs into one smooth fan-3 output are
+    /// three edges and six visits.
+    #[test]
+    fn a_bare_eligible_pair_counts_two_edge_visits_and_the_lines_say_so() {
+        let creature = creature(
+            3,
+            1,
+            vec![neuron("output", "output-0", 0.0, Some("IDENTITY"))],
+            (0..3)
+                .map(|i| synapse(&format!("input-{i}"), "output-0", 1.0))
+                .collect(),
+        );
+        assert_eq!(creature.synapses.len(), 3, "three edges");
+        let screens = [
+            screen(&edge("input-0", "output-0"), 1),
+            screen(&crate::sweep::bare_deletion_key("input-0", "output-0"), 2),
+        ];
+        let cov = coverage(&creature, &HashSet::new(), &screens, 0);
+        assert_eq!(cov.hidden, 0);
+        assert_eq!(cov.synapses, 6, "each eligible pair: compensated + bare");
+        assert_eq!(cov.checkable, 6, "hidden + edge visits");
+        assert_eq!(cov.checked, 2);
+        assert_eq!(cov.synapses_checked, 2);
+        assert_eq!(
+            cov.summary(),
+            "sweep 2/6 checked (33.3% of epoch), 0 cut, 2/6 edge visits"
+        );
+
+        let report = CoverageReport {
+            coverage: cov,
+            snapshot: Some(Snapshot::final_over("6fc028da1234567890")),
+            ..CoverageReport::new(fleet_coverage())
+        };
+        let text = report.description(100);
+        assert!(
+            text.contains("synapses:  2 of 6 edge visits checked this epoch\n"),
+            "{text}"
+        );
+        assert!(
+            text.contains("0 hidden + 6 edge visits = 6 visits\n"),
+            "{text}"
+        );
+        assert!(!text.contains("edges checked"), "{text}");
+    }
+
     /// Issue #137: a typed edge is visited, blocked, and therefore checked. A
     /// creature whose every edge is typed must still be able to finish a sweep.
     #[test]
@@ -3324,7 +3377,7 @@ mod tests {
             concat!(
                 "🪒 Ockham neuron screening coverage\n",
                 "sweep:     2 of 12 visits (16.7% of epoch)\n",
-                "synapses:  1 of 8 edges checked this epoch\n",
+                "synapses:  1 of 8 edge visits checked this epoch\n",
                 "cut:       1 this run\n",
                 "unchecked: 10 remaining this epoch (~1 run at 100/run)"
             )
@@ -3348,7 +3401,7 @@ mod tests {
         );
         assert_eq!(
             with.summary(),
-            "sweep 2/12 checked (16.7% of epoch), 3 cut, 1/8 synapses, 1 tagged"
+            "sweep 2/12 checked (16.7% of epoch), 3 cut, 1/8 edge visits, 1 tagged"
         );
     }
 
@@ -3434,11 +3487,11 @@ mod tests {
             concat!(
                 "🪒 Ockham neuron screening coverage\n",
                 "sweep:     6 of 13 visits (46.2% of epoch)\n",
-                "synapses:  5 of 9 edges checked this epoch\n",
+                "synapses:  5 of 9 edge visits checked this epoch\n",
                 "cut:       1 this run\n",
                 "unchecked: 7 remaining this epoch (~1 run at 100/run)\n",
                 // Directly under the figures it identifies, above `progress:`.
-                "snapshot:  final · creature 6fc028da · 4 hidden + 9 synapses = 13 visits\n",
+                "snapshot:  final · creature 6fc028da · 4 hidden + 9 edge visits = 13 visits\n",
                 "progress:  0 newly checked this run",
             )
         );
@@ -4145,14 +4198,14 @@ mod tests {
                 },
             ),
             format!(
-                "lifetime:  {pct:.1}% ever checked (all epochs, not a current-corpus score) · neurons {} of {} · synapses {} of {}",
+                "lifetime:  {pct:.1}% ever checked (all epochs, not a current-corpus score) · neurons {} of {} · edge visits {} of {}",
                 n(&lifetime["neuronsCheckedEver"]),
                 n(&lifetime["neurons"]),
                 n(&lifetime["synapsesCheckedEver"]),
                 n(&lifetime["synapses"]),
             ),
             format!(
-                "never:     {} never checked · neurons {} · synapses {}",
+                "never:     {} never checked · neurons {} · edge visits {}",
                 n(&lifetime["neverChecked"]),
                 n(&lifetime["neuronsNeverChecked"]),
                 n(&lifetime["synapsesNeverChecked"]),
