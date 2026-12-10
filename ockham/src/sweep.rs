@@ -35,11 +35,12 @@ use crate::collapse::{CollapseOptions, CollapseSkip, collapse_identity};
 use crate::incumbent::sha256_hex;
 use crate::merge::{MergeSkip, merge_correlated};
 use crate::ordering::{
-    Ordering, OrderingConfig, RankedEdges, explore_key, hidden_order, synapse_order_parts,
+    EdgeShape, Ordering, OrderingConfig, RankedEdges, explore_key, hidden_order,
+    synapse_order_parts,
 };
 use crate::prune::{
-    GroupMember, PruneDetail, PrunedCandidate, prune_edge, prune_hidden_group, prune_hidden_neuron,
-    removed_weight,
+    GroupMember, PruneDetail, PrunedCandidate, prune_edge, prune_edge_uncompensated,
+    prune_hidden_group, prune_hidden_neuron, removed_weight,
 };
 use crate::scorer::{DirectoryScorer, ScorerMode};
 use crate::signature::MergeIndex;
@@ -68,23 +69,85 @@ pub fn synapse_key(from_uuid: &str, to_uuid: &str) -> String {
     format!("{SYNAPSE_KEY_TAG}{SYNAPSE_KEY_SEPARATOR}{from_uuid}{SYNAPSE_KEY_SEPARATOR}{to_uuid}")
 }
 
+/// Trailing segment that marks a visit key as the bare deletion of an edge (Issue #309).
+pub const BARE_DELETION_KEY_SUFFIX: &str = "bare";
+
+/// The visit key for deleting the edge `from_uuid`→`to_uuid` alone (Issue #309).
+///
+/// The compensated [`synapse_key`] plus a trailing [`BARE_DELETION_KEY_SUFFIX`]
+/// segment. Because the key differs, a screen record or learning filed for the
+/// compensated cut never suppresses the bare deletion of the same pair, and the
+/// other way round: the two candidates are screened, scored and remembered
+/// separately.
+///
+/// Mixed-version fleets sharing one cache are safe: an older binary parses this
+/// key as `None` (its `to` segment contains the separator), so it reads it as a
+/// neuron uuid no creature carries and filters it out as not present.
+pub fn bare_deletion_key(from_uuid: &str, to_uuid: &str) -> String {
+    format!(
+        "{}{SYNAPSE_KEY_SEPARATOR}{BARE_DELETION_KEY_SUFFIX}",
+        synapse_key(from_uuid, to_uuid)
+    )
+}
+
+/// `true` only for a well-formed bare-deletion key (Issue #309).
+pub fn is_bare_deletion_key(key: &str) -> bool {
+    // Three separators, not two: a neuron that happens to be called `bare`
+    // makes a compensated key end in the suffix without carrying a segment for it.
+    parse_synapse_key(key).is_some()
+        && key.matches(SYNAPSE_KEY_SEPARATOR).count() == 3
+        && key
+            .strip_suffix(BARE_DELETION_KEY_SUFFIX)
+            .is_some_and(|head| head.ends_with(SYNAPSE_KEY_SEPARATOR))
+}
+
 /// The endpoints of a synapse visit key, or `None` when `key` is not one.
 ///
-/// Fails closed on anything that is not exactly three separated segments headed
-/// by [`SYNAPSE_KEY_TAG`] with two non-empty endpoints, so a neuron UUID — or a
-/// truncated key — never parses as an edge.
+/// Accepts both the compensated form ([`synapse_key`]) and the bare-deletion
+/// form ([`bare_deletion_key`], Issue #309), returning the same endpoints for
+/// either. Fails closed on anything else: a key that is not exactly three
+/// separated segments headed by [`SYNAPSE_KEY_TAG`] (optionally followed by the
+/// bare suffix) with two non-empty endpoints, so a neuron UUID, a truncated key
+/// or a key with some other extra segment never parses as an edge.
 pub fn parse_synapse_key(key: &str) -> Option<(&str, &str)> {
     let rest = key.strip_prefix(SYNAPSE_KEY_TAG)?;
     let rest = rest.strip_prefix(SYNAPSE_KEY_SEPARATOR)?;
     let (from_uuid, to_uuid) = rest.split_once(SYNAPSE_KEY_SEPARATOR)?;
+    let to_uuid = match to_uuid.split_once(SYNAPSE_KEY_SEPARATOR) {
+        Some((to, BARE_DELETION_KEY_SUFFIX)) => to,
+        _ => to_uuid,
+    };
     if from_uuid.is_empty() || to_uuid.is_empty() || to_uuid.contains(SYNAPSE_KEY_SEPARATOR) {
         return None;
     }
     Some((from_uuid, to_uuid))
 }
 
-/// Every visit `creature` carries: one entry per neuron UUID and one
-/// [`synapse_key`] per ordered endpoint pair (Issue #136).
+/// Every edge visit `creature` offers, in synapse order (Issue #309).
+///
+/// For each distinct ordered pair, its [`synapse_key`], and right after it the
+/// [`bare_deletion_key`] when [`EdgeShape::bare_deletable`] holds. The one owner
+/// of the edge visit set: presence, coverage and ordering all read it.
+pub fn edge_visits(creature: &CreatureExport) -> Vec<String> {
+    let shape = EdgeShape::new(creature);
+    let mut seen: HashSet<(&str, &str)> = HashSet::new();
+    let mut out = Vec::with_capacity(creature.synapses.len());
+    for syn in &creature.synapses {
+        let (from, to) = (syn.from_uuid.as_str(), syn.to_uuid.as_str());
+        if !seen.insert((from, to)) {
+            continue;
+        }
+        out.push(synapse_key(from, to));
+        if shape.bare_deletable(from, to) {
+            out.push(bare_deletion_key(from, to));
+        }
+    }
+    out
+}
+
+/// Every visit `creature` carries: one entry per neuron UUID, one
+/// [`synapse_key`] per ordered endpoint pair and one [`bare_deletion_key`] per
+/// bare-deletable pair (Issue #136, #309).
 ///
 /// The presence set every still-present filter in [`crate::learnings`] reads.
 /// A synapse visit is a visit like any other, so a record keyed by an edge the
@@ -100,12 +163,7 @@ pub fn present_visits(creature: &CreatureExport) -> HashSet<String> {
         .neurons
         .iter()
         .map(|n| n.uuid.clone())
-        .chain(
-            creature
-                .synapses
-                .iter()
-                .map(|s| synapse_key(&s.from_uuid, &s.to_uuid)),
-        )
+        .chain(edge_visits(creature))
         .collect()
 }
 
@@ -120,10 +178,14 @@ pub fn visit_present(creature: &CreatureExport, visit: &str) -> bool {
         return true;
     }
     parse_synapse_key(visit).is_some_and(|(from_uuid, to_uuid)| {
-        creature
+        let present = creature
             .synapses
             .iter()
-            .any(|s| s.from_uuid == from_uuid && s.to_uuid == to_uuid)
+            .any(|s| s.from_uuid == from_uuid && s.to_uuid == to_uuid);
+        // A bare deletion is only offered while the pair is still eligible.
+        present
+            && (!is_bare_deletion_key(visit)
+                || EdgeShape::new(creature).bare_deletable(from_uuid, to_uuid))
     })
 }
 
@@ -151,7 +213,8 @@ pub enum CandidateKind {
     /// Two hidden neurons behaved almost identically, so one of them goes and
     /// the other absorbs its downstream contribution.
     Merge,
-    /// Single-synapse ablation with bias compensation (#135).
+    /// Single-synapse ablation with bias compensation (#135), or, on a
+    /// bare-deletion key, the edge alone with the bias untouched (#309).
     ///
     /// The finest unit the razor cuts: one **edge** goes and the target's bias
     /// absorbs what the source contributed on average, so a candidate can leave
@@ -999,6 +1062,35 @@ fn propose_synapse(
     }
 }
 
+/// The candidate that deletes the edge `from_uuid`→`to_uuid` and nothing else (#309).
+///
+/// Built by core with no statistic ([`prune_edge_uncompensated`]): no bias
+/// change, and core's own cleanup and Ockham's validation guard still run.
+/// Blocked unless [`EdgeShape::bare_deletable`] holds, so the typed,
+/// discontinuous, aggregate, last-inward-synapse and stranded-source shapes stay
+/// on the paths they already have.
+fn propose_bare_synapse(
+    incumbent: &CreatureExport,
+    from_uuid: &str,
+    to_uuid: &str,
+) -> Result<Proposed, Blocked> {
+    if !EdgeShape::new(incumbent).bare_deletable(from_uuid, to_uuid) {
+        return Err(Blocked::new(
+            BlockedReason::Other,
+            format!("{from_uuid} -> {to_uuid} is not a bare-deletable edge"),
+        ));
+    }
+    match prune_edge_uncompensated(incumbent, from_uuid, to_uuid) {
+        Ok(built) => Ok(Proposed {
+            from_uuid: Some(from_uuid.to_string()),
+            to_uuid: Some(to_uuid.to_string()),
+            weight: Some(removed_weight(incumbent, &built.detail.removed_synapses)),
+            ..Proposed::pruned(CandidateKind::Synapse, built)
+        }),
+        Err(e) => Err(Blocked::new(e.blocked_reason(), e.to_string())),
+    }
+}
+
 pub(crate) fn propose(
     incumbent: &CreatureExport,
     stats: &ActivationStats,
@@ -1015,6 +1107,9 @@ pub(crate) fn propose(
     if let Some((from_uuid, to_uuid)) = parse_synapse_key(uuid)
         && !incumbent.neurons.iter().any(|n| n.uuid == uuid)
     {
+        if is_bare_deletion_key(uuid) {
+            return propose_bare_synapse(incumbent, from_uuid, to_uuid);
+        }
         return propose_synapse(incumbent, stats, from_uuid, to_uuid);
     }
     // The exact collapse is the best candidate where the shape allows it. A
@@ -1435,13 +1530,10 @@ mod tests {
         sweep.retain_neuron_visits();
     }
 
-    /// Every distinct synapse pair on `creature`, as visit keys.
+    /// Every edge visit on `creature`: one per distinct pair, and a bare deletion where eligible.
     fn expected_synapse_keys(creature: &CreatureExport) -> Vec<String> {
-        let mut keys: Vec<String> = creature
-            .synapses
-            .iter()
-            .map(|s| synapse_key(&s.from_uuid, &s.to_uuid))
-            .collect();
+        // Each pair's compensated key, plus a bare deletion per eligible pair (#309).
+        let mut keys = edge_visits(creature);
         keys.sort();
         keys.dedup();
         keys
@@ -3428,5 +3520,250 @@ mod tests {
         let plain = screen_at(-0.005, false);
         assert!(plain.winners.is_empty());
         assert_eq!(plain.losers[0].reason, ScreenRejection::BelowThreshold);
+    }
+
+    // ---------------------------------------------------------------------
+    // Bare single-synapse deletion (Issue #309)
+    // ---------------------------------------------------------------------
+
+    /// `src` (fan-out 2) and `h2` (fan-out 1) feed `d` beside `input-0`, so
+    /// `d` has a fan of three; `with_h2 = false` leaves it a fan of two.
+    fn bare_creature(squash: &str, with_h2: bool) -> (CreatureExport, ActivationStats) {
+        let mut neurons = vec![neuron("hidden", "src", 0.1, Some("TANH"))];
+        if with_h2 {
+            neurons.push(neuron("hidden", "h2", 0.2, Some("TANH")));
+        }
+        neurons.push(neuron("hidden", "d", 0.3, Some(squash)));
+        let mut synapses = vec![
+            synapse("input-0", "src", 1.0),
+            synapse("input-0", "d", 0.8),
+            synapse("src", "d", 0.5),
+            synapse("src", "output-0", 0.3),
+            synapse("d", "output-0", 1.0),
+        ];
+        if with_h2 {
+            synapses.push(synapse("input-0", "h2", 1.0));
+            synapses.push(synapse("h2", "d", 0.5));
+        }
+        neurons.push(neuron("output", "output-0", 0.4, Some("IDENTITY")));
+        let creature = creature(1, 1, neurons, synapses);
+        let mut stats = stats_with_inputs(&creature);
+        for n in &mut stats.neurons {
+            n.mean = 0.4;
+            n.min = -0.5;
+            n.max = 0.5;
+        }
+        (creature, stats)
+    }
+
+    fn bias_in(creature: &CreatureExport, uuid: &str) -> f64 {
+        creature
+            .neurons
+            .iter()
+            .find(|n| n.uuid == uuid)
+            .unwrap()
+            .bias
+    }
+
+    #[test]
+    fn a_bare_deletion_key_round_trips_and_is_told_apart() {
+        let bare = bare_deletion_key("a", "b");
+        assert_eq!(parse_synapse_key(&bare), Some(("a", "b")));
+        assert!(is_bare_deletion_key(&bare));
+        assert!(!is_bare_deletion_key(&synapse_key("a", "b")));
+        assert_ne!(bare, synapse_key("a", "b"));
+        assert_eq!(parse_synapse_key(&synapse_key("a", "b")), Some(("a", "b")));
+        let sep = SYNAPSE_KEY_SEPARATOR;
+        for malformed in [
+            format!("synapse{sep}a{sep}b{sep}other"),
+            format!("synapse{sep}a{sep}b{sep}bare{sep}bare"),
+            format!("synapse{sep}a{sep}{sep}bare"),
+            format!("synapse{sep}{sep}b{sep}bare"),
+            format!("synapse{sep}a{sep}bare"),
+            "bare".to_string(),
+        ] {
+            assert!(!is_bare_deletion_key(&malformed), "{malformed:?}");
+        }
+        // A neuron called `bare` is an ordinary edge endpoint, not a bare key.
+        assert_eq!(
+            parse_synapse_key(&format!("synapse{sep}a{sep}bare")),
+            Some(("a", "bare"))
+        );
+        assert_eq!(
+            parse_synapse_key(&format!("synapse{sep}a{sep}b{sep}other")),
+            None
+        );
+    }
+
+    #[test]
+    fn proposing_the_bare_key_keeps_the_bias_while_the_compensated_key_moves_it() {
+        let (creature, stats) = bare_creature("TANH", true);
+        let bare = propose(
+            &creature,
+            &stats,
+            MergeIndex::empty(),
+            &bare_deletion_key("src", "d"),
+        )
+        .unwrap();
+        assert_eq!(bare.kind, CandidateKind::Synapse);
+        assert_eq!(bare.from_uuid.as_deref(), Some("src"));
+        assert_eq!(bare.to_uuid.as_deref(), Some("d"));
+        assert_eq!(bare.weight, Some(0.5));
+        assert_eq!(bare.creature.neurons.len(), creature.neurons.len());
+        assert_eq!(bare.creature.synapses.len(), creature.synapses.len() - 1);
+        for n in &creature.neurons {
+            assert_eq!(bias_in(&bare.creature, &n.uuid), n.bias, "{}", n.uuid);
+        }
+
+        let folded = propose(
+            &creature,
+            &stats,
+            MergeIndex::empty(),
+            &synapse_key("src", "d"),
+        )
+        .unwrap();
+        assert_ne!(bias_in(&folded.creature, "d"), bias_in(&creature, "d"));
+    }
+
+    #[test]
+    fn a_bare_key_on_an_ineligible_pair_is_blocked() {
+        let blocked = |creature: &CreatureExport, stats: &ActivationStats, from: &str, to: &str| {
+            propose(
+                creature,
+                stats,
+                MergeIndex::empty(),
+                &bare_deletion_key(from, to),
+            )
+            .unwrap_err()
+        };
+        for squash in ["STEP", "BIPOLAR", "MINIMUM", "MAXIMUM"] {
+            let (creature, stats) = bare_creature(squash, true);
+            let b = blocked(&creature, &stats, "src", "d");
+            assert_eq!(b.reason, BlockedReason::Other, "{squash}: {b}");
+        }
+        let typed = typed_edge_creature();
+        let typed_stats = stats_with_inputs(&typed);
+        let b = blocked(&typed, &typed_stats, "h_cond", "h_if");
+        assert_eq!(b.reason, BlockedReason::Other, "{b}");
+
+        // The last two inward synapses of `d`.
+        let (creature, stats) = bare_creature("TANH", false);
+        let b = blocked(&creature, &stats, "src", "d");
+        assert_eq!(b.reason, BlockedReason::Other, "{b}");
+
+        // `h2` carries only this outgoing edge: cutting it would remove a neuron.
+        let (creature, stats) = bare_creature("TANH", true);
+        let b = blocked(&creature, &stats, "h2", "d");
+        assert_eq!(b.reason, BlockedReason::Other, "{b}");
+        assert!(b.detail.contains("h2"), "{b}");
+    }
+
+    #[test]
+    fn an_eligible_pair_yields_both_visits_and_each_ineligible_shape_only_the_compensated_one() {
+        let (creature, _) = bare_creature("TANH", true);
+        let visits = edge_visits(&creature);
+        let comp = synapse_key("src", "d");
+        let bare = bare_deletion_key("src", "d");
+        let at = visits.iter().position(|v| *v == comp).unwrap();
+        assert_eq!(visits[at + 1], bare, "the bare visit follows its pair");
+        assert!(visits.contains(&bare_deletion_key("input-0", "d")));
+        // `h2` is the only source of its edge, and `d`'s other edges are not.
+        assert!(visits.contains(&synapse_key("h2", "d")));
+        assert!(!visits.contains(&bare_deletion_key("h2", "d")));
+        let present = present_visits(&creature);
+        assert!(present.contains(&comp) && present.contains(&bare));
+        assert!(visit_present(&creature, &bare));
+        assert!(!visit_present(&creature, &bare_deletion_key("h2", "d")));
+        assert!(visit_present(&creature, &synapse_key("h2", "d")));
+
+        for squash in ["STEP", "BIPOLAR", "MINIMUM", "MAXIMUM"] {
+            let (c, _) = bare_creature(squash, true);
+            let v = edge_visits(&c);
+            assert!(v.contains(&synapse_key("src", "d")), "{squash}");
+            assert!(
+                !v.iter().any(|k| is_bare_deletion_key(k)),
+                "{squash}: {v:?}"
+            );
+        }
+        let (fan_two, _) = bare_creature("TANH", false);
+        assert!(!edge_visits(&fan_two).contains(&bare_deletion_key("src", "d")));
+        let typed = typed_edge_creature();
+        assert!(!edge_visits(&typed).iter().any(|k| is_bare_deletion_key(k)));
+        assert!(!present_visits(&typed).contains(&bare_deletion_key("h_cond", "h_if")));
+    }
+
+    #[test]
+    fn a_verdict_avoided_for_the_compensated_key_does_not_hide_the_bare_key() {
+        let (creature, stats) = bare_creature("TANH", true);
+        let comp = synapse_key("src", "d");
+        let bare = bare_deletion_key("src", "d");
+        let avoid: HashSet<String> = [comp.clone()].into_iter().collect();
+        let mut sweep = walk(&creature, &[comp.clone(), bare.clone()]);
+        let (batch, skips) =
+            sweep.fill_batch_avoiding(&creature, &stats, MergeIndex::empty(), 8, &avoid);
+        assert_eq!(
+            batch.iter().map(|c| c.uuid.as_str()).collect::<Vec<_>>(),
+            [bare.as_str()]
+        );
+        assert_eq!(skips.len(), 1, "{skips:?}");
+    }
+
+    #[test]
+    fn a_ranked_bare_candidate_carries_its_pairs_range_product_and_is_batched_alone() {
+        let (creature, stats) = bare_creature("TANH", true);
+        let comp = synapse_key("src", "d");
+        let bare = bare_deletion_key("src", "d");
+        // |0.5| x a range of 1.0.
+        let mut sweep = walk(&creature, &[bare.clone(), comp.clone()]);
+        let avoid = HashSet::new();
+        let (first, _) =
+            sweep.fill_batch_ranked_alone(&creature, &stats, MergeIndex::empty(), 8, &avoid);
+        assert_eq!(first.len(), 1, "{first:?}");
+        assert_eq!(first[0].uuid, bare);
+        assert_eq!(first[0].range_product, Some(0.5));
+        let (second, _) =
+            sweep.fill_batch_ranked_alone(&creature, &stats, MergeIndex::empty(), 8, &avoid);
+        assert_eq!(second[0].uuid, comp);
+        assert_eq!(second[0].range_product, Some(0.5));
+    }
+    /// An input is never removed and validation asks nothing of its outgoing
+    /// edges, so an input whose only outgoing edge feeds a smooth fan-3 target
+    /// still gets the bare visit (Issue #309). A constant source does not: core
+    /// folds its fixed value even with no statistics.
+    #[test]
+    fn an_inputs_only_outgoing_edge_gets_a_bare_visit_and_a_constants_does_not() {
+        let (mut creature, _) = bare_creature("TANH", true);
+        creature.input = 2;
+        creature.synapses.push(synapse("input-1", "d", 0.7));
+        let stats = stats_with_inputs(&creature);
+        let bare = bare_deletion_key("input-1", "d");
+        assert!(edge_visits(&creature).contains(&bare));
+        assert!(present_visits(&creature).contains(&bare));
+        assert!(visit_present(&creature, &bare));
+
+        let built = propose(&creature, &stats, MergeIndex::empty(), &bare).unwrap();
+        assert_eq!(built.kind, CandidateKind::Synapse);
+        assert_eq!(built.creature.input, 2, "the input stays");
+        assert_eq!(built.creature.synapses.len(), creature.synapses.len() - 1);
+        assert!(
+            !built
+                .creature
+                .synapses
+                .iter()
+                .any(|s| s.from_uuid == "input-1")
+        );
+        for n in &creature.neurons {
+            assert_eq!(bias_in(&built.creature, &n.uuid), n.bias, "{}", n.uuid);
+        }
+
+        let (mut with_constant, _) = bare_creature("TANH", true);
+        with_constant
+            .neurons
+            .insert(0, neuron("constant", "c0", 1.0, None));
+        with_constant.synapses.push(synapse("c0", "d", 0.6));
+        with_constant.synapses.push(synapse("c0", "output-0", 0.1));
+        let constant_bare = bare_deletion_key("c0", "d");
+        assert!(!edge_visits(&with_constant).contains(&constant_bare));
+        assert!(edge_visits(&with_constant).contains(&synapse_key("c0", "d")));
     }
 }

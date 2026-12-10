@@ -37,6 +37,8 @@ The current Rust implementation includes:
   neuron** — 0.1 growth units — is accepted on the full-corpus scorer alone
   (#138), and the journal, `report`, the bundle plans and the candidate-log
   tally all account for it;
+- a **bare synapse deletion** (#309) as a second, uncompensated candidate for
+  each eligible pair, with no bias fold, scored and accepted on its own;
 - corpus-seeded, hash-keyed sweeps over every visit — hidden neurons and
   synapses alike; the seed is derived from the training corpus unless `--seed`
   is given, and the exploration order of each visit depends only on the seed
@@ -139,6 +141,7 @@ corpus-seeded, hash-keyed ordering of visits — hidden neurons and synapses (ra
         │
         ├── mean-activation bias compensation
         ├── single-synapse ablation with bias compensation
+        ├── bare synapse deletion (no compensation)
         ├── mean-valued constant substitution where the fold cannot reach
         ├── exact deterministic cleanup where possible
         ├── cascading dead-structure removal
@@ -313,7 +316,8 @@ one is the [synapse visit pool](#synapse-visits) below.
 
 `Sweep::order` is a permutation of **visits**, not of hidden neurons alone: it
 holds every hidden-neuron UUID *and* one visit key per distinct synapse pair the
-incumbent carries. The strategies in [candidate ordering](#candidate-ordering)
+incumbent carries, plus a second [bare-deletion key](#bare-synapse-deletions)
+for each eligible pair. The strategies in [candidate ordering](#candidate-ordering)
 go on ranking hidden neurons on their feature vectors; the synapse keys are
 ordered by `ordering::synapse_order` — [ranked edges](#ranked-edges) first, then
 the rest ordered by `explore_key(seed, visit key)` — and interleaved into that
@@ -339,7 +343,9 @@ visit is still coverage.
 A visit key is `synapse`, the source UUID and the destination UUID, joined by
 the ASCII UNIT SEPARATOR (`U+001F`). The separator is a control character
 precisely so that no neuron UUID — `input-N`, `output-N`, a generated id — can
-collide with a visit key or be mistaken for one by a keyed store.
+collide with a visit key or be mistaken for one by a keyed store. An eligible
+pair also has a bare-deletion key, `synapse`, source, destination and the
+literal `bare`, joined the same way (`sweep::bare_deletion_key`).
 
 ```mermaid
 flowchart LR
@@ -348,8 +354,10 @@ flowchart LR
     M --> O["Sweep::order<br/>one permutation of every visit"]
     O -->|neuron visit| N["identity → merge →<br/>ablation → constant"]
     O -->|synapse visit| E["source value → core prune_synapse"]
+    O -->|"bare-deletion visit"| B["core prune_synapse<br/>no statistic, no bias fold"]
     N --> C["candidate, or a skip with its blocked reason"]
     E --> C
+    B --> C
 ```
 
 A synapse visit resolves its
@@ -368,7 +376,8 @@ The pool is walked in full, and the **records** are ready for it: a screen
 record and a full-corpus verdict may both be keyed by a visit key, and every
 still-present filter in the learnings cache matches a synapse key against the
 creature's synapses (#136), and epoch coverage counts one (#137): a synapse
-visit is in the denominator, so an edge the run has not reached reads as
+visit is in the denominator (one per pair, plus one bare-deletion visit per
+eligible pair, both from `sweep::edge_visits`), so an edge the run has not reached reads as
 honestly unchecked.
 
 `Event::Start` still carries `synapse_visits_deferred`, beside the
@@ -395,7 +404,9 @@ wrapper): a distinct pair that
   min for a measured hidden neuron or input wire, `0` for a constant).
 
 Ranked edges sort by `|weight| × source range`, smallest first, ties broken by
-visit key, and take the first synapse slots of the even interleave with hidden
+visit key. A pair's [bare-deletion key](#bare-synapse-deletions) shares its
+product, so on a ranked pair it sits immediately after its compensated key; on
+any other pair it falls in the explore-key tail. Ranked edges take the first synapse slots of the even interleave with hidden
 neurons. Under a ranking strategy every other pair follows them in the
 remaining synapse slots, in explore-key order. Under the random control (the
 default) every slot the ranked edges do not take, neuron or synapse, is filled
@@ -422,6 +433,53 @@ A ranked edge is treated differently at three points:
   edge never joins a bundle, and a cohort whose winners are all ranked edges
   builds no bundles (the carried pool included), so one losing edge cannot hide
   the rest.
+
+### Bare synapse deletions
+
+Issue #309. Folding the source's mean into the target's bias is not bit-exact,
+so a compensated cut whose complexity saving is about `1e-8` can lose on the
+sampled screen, and because its visit key is just the pair, that loser verdict
+retired the pair without the plain deletion ever being scored. Each **eligible**
+pair therefore has a second visit key, `synapse␟from␟to␟bare`.
+
+Its candidate (`prune::prune_edge_uncompensated`) is built by core: the request
+to `prune_synapse` carries no statistic, so core takes its `no-statistics`
+branch, leaves the target's bias unchanged, and still runs its cleanup fixed
+point. It then passes `validate_creature`, and its `PruneDetail` names the
+target under `uncompensated` with the reason `no-statistics` and the transform
+as approximate. Ockham keeps no rewrite of its own for it. Core has no
+dedicated uncompensated request, and a `constant` source is folded by core even
+with no statistics, so a constant source is left to the compensated visit, which
+is already exact for it; a result in which core did fold is refused. The
+constant-source remainder is `blocked: stSoftwareAU/NEAT-AI-core#917`.
+
+A pair is eligible (`ordering::EdgeShape::bare_deletable`) when
+
+- it carries exactly one synapse, untyped (standard role), so `IF`-role and
+  other typed edges are not eligible;
+- the destination has a smooth squash (the `has_smooth_squash` rule ranked edges
+  use: not an aggregate such as MINIMUM, MAXIMUM or IF, and not STEP, BIPOLAR or
+  another discontinuous squash);
+- the destination has at least three incoming synapses, so its fan stays at two
+  or more and the last inward synapse is never deleted; and
+- the source is an input neuron (never removed, whatever its fan-out) or a
+  hidden neuron with at least two outgoing synapses, so the cut does not strand
+  it and have cleanup remove it. A constant source is not eligible.
+
+The compensated visit is unchanged and stays its own candidate. The two are
+screened, scored and accepted separately: each key has its own screen record and
+cached verdict, and a verdict filed for one never suppresses the other. An older
+binary parses a bare key as no edge and filters it out of cache reads, so
+mixed-version hosts are unaffected.
+
+A ranked bare deletion is treated like any [ranked edge](#ranked-edges): the
+lenient ranked screen, its own cohort, and acceptance on any strictly higher
+paired full-corpus score. An unranked one keeps the ordinary screen threshold
+and `--min-improvement` floor. Either is accepted only on its own full-corpus
+score against the creature it was cut from.
+A bare deletion, ranked or not, joins no bundle and no combined replay plan, so
+no other cut in the same plan can carry it: it is scored as an individual and
+accepted only on its own delta.
 
 ### Accepting a pure synapse win
 
@@ -1287,7 +1345,7 @@ flowchart TD
 one place so the tag, the commit description and `report` can never disagree:
 
 ```text
-sweep 1204/5013 checked (24.0% of epoch), 7 cut, 330/2000 synapses, 42 tagged
+sweep 1204/5013 checked (24.0% of epoch), 7 cut, 330/2000 edge visits, 42 tagged
 ```
 
 The denominator is every **visit** on the **current** incumbent — every hidden
@@ -1295,13 +1353,15 @@ neuron and every synapse (#137):
 
 - a screen record for a visit no longer on the creature is ignored — it raises
   neither `checked` nor `hidden`;
-- every synapse the incumbent carries is one visit, keyed by its ordered
-  endpoint pair, and sits in the denominator beside the hidden neurons (#137).
+- every ordered endpoint pair the incumbent carries is one **edge visit**, and
+  so is the bare-deletion key of each pair eligible for one (#309), so an
+  eligible pair counts twice: the figure counts visits, not distinct edges. All
+  of them sit in the denominator beside the hidden neurons (#137).
   Typed edges are counted too: the razor refuses to cut one, the sweep visits it
   all the same, and the blocked record that visit files is what makes it
   *checked* — so a creature full of typed edges reaches a complete sweep instead
-  of standing permanently short of one. `synapses` and `synapsesChecked` report
-  that half beside the total, and `checkable` stays the whole visit population,
+  of standing permanently short of one. `synapses` and `synapsesChecked` (the keys keep their names) report
+  that edge-visit half beside the total, and `checkable` stays the whole visit population,
   so `percent` and `sweepComplete` keep their arithmetic;
 - duplicate records for one uuid count once;
 - tagged neurons stay in the denominator and a screened one
@@ -1336,8 +1396,8 @@ no coverage state, and nothing is journalled — absent rather than a misleading
 
 ```mermaid
 flowchart LR
-    H["hidden on current incumbent"] --> C["checkable = every hidden neuron<br/>+ every synapse visit"]
-    E["synapses on current incumbent<br/>(one per ordered pair)"] --> C
+    H["hidden on current incumbent"] --> C["checkable = every hidden neuron<br/>+ every edge visit"]
+    E["edge visits on current incumbent<br/>(one per ordered pair, plus one bare<br/>deletion per eligible pair)"] --> C
     C --> T{"tagged?"}
     T -->|yes| G["also counted as tagged —<br/>reported beside the percentage"]
     T -->|no| N["counted in the denominator only"]
@@ -1520,14 +1580,14 @@ into `--output-dir`, beside `best.json`:
 ```text
 🪒 Ockham neuron screening coverage
 sweep:     1204 of 5013 visits (24.0% of epoch)
-synapses:  330 of 2000 edges checked this epoch
+synapses:  330 of 2000 edge visits checked this epoch
 epoch:     corpus 6fc028da — coverage counts this corpus only
 cut:       7 this run
 unchecked: 3809 remaining this epoch (~39 runs at 100/run)
 blocked:   412 checked with no cut proposed
 reasons:   other 380 (92.2%) · missing-activation 32 (7.8%)
 tagged:    42 carry tags, screened like any other
-snapshot:  final · creature 4b1d90c7 · 3013 hidden + 2000 synapses = 5013 visits
+snapshot:  final · creature 4b1d90c7 · 3013 hidden + 2000 edge visits = 5013 visits
 progress:  100 newly checked this run
 passes:    7 complete this epoch · 1 this run · pass 8 in progress
 rescan:    0.02 creature-equivalent this run · 120 visit attempts
@@ -1535,8 +1595,8 @@ visits:    neurons 120 (118 revisits)
 origin:    first-ever 2 · prior-epoch revisits 0 · current-epoch revisits 118
 ordering:  composite · seed 42 · unchecked-first on
 history:   4802 of 5013 ever checked across 3 corpus epochs
-lifetime:  95.8% ever checked (all epochs, not a current-corpus score) · neurons 2890 of 3013 · synapses 1912 of 2000
-never:     211 never checked · neurons 123 · synapses 88
+lifetime:  95.8% ever checked (all epochs, not a current-corpus score) · neurons 2890 of 3013 · edge visits 1912 of 2000
+never:     211 never checked · neurons 123 · edge visits 88
 staleness: epochs since last visit · 0: 3100 · 1: 1200 · 2-4: 402 · 5+: 0 · unknown: 100 · oldest 2
 winners:   38 screened · 22 confirmed · 1 applied · 21 carried
 bundles:   9 plans · best 14 cuts (Δ +1.2e-4) · 3 skipped
@@ -1544,7 +1604,7 @@ dropped:   12 entries over budget (est 18s/creature)
 funnel:    neurons 9100 visits · 8680 blocked · 420 proposed · 312 screened · 24 scored
 funnel:    synapses 31400 visits · 29295 blocked · 2105 proposed · 1840 screened · 60 scored
 rate:      neurons 312 screened/h · synapses 1840 screened/h · full rescan ~0.8h
-eta:       visit rescan ~0.2h · scored rescan ~0.8h · 5013 neurons + 2000 edges eligible
+eta:       visit rescan ~0.2h · scored rescan ~0.8h · 5013 neurons + 2000 edge visits eligible
 ```
 
 - the runs-remaining estimate divides `unchecked` by the configured
@@ -1553,8 +1613,8 @@ eta:       visit rescan ~0.2h · scored rescan ~0.8h · 5013 neurons + 2000 edge
   zero. A finished sweep reads `0 remaining — sweep complete for this epoch`
   instead (#102), and a creature with no hidden neurons reads
   `0 remaining — no hidden neurons to sweep`: there was nothing to finish;
-- the `synapses:` line is omitted when the creature carries no synapse visits,
-  and says how much of the edge half of the `sweep:` denominator has been
+- the `synapses:` line is omitted when the creature carries no edge visits,
+  and says how much of the edge-visit half of the `sweep:` denominator has been
   reached (#137). It carries **no percentage of its own**: the only percentage
   in the block is `sweep:`, over the whole visit population, so two
   identically-suffixed percentages with different denominators can never sit one
@@ -1667,8 +1727,8 @@ screen history, is reporting only, and changes nothing about the sweep order.
 The `sweep:` percentage and strict pass semantics are unchanged.
 
 - **Lifetime coverage** (`lifetime:`, `never:`) counts the hidden neurons and
-  synapses the creature carries now that have a record in any corpus epoch,
-  split into neurons and synapses. `never:` counts the present keys with no
+  edge visits the creature carries now that have a record in any corpus epoch,
+  split into neurons and edge visits (an eligible pair is two visits, #309). `never:` counts the present keys with no
   record at all. Records for keys no longer on the creature are ignored. These
   are historical figures, not a current-corpus score: a neuron checked against
   last month's training data counts here.

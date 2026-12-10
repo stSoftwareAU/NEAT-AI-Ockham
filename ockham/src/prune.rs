@@ -625,6 +625,40 @@ pub fn prune_edge(
     prune_edge_by_key(incumbent, &key, source_value, source_stats)
 }
 
+/// Cut the edge `from_uuid`→`to_uuid` through core with **no compensation** (#309).
+///
+/// The request carries no statistic, so core's `prune_synapse` takes its
+/// `NoStatistics` branch: no bias fold and no correlated share. Core's own
+/// cleanup fixed point and Ockham's [`validate_creature`] guard still run, as
+/// for every other candidate; nothing is rewritten here.
+///
+/// Core folds a source the creature fixes (a `constant`) even with no
+/// statistics. That is the compensated cut, not this one, so such a result is
+/// refused rather than passed off as a bare deletion; the eligibility rule
+/// (`crate::ordering::EdgeShape::bare_deletable`) keeps those sources out.
+///
+/// # Errors
+///
+/// [`PruneRefusal`] when the incumbent carries no such pair, when core refuses
+/// the request, when the result does not validate, or when core compensated
+/// the target after all.
+pub fn prune_edge_uncompensated(
+    incumbent: &CreatureExport,
+    from_uuid: &str,
+    to_uuid: &str,
+) -> Result<PrunedCandidate, PruneRefusal> {
+    let built = prune_edge(incumbent, from_uuid, to_uuid, None, None)?;
+    if !built.detail.bias_folds.is_empty() || !built.detail.weight_shares.is_empty() {
+        return Err(PruneRefusal {
+            reason: BlockedReason::Other,
+            detail: format!(
+                "core compensated `{from_uuid}`→`{to_uuid}` (a fixed source), so it is not an uncompensated deletion"
+            ),
+        });
+    }
+    Ok(built)
+}
+
 /// Prune the exact `(from, to, role)` edge through the canonical core engine.
 ///
 /// Unlike [`prune_edge`], this request distinguishes roles sharing a pair.
@@ -1788,5 +1822,109 @@ mod tests {
             !json.contains("\"weightShares\""),
             "an empty list is not written: {json}"
         );
+    }
+
+    // ---------------------------------------------------------------------
+    // Bare single-synapse deletion (Issue #309)
+    // ---------------------------------------------------------------------
+
+    /// `src` (fan-out 2) and `h2` feed `d` alongside `input-0`: `d` keeps a fan of two after any one cut.
+    fn bare_fixture() -> CreatureExport {
+        creature(
+            1,
+            1,
+            vec![
+                neuron("hidden", "src", 0.1, Some("TANH")),
+                neuron("hidden", "h2", 0.2, Some("TANH")),
+                neuron("hidden", "d", 0.3, Some("TANH")),
+                neuron("output", "output-0", 0.4, Some("IDENTITY")),
+            ],
+            vec![
+                synapse("input-0", "src", 1.0),
+                synapse("input-0", "h2", 1.0),
+                synapse("input-0", "d", 0.8),
+                synapse("src", "d", 0.5),
+                synapse("h2", "d", 0.5),
+                synapse("src", "output-0", 0.3),
+                synapse("d", "output-0", 1.0),
+            ],
+        )
+    }
+
+    #[test]
+    fn uncompensated_cut_removes_only_the_one_edge_and_touches_no_bias() {
+        let incumbent = bare_fixture();
+        let built = prune_edge_uncompensated(&incumbent, "src", "d").unwrap();
+        assert_eq!(built.creature.synapses.len(), incumbent.synapses.len() - 1);
+        assert!(
+            !built
+                .creature
+                .synapses
+                .iter()
+                .any(|s| s.from_uuid == "src" && s.to_uuid == "d")
+        );
+        assert_eq!(uuids(&built.creature), uuids(&incumbent), "no neuron goes");
+        for n in &incumbent.neurons {
+            assert_eq!(bias_of(&built.creature, &n.uuid), n.bias, "{}", n.uuid);
+        }
+        assert_eq!(built.detail.transform_class, TransformClass::Approximate);
+        assert_eq!(built.detail.removed_synapses.len(), 1);
+        assert_eq!(built.detail.removed_synapses[0].role, "standard");
+        assert!(built.detail.bias_folds.is_empty());
+        assert!(built.detail.weight_shares.is_empty());
+        assert!(built.detail.cascade_neurons.is_empty());
+        let record = &built.detail.uncompensated[0];
+        assert_eq!(record.reason, "no-statistics");
+        assert_eq!(record.target_uuid, "d");
+        assert_eq!(record.squash, "TANH");
+        assert_eq!(record.weight_sum, 0.5);
+        assert_eq!(record.dropped_mean, None);
+    }
+
+    #[test]
+    fn uncompensated_cut_differs_from_the_compensated_prune_which_moves_the_bias() {
+        let incumbent = bare_fixture();
+        let bare = prune_edge_uncompensated(&incumbent, "src", "d").unwrap();
+        let folded = prune_edge(&incumbent, "src", "d", Some(0.4), None).unwrap();
+        assert_ne!(bias_of(&folded.creature, "d"), bias_of(&incumbent, "d"));
+        assert_eq!(bias_of(&bare.creature, "d"), bias_of(&incumbent, "d"));
+        assert_ne!(bare.creature, folded.creature);
+    }
+
+    #[test]
+    fn uncompensated_cut_keeps_an_input_whose_only_edge_it_removes() {
+        let mut incumbent = bare_fixture();
+        incumbent.input = 2;
+        incumbent.synapses.push(synapse("input-1", "d", 0.7));
+        let built = prune_edge_uncompensated(&incumbent, "input-1", "d").unwrap();
+        assert_eq!(built.creature.input, 2);
+        assert!(
+            built
+                .creature
+                .synapses
+                .iter()
+                .any(|s| s.from_uuid == "input-0")
+        );
+        for n in &incumbent.neurons {
+            assert_eq!(bias_of(&built.creature, &n.uuid), n.bias, "{}", n.uuid);
+        }
+    }
+
+    #[test]
+    fn uncompensated_cut_refuses_a_constant_source_core_folds_anyway() {
+        let mut incumbent = bare_fixture();
+        incumbent
+            .neurons
+            .insert(1, neuron("constant", "c0", 0.5, None));
+        incumbent.synapses.push(synapse("c0", "d", 0.6));
+        let refusal = prune_edge_uncompensated(&incumbent, "c0", "d").unwrap_err();
+        assert_eq!(refusal.blocked_reason(), BlockedReason::Other);
+        assert!(refusal.detail.contains("compensated"), "{}", refusal.detail);
+    }
+
+    #[test]
+    fn uncompensated_cut_refuses_an_absent_pair() {
+        let refusal = prune_edge_uncompensated(&bare_fixture(), "h2", "src").unwrap_err();
+        assert_eq!(refusal.blocked_reason(), BlockedReason::Other);
     }
 }

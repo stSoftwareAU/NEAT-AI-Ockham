@@ -357,6 +357,10 @@ pub fn random_order(creature: &CreatureExport, seed: u64) -> Vec<String> {
 /// kept accepting single-synapse deletions of exactly that shape which a
 /// uniform shuffle reached late and a 1% screen could not see.
 ///
+/// An eligible pair also carries a bare-deletion visit (Issue #309), which
+/// shares its pair's product: in the ranked prefix the compensated key sorts
+/// first (the shorter key) and the bare key right after it.
+///
 /// The rest are ordered by [`explore_key`] of their visit key (Issue #316), so
 /// adding an edge cannot move any other visit, and the neuron order the
 /// strategies produced for the same seed is untouched.
@@ -381,15 +385,13 @@ pub(crate) fn synapse_order_parts(
     seed: u64,
 ) -> (Vec<String>, Vec<String>) {
     let edges = RankedEdges::new(creature, stats);
-    let mut seen: HashSet<(&str, &str)> = HashSet::new();
     let mut ranked: Vec<(f64, String)> = Vec::new();
     let mut rest: Vec<String> = Vec::new();
-    for syn in &creature.synapses {
-        if !seen.insert((syn.from_uuid.as_str(), syn.to_uuid.as_str())) {
+    for key in crate::sweep::edge_visits(creature) {
+        let Some((from, to)) = crate::sweep::parse_synapse_key(&key) else {
             continue;
-        }
-        let key = crate::sweep::synapse_key(&syn.from_uuid, &syn.to_uuid);
-        match edges.product(&syn.from_uuid, &syn.to_uuid) {
+        };
+        match edges.product(from, to) {
             Some(product) => ranked.push((product, key)),
             None => rest.push(key),
         }
@@ -425,33 +427,38 @@ fn has_smooth_squash(neuron: &NeuronExport) -> bool {
     })
 }
 
-/// The ranked-edge rule over one creature, indexed once (Issue #308).
+/// The structural shape of one creature's edges, indexed once (Issue #308, #309).
 ///
-/// Built in O(synapses + neurons) so a loop over every synapse asks
-/// [`Self::product`] in O(1); rebuilding per edge is quadratic on a production
-/// creature. The incumbent and statistics must not change while it is in use.
+/// The one owner of which edges are untyped, singular and into a smooth squash
+/// with fan to spare. [`RankedEdges`] adds weight and range on top of it, and
+/// the bare-deletion visit asks [`Self::bare_deletable`]. Built in
+/// O(synapses + neurons); the creature must not change while it is in use.
 #[derive(Debug)]
-pub struct RankedEdges<'a> {
+pub struct EdgeShape<'a> {
     /// Synapse count and the first synapse per ordered `(from, to)` pair.
     pairs: HashMap<(&'a str, &'a str), (usize, &'a SynapseExport)>,
     /// Incoming synapse count per destination.
     fan_in: HashMap<&'a str, usize>,
+    /// Outgoing synapse count per source.
+    fan_out: HashMap<&'a str, usize>,
     neurons: HashMap<&'a str, &'a NeuronExport>,
-    ranges: SourceRanges<'a>,
+    creature: &'a CreatureExport,
 }
 
-impl<'a> RankedEdges<'a> {
-    /// Index `creature`'s edges and `stats`' source ranges.
-    pub fn new(creature: &'a CreatureExport, stats: &'a ActivationStats) -> Self {
+impl<'a> EdgeShape<'a> {
+    /// Index `creature`'s edges and neurons.
+    pub fn new(creature: &'a CreatureExport) -> Self {
         let mut pairs: HashMap<(&str, &str), (usize, &SynapseExport)> =
             HashMap::with_capacity(creature.synapses.len());
         let mut fan_in: HashMap<&str, usize> = HashMap::new();
+        let mut fan_out: HashMap<&str, usize> = HashMap::new();
         for syn in &creature.synapses {
             pairs
                 .entry((syn.from_uuid.as_str(), syn.to_uuid.as_str()))
                 .and_modify(|(count, _)| *count += 1)
                 .or_insert((1, syn));
             *fan_in.entry(syn.to_uuid.as_str()).or_insert(0) += 1;
+            *fan_out.entry(syn.from_uuid.as_str()).or_insert(0) += 1;
         }
         let mut neurons = HashMap::with_capacity(creature.neurons.len());
         for n in &creature.neurons {
@@ -460,7 +467,78 @@ impl<'a> RankedEdges<'a> {
         Self {
             pairs,
             fan_in,
+            fan_out,
             neurons,
+            creature,
+        }
+    }
+
+    /// The single untyped synapse on `(from, to)` when the cut leaves the
+    /// destination's fan at two or more, else `None`.
+    ///
+    /// Requires: exactly one synapse on the pair; the standard role; a
+    /// destination that exists with a smooth squash (see `has_smooth_squash`,
+    /// which excludes aggregates, STEP, BIPOLAR and the other discontinuous
+    /// squashes); and at least three incoming synapses on the destination.
+    fn single_untyped(&self, from: &str, to: &str) -> Option<&'a SynapseExport> {
+        let &(count, edge) = self.pairs.get(&(from, to))?;
+        if count != 1 {
+            return None;
+        }
+        if parse_synapse_type(edge.synapse_type.as_deref()) != SynapseType::Standard {
+            return None;
+        }
+        let destination = self.neurons.get(to)?;
+        if !has_smooth_squash(destination) {
+            return None;
+        }
+        if self.fan_in.get(to).copied().unwrap_or(0) < 3 {
+            return None;
+        }
+        Some(edge)
+    }
+
+    /// `true` when cutting only the synapse on `(from, to)` with no bias
+    /// compensation is a valid edit that removes no neuron (Issue #309).
+    ///
+    /// The pair must satisfy the shared shape rule, and the source must not be
+    /// one the cut would strand or core would fold regardless:
+    ///
+    /// - an **input** is never removed and validation asks nothing of its
+    ///   outgoing edges, so it is eligible whatever its fan-out;
+    /// - a **hidden** source needs at least two outgoing synapses, since losing
+    ///   its last would leave it dead and cleanup would remove the neuron;
+    /// - a **constant** (or any source whose neuron is not listed) is left out:
+    ///   core folds a fixed source's value even with no statistics, so its
+    ///   compensated cut is already the exact one.
+    pub fn bare_deletable(&self, from: &str, to: &str) -> bool {
+        if self.single_untyped(from, to).is_none() {
+            return false;
+        }
+        match self.neurons.get(from).map(|n| n.neuron_type.as_str()) {
+            None => crate::stats::is_input_uuid(self.creature, from),
+            Some("hidden") => self.fan_out.get(from).copied().unwrap_or(0) >= 2,
+            Some(_) => false,
+        }
+    }
+}
+
+/// The ranked-edge rule over one creature, indexed once (Issue #308).
+///
+/// Built in O(synapses + neurons) so a loop over every synapse asks
+/// [`Self::product`] in O(1); rebuilding per edge is quadratic on a production
+/// creature. The incumbent and statistics must not change while it is in use.
+#[derive(Debug)]
+pub struct RankedEdges<'a> {
+    shape: EdgeShape<'a>,
+    ranges: SourceRanges<'a>,
+}
+
+impl<'a> RankedEdges<'a> {
+    /// Index `creature`'s edges and `stats`' source ranges.
+    pub fn new(creature: &'a CreatureExport, stats: &'a ActivationStats) -> Self {
+        Self {
+            shape: EdgeShape::new(creature),
             ranges: SourceRanges::new(creature, stats),
         }
     }
@@ -482,24 +560,11 @@ impl<'a> RankedEdges<'a> {
     /// pre-activation, so the cut is nearly free, yet saves a synapse of
     /// complexity, a gain a sampled screen cannot see.
     pub fn product(&self, from: &str, to: &str) -> Option<f64> {
-        let &(count, edge) = self.pairs.get(&(from, to))?;
-        if count != 1 {
-            return None;
-        }
-        if parse_synapse_type(edge.synapse_type.as_deref()) != SynapseType::Standard {
-            return None;
-        }
+        let edge = self.shape.single_untyped(from, to)?;
         let magnitude = edge.weight.abs();
         if !magnitude.is_finite()
             || (RANKED_EDGE_LOST_BAND.0..=RANKED_EDGE_LOST_BAND.1).contains(&magnitude)
         {
-            return None;
-        }
-        let destination = self.neurons.get(to)?;
-        if !has_smooth_squash(destination) {
-            return None;
-        }
-        if self.fan_in.get(to).copied().unwrap_or(0) < 3 {
             return None;
         }
         let product = magnitude * self.ranges.get(from)?;
@@ -1546,11 +1611,8 @@ mod tests {
     fn synapse_order_covers_every_distinct_pair_exactly_once() {
         let creature = wired();
         let order = synapse_order(&creature, &stats(), 3);
-        let mut expected: Vec<String> = creature
-            .synapses
-            .iter()
-            .map(|s| crate::sweep::synapse_key(&s.from_uuid, &s.to_uuid))
-            .collect();
+        // Every distinct pair, plus the bare deletion of each eligible one (#309).
+        let mut expected = crate::sweep::edge_visits(&creature);
         expected.sort();
         expected.dedup();
         let mut got = order.clone();
@@ -1678,7 +1740,11 @@ mod tests {
     /// Asserts the whole order is a permutation, then returns its first `n` keys.
     fn prefix(creature: &CreatureExport, stats: &ActivationStats, n: usize) -> Vec<String> {
         let order = synapse_order(creature, stats, 9);
-        assert_eq!(order.len(), creature.synapses.len(), "{order:?}");
+        assert_eq!(
+            order.len(),
+            crate::sweep::edge_visits(creature).len(),
+            "{order:?}"
+        );
         let mut unique = order.clone();
         unique.sort();
         unique.dedup();
@@ -1715,7 +1781,7 @@ mod tests {
         assert!(creature.synapses.len() > 17_000);
 
         let order = synapse_order(&creature, &stats, 5);
-        assert_eq!(order.len(), creature.synapses.len());
+        assert_eq!(order.len(), crate::sweep::edge_visits(&creature).len());
         let mut unique = order.clone();
         unique.sort();
         unique.dedup();
@@ -1970,5 +2036,45 @@ mod tests {
         );
         assert_eq!(explore_key(a, "h1"), explore_key(a, "h1"));
         assert_ne!(explore_key(a, "h1"), explore_key(b, "h1"));
+    }
+
+    /// Issue #309: the bare deletion shares its pair's product, so in the ranked
+    /// prefix it follows the compensated key; an ineligible pair has only the
+    /// compensated key.
+    #[test]
+    fn the_bare_key_follows_the_compensated_key_in_the_ranked_prefix() {
+        let creature = creature(
+            1,
+            1,
+            vec![
+                neuron("hidden", "src", 0.0, Some("TANH")),
+                neuron("hidden", "h2", 0.0, Some("TANH")),
+                neuron("hidden", "d", 0.0, Some("TANH")),
+                neuron("output", "output-0", 0.0, Some("IDENTITY")),
+            ],
+            vec![
+                synapse("input-0", "src", 1.0),
+                synapse("input-0", "h2", 1.0),
+                synapse("input-0", "d", 0.8),
+                synapse("src", "d", 0.5),
+                synapse("h2", "d", 0.5),
+                synapse("src", "output-0", 0.3),
+                synapse("d", "output-0", 1.0),
+            ],
+        );
+        let mut stats = ActivationStats::empty();
+        for (i, uuid) in ["src", "h2"].iter().enumerate() {
+            stats.neurons.push(measured(uuid, i, -0.5, 0.5));
+        }
+        let (ranked, _) = synapse_order_parts(&creature, &stats, 4);
+        let comp = crate::sweep::synapse_key("src", "d");
+        let bare = crate::sweep::bare_deletion_key("src", "d");
+        let at = ranked.iter().position(|k| *k == comp).expect("ranked");
+        assert_eq!(ranked[at + 1], bare);
+        let h2_edge = crate::sweep::synapse_key("h2", "d");
+        assert!(ranked.contains(&h2_edge));
+        assert!(!ranked.contains(&crate::sweep::bare_deletion_key("h2", "d")));
+        let all = synapse_order(&creature, &stats, 4);
+        assert_eq!(all.len(), crate::sweep::edge_visits(&creature).len());
     }
 }
