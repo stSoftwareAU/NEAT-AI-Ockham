@@ -148,8 +148,10 @@ The fleet verdict cache does not key on scorer arguments. It needs no key change
 because directory mode itself already moves scores by that tolerance when a
 batch's make-up changes.
 
-Unique edge roles (typed IF edges in `forest-if`) and deadlines are untouched:
-the bench drives the production `Sweep`, `screen_batch` and `evaluate_full`.
+Unique edge roles (typed IF edges in `forest-if`) are untouched: the bench
+drives the production `Sweep`, `screen_batch` and `evaluate_full`. Deadlines are
+not untouched, because the ordinary confirmation is a scorer call of its own;
+see [Publication needs ordinary verification](#publication-needs-ordinary-verification).
 
 ## Publication needs ordinary verification
 
@@ -172,8 +174,37 @@ Covered by `ockham/src/promote.rs::a_cohort_win_the_ordinary_scorer_refuses_is_n
 `an_ordinary_scorer_publishes_with_no_second_verification`, and for the scorer
 by `ockham/src/scorer.rs::without_cohort_strips_only_the_cohort_flag`.
 
-The confirmation scores two creatures, so it is cheap beside the cohort of about
-60 entries. It is charged in the cohort arm above (3 scorer calls, not 2).
+Population re-entry publishes too. `reentry::compare_with_champion` scores the
+Ockham best, the champion and the baseline in one call, and a positive headroom
+writes `population-candidate.json`. It therefore scores with the ordinary
+scorer (`without_cohort()` when the run is in cohort mode), never on a cohort
+score. The call holds three creatures, so cohort mode would save nothing there.
+Covered by `ockham/src/reentry.rs::a_frontier_win_seen_only_in_cohort_mode_writes_no_population_candidate`
+and `a_frontier_win_the_ordinary_scorer_confirms_is_published`.
+
+### The confirmation is not free, and the deadline pays for it
+
+The confirmation scores two creatures with nothing shared, so it is not cheap
+beside the cohort. In the 200,000-record rows the cohort call
+(`fullOutcomeMs`) took about 265 to 395 ms and the confirmation (`fullMs` less
+`fullOutcomeMs`, scorer start-up included) a comparable 160 to 480 ms. It is
+charged in the cohort arm above (3 scorer calls, not 2), which is why the
+cohort arm's totals include it.
+
+The run's wall-clock budget accounts for it as well:
+
+- `FullOutcome::confirm_ms` reports the confirmation's own time, apart from
+  `full_ms`, so the cohort's per-creature cost estimate stays a cohort figure.
+- The run's cost model keeps a smoothed `confirm_ms`. Until one has been
+  measured it prices the confirmation as two opening-baseline creatures.
+- `cohort_budget` subtracts that figure from the usable budget (after the
+  existing 25% apply reserve) before it sizes the cohort. When the remaining
+  time cannot pay for both a cohort and its confirmation, no cohort starts, the
+  run stops with reason `budget`, and the win is left in the screen cache for
+  the next run, as for any cohort that cannot finish.
+
+Covered by `ockham/src/run.rs::a_cohort_mode_budget_pays_for_the_ordinary_confirmation`
+and `ockham/src/promote.rs::the_confirmation_time_is_reported_only_when_one_ran`.
 
 ## Conclusion
 

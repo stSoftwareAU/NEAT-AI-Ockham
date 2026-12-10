@@ -492,6 +492,12 @@ struct CostModel {
     full_per_creature_ms: Option<f64>,
     screen_per_creature_ms: Option<f64>,
     baseline_per_creature_ms: Option<f64>,
+    /// Whether a win is re-scored by the ordinary scorer before it is published
+    /// (cohort mode, Issue #310). That call runs after the cohort, so the
+    /// cohort's budget must leave room for it.
+    confirms: bool,
+    /// Smoothed wall time of one such confirmation, once one has run.
+    confirm_ms: Option<f64>,
     sample_rate: Option<f64>,
     /// What a whole screening batch costs relative to one pass at
     /// [`Self::sample_rate`] — `1.0` for the fixed-rate control (#104).
@@ -518,6 +524,35 @@ impl CostModel {
         if baseline_ms > 0 {
             self.baseline_per_creature_ms = Some(baseline_ms as f64);
         }
+    }
+
+    /// Record one ordinary confirmation of a cohort-mode win (Issue #310).
+    fn observe_confirm(&mut self, confirm_ms: u64) {
+        let sample = confirm_ms as f64;
+        self.confirm_ms = Some(match self.confirm_ms {
+            None => sample,
+            Some(prev) => prev * (1.0 - FULL_COST_SMOOTHING) + sample * FULL_COST_SMOOTHING,
+        });
+    }
+
+    /// Milliseconds to hold back for the ordinary confirmation of a win.
+    ///
+    /// Zero unless the scorer is in cohort mode. The measured figure is used
+    /// once a confirmation has run; until then it is priced as two ordinary
+    /// full-corpus creatures (the incumbent and the winner), from the opening
+    /// baseline when there is one — a cohort's amortised per-creature cost would
+    /// understate it, because the confirmation shares nothing.
+    fn confirm_reserve_ms(&self) -> f64 {
+        if !self.confirms {
+            return 0.0;
+        }
+        self.confirm_ms
+            .or_else(|| {
+                self.baseline_per_creature_ms
+                    .or(self.full_per_creature_ms)
+                    .map(|ms| ms * 2.0)
+            })
+            .unwrap_or(0.0)
     }
 
     /// Milliseconds one screening batch of `candidates` is expected to cost.
@@ -586,7 +621,12 @@ impl CostModel {
         let Some(per_creature) = self.per_creature_ms().filter(|ms| *ms > 0.0) else {
             return CohortBudget::Unmeasured;
         };
-        let usable = remaining.as_millis() as f64 * (1.0 - BUDGET_RESERVE_FRACTION);
+        // The ordinary confirmation of a cohort-mode win runs after the cohort,
+        // so the cohort may not claim its time (Issue #310). A budget that
+        // cannot pay for both starts no cohort and leaves the win for the next
+        // run, exactly as a cohort that cannot finish does.
+        let usable = remaining.as_millis() as f64 * (1.0 - BUDGET_RESERVE_FRACTION)
+            - self.confirm_reserve_ms();
         // The incumbent baseline is scored in every cohort and buys no cut.
         let creatures = (usable / per_creature).floor();
         if !creatures.is_finite() || creatures < 2.0 {
@@ -1250,6 +1290,7 @@ fn ockham_loop(
     // screening reserve has a measurement to size itself from before the first
     // cohort has run (Issue #77).
     cost.observe_baseline(baseline_ms);
+    cost.confirms = scorer.without_cohort().is_some();
     let mut tally = WinnerTally::default();
 
     // Every visit, not every hidden neuron (#138): a creature with no hidden
@@ -1510,6 +1551,9 @@ fn ockham_loop(
                 Ok(full) => {
                     consecutive_fail = 0;
                     cost.observe_full(full.full_ms, full.entries());
+                    if let Some(ms) = full.confirm_ms {
+                        cost.observe_confirm(ms);
+                    }
                     tally.observe(&full, config.min_improvement);
                     journal_full(&journal_path, &full, clock, started)?;
                     if full.winner.is_none() && sampled.is_empty() && plain_applied.len() > 1 {
@@ -1571,6 +1615,9 @@ fn ockham_loop(
                             Ok(probe_full) => {
                                 consecutive_fail = 0;
                                 cost.observe_full(probe_full.full_ms, probe_full.entries());
+                                if let Some(ms) = probe_full.confirm_ms {
+                                    cost.observe_confirm(ms);
+                                }
                                 tally.observe(&probe_full, config.min_improvement);
                                 journal_full(&journal_path, &probe_full, clock, started)?;
                                 // The probes are the honest per-uuid measurement
@@ -2210,6 +2257,9 @@ fn ockham_loop(
             Ok(full) => {
                 consecutive_fail = 0;
                 cost.observe_full(full.full_ms, full.entries());
+                if let Some(ms) = full.confirm_ms {
+                    cost.observe_confirm(ms);
+                }
                 log::detail(&format!(
                     "full: {} individuals, {} bundles, {} skipped, {}ms, accepted={}",
                     full.individuals.len(),
@@ -7771,6 +7821,7 @@ mod tests {
                 creature: hidden_creature(&["h_a"]),
             }),
             full_ms: 10,
+            confirm_ms: None,
             skipped_bundles: 0,
             dropped_individuals: 0,
             dropped_bundles: 0,
@@ -8404,6 +8455,45 @@ mod tests {
             cost.cohort_budget(Duration::from_secs(1)),
             CohortBudget::TooSmall,
             "a cohort that cannot finish must never be started"
+        );
+    }
+
+    /// Issue #310: in cohort mode the ordinary confirmation runs after the
+    /// cohort, so the cohort may not be sized to the whole budget.
+    #[test]
+    fn a_cohort_mode_budget_pays_for_the_ordinary_confirmation() {
+        let mut plain = CostModel::new(Some(0.01), 1.0);
+        plain.observe_full(1_000, 9);
+        assert_eq!(plain.per_creature_ms(), Some(100.0));
+        let mut cohort = plain;
+        cohort.confirms = true;
+        // Before one has run, the confirmation is two baseline-priced creatures.
+        cohort.observe_baseline(2_000);
+        assert_eq!(cohort.confirm_reserve_ms(), 4_000.0);
+        // Once measured, the measurement stands in.
+        cohort.observe_confirm(30_000);
+        assert_eq!(cohort.confirm_reserve_ms(), 30_000.0);
+        assert_eq!(plain.confirm_reserve_ms(), 0.0, "ordinary mode has none");
+
+        // 100s left: 75s after the apply reserve, 45s once the confirmation is
+        // paid for, so 450 creatures instead of 750.
+        assert_eq!(
+            plain.cohort_budget(Duration::from_secs(100)),
+            CohortBudget::Entries(749)
+        );
+        assert_eq!(
+            cohort.cohort_budget(Duration::from_secs(100)),
+            CohortBudget::Entries(449)
+        );
+        // 40s left cannot pay for a 30s confirmation and a cohort: the win is
+        // left for the next run rather than overrunning the deadline.
+        assert_eq!(
+            cohort.cohort_budget(Duration::from_secs(40)),
+            CohortBudget::TooSmall
+        );
+        assert_ne!(
+            plain.cohort_budget(Duration::from_secs(40)),
+            CohortBudget::TooSmall
         );
     }
 

@@ -109,6 +109,13 @@ pub struct FullOutcome {
     pub winner: Option<LocalWinner>,
     /// Full scorer wall time (ms).
     pub full_ms: u64,
+    /// Wall time (ms) of the ordinary full verification that gated a
+    /// cohort-mode publication (Issue #310); `None` when none ran.
+    ///
+    /// Kept apart from `full_ms` so the cohort's per-creature cost estimate is
+    /// not skewed by a call that scores two creatures on the ordinary path, yet
+    /// still visible to the run's deadline arithmetic.
+    pub confirm_ms: Option<u64>,
     /// Plans dropped because the razor could no longer build them (#55, #108).
     ///
     /// A bundle whose next cut no longer proposes, or a group whose
@@ -665,13 +672,20 @@ pub fn evaluate_full(
         }
     }
 
+    let mut confirm_ms = None;
     let winner = if let Some((_, winner, creature, floor)) = best {
         match cfg.best_path {
             Some(path) => {
                 // Cohort scores rank and screen, but nothing is published on
                 // one: the winner must first beat the baseline again under the
                 // ordinary scorer (Issue #310).
-                if confirm_ordinary(scorer, training_dir, incumbent, &creature, floor, cfg.dir)? {
+                let confirm_started = clock.now();
+                let confirmed =
+                    confirm_ordinary(scorer, training_dir, incumbent, &creature, floor, cfg.dir)?;
+                if scorer.without_cohort().is_some() {
+                    confirm_ms = Some(clock.ms_since(confirm_started));
+                }
+                if confirmed {
                     if let Some(parent) = path.parent() {
                         std::fs::create_dir_all(parent)
                             .map_err(|e| format!("{}: {e}", parent.display()))?;
@@ -698,6 +712,7 @@ pub fn evaluate_full(
         sample_false_positives,
         winner,
         full_ms,
+        confirm_ms,
         skipped_bundles,
         dropped_individuals,
         dropped_bundles,
@@ -1080,6 +1095,39 @@ mod tests {
         assert!(winner.is_none(), "the ordinary check refused the win");
         assert!(!published, "a refused cohort win must not write best.json");
         assert_eq!(calls, vec!["cohort", "ordinary"]);
+    }
+
+    /// The confirmation is a scorer call of its own, so its time is reported
+    /// for the run's deadline arithmetic (Issue #310); an ordinary scorer has
+    /// none to report.
+    #[test]
+    fn the_confirmation_time_is_reported_only_when_one_ran() {
+        let run = |ordinary: bool| {
+            let incumbent = three_hidden();
+            let stats = stats_for(&incumbent);
+            let batch = candidates(&incumbent, &stats);
+            let one = vec![sampled(batch.into_iter().next().unwrap(), 0.90, 0.50)];
+            let tmp = tempfile::tempdir().unwrap();
+            let best = tmp.path().join("best.json");
+            let scorer = CohortStub {
+                cohort_score: 0.80,
+                ordinary_score: 0.79,
+                ordinary,
+                calls: Default::default(),
+            };
+            evaluate_full(
+                &SystemClock,
+                &scorer,
+                tmp.path(),
+                &incumbent,
+                &stats,
+                &one,
+                FullConfig::new(1e-6, &tmp.path().join("full"), Some(&best)),
+            )
+            .unwrap()
+        };
+        assert!(run(false).confirm_ms.is_some(), "cohort mode confirms");
+        assert!(run(true).confirm_ms.is_none(), "ordinary mode does not");
     }
 
     #[test]

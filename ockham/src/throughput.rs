@@ -686,6 +686,7 @@ mod tests {
                     creature: crate::fixtures::creature(1, 1, Vec::new(), Vec::new()),
                 }),
                 full_ms: 1,
+                confirm_ms: None,
                 skipped_bundles: 0,
                 dropped_individuals: 0,
                 dropped_bundles: 0,

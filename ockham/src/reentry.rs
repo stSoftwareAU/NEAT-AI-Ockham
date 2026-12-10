@@ -38,6 +38,11 @@ pub struct ReentryOutcome {
 }
 
 /// Compare Ockham best with `champion` in one full-corpus scorer call.
+///
+/// The comparison is what publishes `population-candidate.json`, so it runs on
+/// the ordinary scorer even when the run is in cohort mode (Issue #310): a
+/// cohort score ranks and screens but is never the publication evidence. The
+/// call holds three creatures, so cohort mode would save nothing here.
 #[allow(clippy::too_many_arguments)]
 pub fn compare_with_champion(
     scorer: &dyn DirectoryScorer,
@@ -58,6 +63,8 @@ pub fn compare_with_champion(
     std::fs::write(dir.join("baseline.json"), &champion.text)
         .map_err(|e| format!("baseline.json: {e}"))?;
 
+    let ordinary = scorer.without_cohort();
+    let scorer: &dyn DirectoryScorer = ordinary.as_deref().unwrap_or(scorer);
     let results = scorer
         .score_directory(dir, training_dir, ScorerMode::Full)
         .map_err(|e| e.to_string())?;
@@ -172,5 +179,105 @@ mod tests {
         assert!(!out.population_ready);
         assert!(out.population_headroom < 0.0);
         assert!(!cand.exists(), "must not emit a stale population candidate");
+    }
+
+    /// Issue #310: a frontier win seen only in cohort mode publishes nothing.
+    /// The comparison is scored by the ordinary scorer the cohort one hands
+    /// back, and it is that verdict that decides `population-candidate.json`.
+    struct CohortThenOrdinary {
+        cohort_ockham: f64,
+        ordinary_ockham: f64,
+        ordinary: bool,
+        calls: std::sync::Arc<std::sync::Mutex<Vec<&'static str>>>,
+    }
+
+    impl DirectoryScorer for CohortThenOrdinary {
+        fn score_directory(
+            &self,
+            creature_dir: &Path,
+            training_dir: &Path,
+            mode: ScorerMode,
+        ) -> Result<BTreeMap<String, crate::scorer::ScoreResult>, crate::scorer::ScorerError>
+        {
+            self.calls
+                .lock()
+                .unwrap()
+                .push(if self.ordinary { "ordinary" } else { "cohort" });
+            let mut stem_scores = BTreeMap::new();
+            stem_scores.insert("baseline".into(), 0.50);
+            stem_scores.insert(
+                "ockham".into(),
+                if self.ordinary {
+                    self.ordinary_ockham
+                } else {
+                    self.cohort_ockham
+                },
+            );
+            ScriptedScorer {
+                stem_scores,
+                ..ScriptedScorer::ok(0.50, 0.50)
+            }
+            .score_directory(creature_dir, training_dir, mode)
+        }
+
+        fn identity(&self) -> String {
+            "cohort-then-ordinary".into()
+        }
+
+        fn without_cohort(&self) -> Option<Box<dyn DirectoryScorer>> {
+            if self.ordinary {
+                return None;
+            }
+            Some(Box::new(CohortThenOrdinary {
+                ordinary: true,
+                calls: self.calls.clone(),
+                ..*self
+            }))
+        }
+    }
+
+    fn reentry_in_cohort_mode(
+        cohort_ockham: f64,
+        ordinary_ockham: f64,
+    ) -> (bool, bool, Vec<&'static str>) {
+        let ockham = Incumbent::from_creature(hidden_identity_creature(0.0, 1.0), "o").unwrap();
+        let champion = Incumbent::from_creature(hidden_identity_creature(0.1, 1.0), "c").unwrap();
+        let tmp = tempfile::tempdir().unwrap();
+        let calls = std::sync::Arc::new(std::sync::Mutex::new(Vec::new()));
+        let scorer = CohortThenOrdinary {
+            cohort_ockham,
+            ordinary_ockham,
+            ordinary: false,
+            calls: calls.clone(),
+        };
+        let cand = tmp.path().join("population-candidate.json");
+        let out = compare_with_champion(
+            &scorer,
+            tmp.path(),
+            &ockham,
+            &champion,
+            0.40,
+            1e-6,
+            &tmp.path().join("reentry"),
+            &cand,
+        )
+        .unwrap();
+        let calls = calls.lock().unwrap().clone();
+        (out.population_ready, cand.exists(), calls)
+    }
+
+    #[test]
+    fn a_frontier_win_seen_only_in_cohort_mode_writes_no_population_candidate() {
+        let (ready, written, calls) = reentry_in_cohort_mode(0.80, 0.50);
+        assert!(!ready, "the ordinary comparison found no headroom");
+        assert!(!written, "no population-candidate.json on a cohort score");
+        assert_eq!(calls, vec!["ordinary"], "the cohort scorer is not asked");
+    }
+
+    #[test]
+    fn a_frontier_win_the_ordinary_scorer_confirms_is_published() {
+        let (ready, written, calls) = reentry_in_cohort_mode(0.50, 0.80);
+        assert!(ready && written);
+        assert_eq!(calls, vec!["ordinary"]);
     }
 }
