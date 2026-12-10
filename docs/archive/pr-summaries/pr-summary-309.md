@@ -57,8 +57,9 @@ already removed the edge. Closes #309.
   under `uncompensated` with core's reason `no-statistics`, and `dropped_mean`
   is `None`. If core did fold (a fixed source) the helper refuses the result
   rather than passing it off as a bare deletion; eligibility keeps constants
-  out in the first place. A dedicated uncompensated core request for a constant
-  source is a matter for NEAT-AI-core, not for this PR.
+  out in the first place. The constant-source remainder is recorded as
+  `blocked: stSoftwareAU/NEAT-AI-core#917` (the owner's core request for an
+  uncompensated, bias-unchanged deletion), not an Ockham rewrite.
 - `parse_synapse_key` returns the endpoints for both key forms, so cascade
   estimates, replay, bundles, throughput and `assumed_kind` treat a bare key as
   the same edge. An older binary parses a bare key as no edge and filters it

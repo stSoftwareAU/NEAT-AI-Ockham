@@ -450,7 +450,8 @@ target under `uncompensated` with the reason `no-statistics` and the transform
 as approximate. Ockham keeps no rewrite of its own for it. Core has no
 dedicated uncompensated request, and a `constant` source is folded by core even
 with no statistics, so a constant source is left to the compensated visit, which
-is already exact for it; a result in which core did fold is refused.
+is already exact for it; a result in which core did fold is refused. The
+constant-source remainder is `blocked: stSoftwareAU/NEAT-AI-core#917`.
 
 A pair is eligible (`ordering::EdgeShape::bare_deletable`) when
 
