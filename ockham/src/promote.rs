@@ -636,7 +636,7 @@ pub fn evaluate_full(
     let mut bundles = Vec::new();
     let mut groups = Vec::new();
     let mut sample_false_positives = Vec::new();
-    let mut best: Option<(f64, LocalWinner, CreatureExport)> = None;
+    let mut best: Option<(f64, LocalWinner, CreatureExport, f64)> = None;
 
     for (stem, kind, uuids, creature, floor) in pending {
         let result = results
@@ -652,10 +652,10 @@ pub fn evaluate_full(
         if let Some(winner) = local_winner(&cand, &creature, floor)? {
             let take = match &best {
                 None => true,
-                Some((score, _, _)) => cand.score > *score,
+                Some((score, _, _, _)) => cand.score > *score,
             };
             if take {
-                best = Some((cand.score, winner, creature));
+                best = Some((cand.score, winner, creature, floor));
             }
         }
         match kind {
@@ -665,16 +665,26 @@ pub fn evaluate_full(
         }
     }
 
-    let winner = if let Some((_, winner, creature)) = best {
-        if let Some(path) = cfg.best_path {
-            if let Some(parent) = path.parent() {
-                std::fs::create_dir_all(parent)
-                    .map_err(|e| format!("{}: {e}", parent.display()))?;
+    let winner = if let Some((_, winner, creature, floor)) = best {
+        match cfg.best_path {
+            Some(path) => {
+                // Cohort scores rank and screen, but nothing is published on
+                // one: the winner must first beat the baseline again under the
+                // ordinary scorer (Issue #310).
+                if confirm_ordinary(scorer, training_dir, incumbent, &creature, floor, cfg.dir)? {
+                    if let Some(parent) = path.parent() {
+                        std::fs::create_dir_all(parent)
+                            .map_err(|e| format!("{}: {e}", parent.display()))?;
+                    }
+                    let json = creature_to_json(&creature).map_err(|e| e.to_string())?;
+                    std::fs::write(path, json).map_err(|e| format!("best.json: {e}"))?;
+                    Some(winner)
+                } else {
+                    None
+                }
             }
-            let json = creature_to_json(&creature).map_err(|e| e.to_string())?;
-            std::fs::write(path, json).map_err(|e| format!("best.json: {e}"))?;
+            None => Some(winner),
         }
-        Some(winner)
     } else {
         None
     };
@@ -693,6 +703,52 @@ pub fn evaluate_full(
         dropped_bundles,
         capped_plans: plans.dropped,
     })
+}
+
+/// Ordinary full verification of a winner scored in cohort mode (Issue #310).
+///
+/// Returns `true` when `scorer` is not in cohort mode (its full score already
+/// is the ordinary one). Otherwise the incumbent and the winner are scored
+/// together, paired in one call, by the ordinary scorer, and the winner is
+/// confirmed only if it still beats the incumbent by more than `floor`.
+/// A refused winner is logged and never published.
+fn confirm_ordinary(
+    scorer: &dyn DirectoryScorer,
+    training_dir: &Path,
+    incumbent: &CreatureExport,
+    winner: &CreatureExport,
+    floor: f64,
+    cohort_dir: &Path,
+) -> Result<bool, String> {
+    let Some(ordinary) = scorer.without_cohort() else {
+        return Ok(true);
+    };
+    let dir = cohort_dir.join("confirm");
+    std::fs::create_dir_all(&dir).map_err(|e| format!("{}: {e}", dir.display()))?;
+    write_creature(&dir, "baseline", incumbent)?;
+    write_creature(&dir, "winner", winner)?;
+    let results = ordinary
+        .score_directory(&dir, training_dir, ScorerMode::Full)
+        .map_err(|e| e.to_string())?;
+    crate::scorer::check_finite(&results).map_err(|e| e.to_string())?;
+    let baseline = results
+        .get("baseline")
+        .ok_or("confirm: ordinary scorer returned no `baseline` entry")?;
+    let scored = results
+        .get("winner")
+        .ok_or("confirm: ordinary scorer returned no `winner` entry")?;
+    let delta = scored.score - baseline.score;
+    if delta.partial_cmp(&floor) == Some(std::cmp::Ordering::Greater) {
+        crate::log::detail(&format!(
+            "ordinary full verification confirmed the cohort winner (delta {delta:.6})"
+        ));
+        Ok(true)
+    } else {
+        crate::log::warn(&format!(
+            "ordinary full verification refused the cohort winner (delta {delta:.6} <= {floor}); not published"
+        ));
+        Ok(false)
+    }
 }
 
 /// Score one canonical prebuilt proposal beside its immutable parent on the
@@ -935,6 +991,133 @@ mod tests {
         assert!(out.winner.is_none());
         assert_eq!(out.sample_false_positives.len(), 1);
         assert!(!best.exists(), "sample win must not write best.json");
+    }
+
+    /// A scorer in cohort mode: the cohort pass scores the cohort entry
+    /// `i000` at `cohort_score`, and the ordinary scorer it hands back scores
+    /// the confirmation's `winner` entry at `ordinary_score`.
+    struct CohortStub {
+        cohort_score: f64,
+        ordinary_score: f64,
+        ordinary: bool,
+        calls: std::sync::Arc<std::sync::Mutex<Vec<&'static str>>>,
+    }
+
+    impl DirectoryScorer for CohortStub {
+        fn score_directory(
+            &self,
+            creature_dir: &Path,
+            training_dir: &Path,
+            mode: ScorerMode,
+        ) -> Result<BTreeMap<String, ScoreResult>, crate::scorer::ScorerError> {
+            self.calls
+                .lock()
+                .unwrap()
+                .push(if self.ordinary { "ordinary" } else { "cohort" });
+            let mut stem_scores = BTreeMap::new();
+            stem_scores.insert("baseline".into(), 0.50);
+            stem_scores.insert("i000".into(), self.cohort_score);
+            stem_scores.insert("winner".into(), self.ordinary_score);
+            ScriptedScorer {
+                stem_scores,
+                ..ScriptedScorer::ok(0.50, 0.50)
+            }
+            .score_directory(creature_dir, training_dir, mode)
+        }
+
+        fn identity(&self) -> String {
+            "cohort-stub".into()
+        }
+
+        fn without_cohort(&self) -> Option<Box<dyn DirectoryScorer>> {
+            if self.ordinary {
+                return None;
+            }
+            Some(Box::new(CohortStub {
+                ordinary: true,
+                calls: self.calls.clone(),
+                ..*self
+            }))
+        }
+    }
+
+    fn publish_with_cohort_stub(
+        cohort_score: f64,
+        ordinary_score: f64,
+    ) -> (Option<LocalWinner>, bool, Vec<&'static str>) {
+        let incumbent = three_hidden();
+        let stats = stats_for(&incumbent);
+        let batch = candidates(&incumbent, &stats);
+        let one = vec![sampled(batch.into_iter().next().unwrap(), 0.90, 0.50)];
+        let tmp = tempfile::tempdir().unwrap();
+        let best = tmp.path().join("best.json");
+        let calls = std::sync::Arc::new(std::sync::Mutex::new(Vec::new()));
+        let scorer = CohortStub {
+            cohort_score,
+            ordinary_score,
+            ordinary: false,
+            calls: calls.clone(),
+        };
+        let out = evaluate_full(
+            &SystemClock,
+            &scorer,
+            tmp.path(),
+            &incumbent,
+            &stats,
+            &one,
+            FullConfig::new(1e-6, &tmp.path().join("full"), Some(&best)),
+        )
+        .unwrap();
+        let calls = calls.lock().unwrap().clone();
+        (out.winner, best.exists(), calls)
+    }
+
+    /// Issue #310: a win scored only in cohort mode is not published without
+    /// the ordinary full verification.
+    #[test]
+    fn a_cohort_win_the_ordinary_scorer_refuses_is_not_published() {
+        let (winner, published, calls) = publish_with_cohort_stub(0.80, 0.50);
+        assert!(winner.is_none(), "the ordinary check refused the win");
+        assert!(!published, "a refused cohort win must not write best.json");
+        assert_eq!(calls, vec!["cohort", "ordinary"]);
+    }
+
+    #[test]
+    fn a_cohort_win_the_ordinary_scorer_confirms_is_published() {
+        let (winner, published, calls) = publish_with_cohort_stub(0.80, 0.79);
+        assert!(winner.is_some());
+        assert!(published, "a confirmed win writes best.json");
+        assert_eq!(calls, vec!["cohort", "ordinary"]);
+    }
+
+    #[test]
+    fn an_ordinary_scorer_publishes_with_no_second_verification() {
+        let incumbent = three_hidden();
+        let stats = stats_for(&incumbent);
+        let batch = candidates(&incumbent, &stats);
+        let one = vec![sampled(batch.into_iter().next().unwrap(), 0.90, 0.50)];
+        let tmp = tempfile::tempdir().unwrap();
+        let best = tmp.path().join("best.json");
+        let calls = std::sync::Arc::new(std::sync::Mutex::new(Vec::new()));
+        let scorer = CohortStub {
+            cohort_score: 0.80,
+            ordinary_score: 0.0,
+            ordinary: true,
+            calls: calls.clone(),
+        };
+        let out = evaluate_full(
+            &SystemClock,
+            &scorer,
+            tmp.path(),
+            &incumbent,
+            &stats,
+            &one,
+            FullConfig::new(1e-6, &tmp.path().join("full"), Some(&best)),
+        )
+        .unwrap();
+        assert!(out.winner.is_some());
+        assert!(best.exists());
+        assert_eq!(calls.lock().unwrap().len(), 1);
     }
 
     /// Issue #138: a candidate that removes **one synapse and no hidden

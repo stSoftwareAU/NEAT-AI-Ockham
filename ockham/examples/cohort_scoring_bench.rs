@@ -14,8 +14,11 @@
 //!   paired full score.
 //!
 //! Every arm runs the real [`Sweep`], [`screen_batch`], [`evaluate_full`] and
-//! [`ExternalScorer`]. There is no second scorer and no pruning logic here, and
-//! nothing is published: every full score runs with no `best.json` path.
+//! [`ExternalScorer`]. There is no second scorer and no pruning logic here. The
+//! two screen arms promote with a `best.json` path inside the benchmark's own
+//! temporary directory, so a cohort win pays the same ordinary full
+//! verification production demands before it publishes, and that cost is
+//! charged to the cohort arm. Nothing leaves the temporary directory.
 //! The fixtures are synthetic and public: every creature is built from
 //! `neat_ai_ockham::fixtures`, and every corpus is generated in a temporary
 //! directory.
@@ -35,6 +38,7 @@ use std::fs::{self, File};
 use std::io::{BufWriter, Write};
 use std::path::{Path, PathBuf};
 use std::process::exit;
+use std::rc::Rc;
 use std::str::FromStr;
 use std::time::Instant;
 
@@ -44,8 +48,8 @@ use neat_ai_ockham::fixtures::{creature, neuron, synapse, typed_synapse};
 use neat_ai_ockham::incumbent::{sha256_hex, validate_creature};
 use neat_ai_ockham::promote::{FullCandidate, FullConfig, FullOutcome, evaluate_full};
 use neat_ai_ockham::scorer::{
-    CohortNote, DirectoryScorer, ExternalScorer, ScoreResult, ScoredDirectory, ScorerError,
-    ScorerMode,
+    COHORT_FLAG, CohortNote, DirectoryScorer, ExternalScorer, ScoreResult, ScoredDirectory,
+    ScorerError, ScorerMode,
 };
 use neat_ai_ockham::screening::DEFAULT_SCREEN_REJECT_MARGIN;
 use neat_ai_ockham::stats::{
@@ -357,14 +361,14 @@ fn ranked_threshold() -> f64 {
 /// Delegates to one [`ExternalScorer`] and records the `--cohort` note of each call.
 struct RecordingScorer {
     scorer: ExternalScorer,
-    notes: RefCell<Vec<Option<CohortNote>>>,
+    notes: Rc<RefCell<Vec<Option<CohortNote>>>>,
 }
 
 impl RecordingScorer {
     fn new(scorer: ExternalScorer) -> Self {
         Self {
             scorer,
-            notes: RefCell::new(Vec::new()),
+            notes: Rc::new(RefCell::new(Vec::new())),
         }
     }
 }
@@ -385,6 +389,28 @@ impl DirectoryScorer for RecordingScorer {
 
     fn identity(&self) -> String {
         self.scorer.identity()
+    }
+
+    /// The ordinary scorer production uses to verify a cohort win before it is
+    /// published. It records into the same notes, so the verification call is
+    /// counted and its time falls inside the arm's second stage.
+    fn without_cohort(&self) -> Option<Box<dyn DirectoryScorer>> {
+        if !self.scorer.extra_args.iter().any(|a| a == COHORT_FLAG) {
+            return None;
+        }
+        Some(Box::new(RecordingScorer {
+            scorer: ExternalScorer {
+                binary: self.scorer.binary.clone(),
+                extra_args: self
+                    .scorer
+                    .extra_args
+                    .iter()
+                    .filter(|a| *a != COHORT_FLAG)
+                    .cloned()
+                    .collect(),
+            },
+            notes: Rc::clone(&self.notes),
+        }))
     }
 }
 
@@ -556,6 +582,7 @@ fn screen_arm(
 ) -> Result<ArmResult, String> {
     let screen_dir = root.join("screen");
     let full_dir = root.join("full");
+    let best_path = root.join("best.json");
     let started = Instant::now();
     let screen = screen_batch(
         &SystemClock,
@@ -603,7 +630,9 @@ fn screen_arm(
         ctx.creature,
         ctx.stats,
         &screen.winners,
-        FullConfig::new(ctx.min_improvement, &full_dir, None),
+        // Publishing is switched on so that a cohort win pays the ordinary full
+        // verification that production demands before `best.json` is written.
+        FullConfig::new(ctx.min_improvement, &full_dir, Some(&best_path)),
     )?;
     let full_ms = ms_since(started);
     let (accepted, gain) = accepted_of(&full);

@@ -10,8 +10,11 @@ adds, and a benchmark of cohort scoring against ordinary directory scoring.
 
 `ExternalScorer` appends every `--scorer-arg` value verbatim to each scorer call:
 the baseline, each sampled screen and each full-corpus cohort. So
-`--scorer-arg --cohort` already turns cohort mode on. There is no new Ockham
-flag.
+`--scorer-arg=--cohort` already turns cohort mode on. There is no new Ockham
+flag. The `=` form is required: clap reads a bare `--scorer-arg --cohort` as an
+unknown Ockham flag and exits with a usage error, which
+`ockham/tests/cli.rs::a_bare_scorer_arg_cohort_is_a_usage_error` pins, beside
+`the_documented_cohort_opt_in_reaches_the_scorer`.
 
 What this change adds to the wrapper:
 
@@ -20,6 +23,9 @@ What this change adds to the wrapper:
 - `DirectoryScorer::score_directory` logs a hosted note as a detail line and a
   fallback as a warning that names the reason.
 - The note never changes a score.
+- `DirectoryScorer::without_cohort` returns the same scorer with `--cohort`
+  removed, and `evaluate_full` uses it to verify a winner before publishing (see
+  [Publication needs ordinary verification](#publication-needs-ordinary-verification)).
 
 A failing scorer still fails the run loudly. For example, `--cohort` with
 `--gpu on` is refused by the scorer.
@@ -44,12 +50,17 @@ it runs three arms on one real sweep batch (`Sweep::fill_batch`):
 
 - `ordinary`: sampled `screen_batch`, then `evaluate_full`, in plain directory
   mode.
-- `cohort`: the same two stages with `--cohort`.
+- `cohort`: the same two stages with `--cohort`, then the ordinary full
+  verification of the accepted winner that production runs before it publishes.
+  The verification is charged to this arm.
 - `hybrid`: one cohort full-corpus call ranks every candidate, then the top
   `--verify` (8) positive candidates go through `evaluate_full` with the
   ordinary scorer.
 
-Nothing is published (`FullConfig` with no `best.json`).
+The two screen arms run `evaluate_full` with a `best.json` path inside the
+benchmark's own temporary directory, so the cohort arm exercises the production
+publication rule. The hybrid arm's verify stage is ordinary already. Nothing
+leaves the temporary directory.
 
 Shapes:
 
@@ -85,35 +96,38 @@ Median total milliseconds over 3 seeds, with the ratio to ordinary.
 
 | shape | ordinary ms | cohort ms | hybrid ms | parity (all seeds) | max screen Δ diff | summed gain ordinary / cohort / hybrid |
 | --- | --- | --- | --- | --- | --- | --- |
-| layered | 1113 | 561 (0.50×) | 324 (0.29×) | yes | 1.6e-8 | 0.9641 / 0.9641 / 0.8916 |
-| forest-if | 1450 | 642 (0.44×) | 306 (0.21×) | yes | 1.3e-8 | 5.9397 / 5.9397 / 5.4952 |
-| mean-fallback | 1474 | 1546 (1.05×) | 1573 (1.07×) | yes | 0 | 0.6738 / 0.6738 / 0.5832 |
+| layered | 1056 | 506 (0.48×) | 326 (0.31×) | yes | 1.6e-8 | 0.9641 / 0.9641 / 0.8916 |
+| forest-if | 1429 | 755 (0.53×) | 353 (0.25×) | yes | 1.3e-8 | 5.9397 / 5.9397 / 5.4952 |
+| mean-fallback | 1200 | 1554 (1.29×) | 1431 (1.19×) | yes | 0 | 0.6738 / 0.6738 / 0.5832 |
 
 200,000 records:
 
 | shape | ordinary ms | cohort ms | hybrid ms | parity (all seeds) | max screen Δ diff | summed gain ordinary / cohort / hybrid |
 | --- | --- | --- | --- | --- | --- | --- |
-| layered | 2387 | 632 (0.26×) | 688 (0.29×) | yes | 2.7e-9 | 0.9714 / 0.9714 / 0.8735 |
-| forest-if | 7866 | 832 (0.11×) | 1825 (0.23×) | yes | 3.3e-9 | 5.9972 / 5.9972 / 5.5709 |
-| mean-fallback | 5027 | 5559 (1.11×) | 8862 (1.76×) | yes | 0 | 0.7401 / 0.7401 / 0.6478 |
+| layered | 2707 | 1027 (0.38×) | 1009 (0.37×) | yes | 2.7e-9 | 0.9714 / 0.9714 / 0.8735 |
+| forest-if | 7907 | 1195 (0.15×) | 1843 (0.23×) | yes | 3.3e-9 | 5.9972 / 5.9972 / 5.5709 |
+| mean-fallback | 5924 | 6494 (1.10×) | 9539 (1.61×) | yes | 0 | 0.7401 / 0.7401 / 0.6478 |
 
 "Parity" means, for ordinary against cohort, the same screen candidate set, the
 same screen ranking by sampled Δ, the same screen winners and the same accepted
 full-corpus winner. The accepted-gain difference between ordinary and cohort is
 at most 4.4e-10.
+The cohort time includes the ordinary confirmation of the accepted winner.
 
-Every arm made exactly 2 scorer calls per seed. Cohort made 2 hosted notes on
-the hostable shapes and 2 fallbacks on `mean-fallback`. Hybrid made 1 hosted or
-fallback rank call and 1 ordinary verify call. Every row had 100 candidates per
+Ordinary made exactly 2 scorer calls per seed, and cohort made 3: the sampled
+screen, the cohort full score and the ordinary confirmation. Cohort made 2
+hosted notes on the hostable shapes and 2 fallbacks on `mean-fallback`; the
+confirmation prints no note. Hybrid made 1 hosted or fallback rank call and 1
+ordinary verify call. Every row had 100 candidates per
 batch and 0 skipped.
 
 Gain per host-hour at 200,000 records (seeds 1 / 2 / 3):
 
 | shape | ordinary | cohort |
 | --- | --- | --- |
-| layered | 748 / 376 / 236 | 2049 / 1421 / 1000 |
-| forest-if | 604 / 469 / 1621 | 6352 / 3466 / 19011 |
-| mean-fallback | 271 / 118 / 146 | 240 / 107 / 139 |
+| layered | 712 / 332 / 183 | 2038 / 874 / 486 |
+| forest-if | 604 / 461 / 1613 | 3366 / 2972 / 11378 |
+| mean-fallback | 242 / 93 / 133 | 204 / 88 / 121 |
 
 Hybrid matched the ordinary accepted winner on 2/3, 1/3 and 1/3 seeds (layered,
 forest-if, mean-fallback) at 20,000 records, and on 1/3 seeds for every shape at
@@ -137,23 +151,48 @@ batch's make-up changes.
 Unique edge roles (typed IF edges in `forest-if`) and deadlines are untouched:
 the bench drives the production `Sweep`, `screen_batch` and `evaluate_full`.
 
+## Publication needs ordinary verification
+
+Issue #310 allows no publication without ordinary full verification. Cohort
+ranking is exact, but a cohort-mode score is still not the ordinary score, so
+`evaluate_full` does not publish on one:
+
+- When it has a `best_path` to publish to and the scorer is in cohort mode
+  (`DirectoryScorer::without_cohort` returns the ordinary scorer), it scores the
+  incumbent and the winner together, paired in one call, with `--cohort`
+  removed.
+- The winner is written to `best.json` only if it still beats the incumbent by
+  more than the entry's floor. Otherwise a warning is logged, no winner is
+  returned and nothing is published.
+- A scorer that is not in cohort mode needs no second call, because its full
+  score already is the ordinary one.
+
+Covered by `ockham/src/promote.rs::a_cohort_win_the_ordinary_scorer_refuses_is_not_published`,
+`a_cohort_win_the_ordinary_scorer_confirms_is_published` and
+`an_ordinary_scorer_publishes_with_no_second_verification`, and for the scorer
+by `ockham/src/scorer.rs::without_cohort_strips_only_the_cohort_flag`.
+
+The confirmation scores two creatures, so it is cheap beside the cohort of about
+60 entries. It is charged in the cohort arm above (3 scorer calls, not 2).
+
 ## Conclusion
 
 Cohort screen and promote is retained as an opt-in through the existing
-`--scorer-arg --cohort`. On hostable shapes it cut median wall time to
-0.11 to 0.50× with full rank and win parity and identical gain.
+`--scorer-arg=--cohort`, with the ordinary confirmation before every publish. On
+hostable shapes it cut median wall time to 0.15 to 0.53× with full rank and win
+parity and identical gain, confirmation included.
 
 It is not made the default: a scorer older than stSoftwareAU/NEAT-AI-scorer#683 rejects the flag, `--gpu on`
-conflicts with it, and an unhostable creature (MEAN here) pays a 5 to 11%
-fallback cost.
+conflicts with it, and an unhostable creature (MEAN here) pays a 10 to 29%
+fallback cost, confirmation included.
 
-The hybrid arm is not retained. It never beat ordinary gain and is slower than
-plain cohort scoring at 200,000 records. No production code path runs the
-hybrid.
+The hybrid arm is not retained. It never beat ordinary gain, and at 200,000
+records it was slower than plain cohort scoring on `forest-if` and
+`mean-fallback`. No production code path runs the hybrid.
 
 ## Owner step
 
 Owner step: an operator with the private corpora runs the reproduce command's
-arms against a production creature and corpus (`--scorer-arg --cohort` in a
+arms against a production creature and corpus (`--scorer-arg=--cohort` in a
 normal Ockham run vs without) on a quiet host; this repository holds synthetic
 public fixtures only.

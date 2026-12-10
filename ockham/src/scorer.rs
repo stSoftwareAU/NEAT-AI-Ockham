@@ -168,7 +168,20 @@ pub trait DirectoryScorer {
     /// Stable identity of the scorer (binary digest or test label) for the
     /// baseline record.
     fn identity(&self) -> String;
+
+    /// This scorer with cohort mode (`--cohort`) switched off, or `None` when
+    /// it is not in cohort mode.
+    ///
+    /// A cohort-mode score may be used to rank and to screen, but a result is
+    /// published only after an ordinary full verification (Issue #310), so the
+    /// publisher asks for the ordinary scorer here.
+    fn without_cohort(&self) -> Option<Box<dyn DirectoryScorer>> {
+        None
+    }
 }
+
+/// The scorer flag that turns on cohort mode.
+pub const COHORT_FLAG: &str = "--cohort";
 
 /// The real `rust_scorer` binary.
 #[derive(Debug, Clone)]
@@ -298,6 +311,21 @@ impl DirectoryScorer for ExternalScorer {
         Ok(scored.results)
     }
 
+    fn without_cohort(&self) -> Option<Box<dyn DirectoryScorer>> {
+        if !self.extra_args.iter().any(|a| a == COHORT_FLAG) {
+            return None;
+        }
+        Some(Box::new(ExternalScorer {
+            binary: self.binary.clone(),
+            extra_args: self
+                .extra_args
+                .iter()
+                .filter(|a| *a != COHORT_FLAG)
+                .cloned()
+                .collect(),
+        }))
+    }
+
     fn identity(&self) -> String {
         match std::fs::read(&self.binary) {
             Ok(bytes) => format!("sha256:{}", &crate::incumbent::sha256_hex(&bytes)[..16]),
@@ -321,6 +349,59 @@ mod tests {
             cost_name: None,
             time_taken: 0.0,
         }
+    }
+
+    #[test]
+    fn without_cohort_strips_only_the_cohort_flag() {
+        let plain = ExternalScorer {
+            binary: "rust_scorer".into(),
+            extra_args: vec!["--cost".into(), "MSE".into()],
+        };
+        assert!(plain.without_cohort().is_none());
+
+        let cohort = ExternalScorer {
+            binary: "rust_scorer".into(),
+            extra_args: vec!["--cost".into(), "MSE".into(), COHORT_FLAG.into()],
+        };
+        let ordinary = cohort.without_cohort().expect("cohort mode is on");
+        assert!(ordinary.without_cohort().is_none());
+        // The ordinary scorer keeps the binary and every other argument; it is
+        // observable through the stub's argument echo below.
+        let dir = tempfile::tempdir().unwrap();
+        let log = dir.path().join("args.log");
+        let stub = dir.path().join("stub");
+        std::fs::write(
+            &stub,
+            format!(
+                "#!/bin/sh\nprintf '%s\\n' \"$*\" >> '{}'\necho '{{\"baseline\":{{\"score\":0.5,\"error\":0.5}}}}'\n",
+                log.display()
+            ),
+        )
+        .unwrap();
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            std::fs::set_permissions(&stub, std::fs::Permissions::from_mode(0o755)).unwrap();
+        }
+        let both = ExternalScorer {
+            binary: stub,
+            extra_args: vec!["--cost".into(), "MSE".into(), COHORT_FLAG.into()],
+        };
+        let creatures = dir.path().join("c");
+        std::fs::create_dir(&creatures).unwrap();
+        both.score_directory(&creatures, dir.path(), ScorerMode::Full)
+            .unwrap();
+        both.without_cohort()
+            .unwrap()
+            .score_directory(&creatures, dir.path(), ScorerMode::Full)
+            .unwrap();
+        let lines: Vec<String> = std::fs::read_to_string(&log)
+            .unwrap()
+            .lines()
+            .map(str::to_string)
+            .collect();
+        assert!(lines[0].contains("--cohort") && lines[0].contains("--cost MSE"));
+        assert!(!lines[1].contains("--cohort") && lines[1].contains("--cost MSE"));
     }
 
     #[test]

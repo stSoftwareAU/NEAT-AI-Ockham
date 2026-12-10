@@ -126,8 +126,8 @@ pub use prune::{
 pub use report::{Report, summarise};
 pub use run::{BaselineRun, establish_run, establish_run_with_clock};
 pub use scorer::{
-    CohortNote, DirectoryScorer, ExternalScorer, ScoreResult, ScoredDirectory, ScorerError,
-    ScorerMode, cohort_note,
+    COHORT_FLAG, CohortNote, DirectoryScorer, ExternalScorer, ScoreResult, ScoredDirectory,
+    ScorerError, ScorerMode, cohort_note,
 };
 pub use screening::{
     DEFAULT_SCREEN_REJECT_MARGIN, ProgressiveConfig, ProgressiveScreen, ScreenLadder, ScreenStage,
