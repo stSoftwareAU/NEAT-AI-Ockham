@@ -346,7 +346,7 @@ impl Throughput {
     /// funnel:    neurons 9100 visits · 8680 blocked · 0 judged · 420 proposed · 312 screened · 24 scored
     /// funnel:    synapses 31400 visits · 29295 blocked · 0 judged · 2105 proposed · 1840 screened · 60 scored
     /// rate:      neurons 312 screened/h · synapses 1840 screened/h · full rescan ~0.8h
-    /// eta:       visit rescan ~0.6h · scored rescan ~0.8h · 5013 neurons + 2000 edges eligible
+    /// eta:       visit rescan ~0.6h · scored rescan ~0.8h · 5013 neurons + 2000 edge visits eligible
     /// ```
     ///
     /// `full rescan` on the `rate:` line and `scored rescan` on the `eta:` line
@@ -386,7 +386,7 @@ impl Throughput {
             hours_clause(self.visit_rescan_hours),
             hours_clause(self.scored_rescan_hours),
             plural(self.hidden, "neuron"),
-            plural(self.synapses, "edge")
+            plural(self.synapses, "edge visit")
         ));
         out
     }
@@ -765,7 +765,34 @@ mod tests {
         let t = Throughput::measured(f, counts(10, 0), counts(0, 0), ONE_HOUR_MS, 1, 0);
         assert_eq!(t.visit_rescan_hours, Some(0.1));
         let lines = t.lines().join("\n");
-        assert!(lines.contains("· 1 neuron + 0 edges eligible"), "{lines}");
+        assert!(
+            lines.contains("· 1 neuron + 0 edge visits eligible"),
+            "{lines}"
+        );
+        // The edge figure counts visits, a bare-eligible pair twice (#309), so
+        // the label says visits for one and for many.
+        let two = Throughput::measured(
+            funnel((10, 0), (0, 0), (10, 0)),
+            counts(10, 0),
+            counts(0, 0),
+            ONE_HOUR_MS,
+            3,
+            6,
+        );
+        let lines = two.lines().join("\n");
+        assert!(
+            lines.contains("· 3 neurons + 6 edge visits eligible"),
+            "{lines}"
+        );
+        let one = Throughput::measured(
+            funnel((10, 0), (0, 0), (10, 0)),
+            counts(10, 0),
+            counts(0, 0),
+            ONE_HOUR_MS,
+            3,
+            1,
+        );
+        assert!(one.lines().join("\n").contains("+ 1 edge visit eligible"));
         let quick = Throughput::measured(
             funnel((1000, 0), (0, 0), (1000, 0)),
             counts(1000, 0),

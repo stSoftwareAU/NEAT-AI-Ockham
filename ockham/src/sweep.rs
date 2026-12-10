@@ -3766,47 +3766,4 @@ mod tests {
         assert!(!edge_visits(&with_constant).contains(&constant_bare));
         assert!(edge_visits(&with_constant).contains(&synapse_key("c0", "d")));
     }
-
-    /// Both siblings of one pair can win in the same batch, or one can win
-    /// fresh while the other is carried. Neither case may put both in one
-    /// bundle plan: whichever is applied first removes the edge, so the second
-    /// reads as already gone and the whole plan fails to build (Issue #309).
-    #[test]
-    fn bundle_plans_hold_at_most_one_sibling_per_pair_and_every_plan_builds() {
-        use crate::promote::{BundleMember, apply_bundle, bundle_plans};
-        let (creature, stats) = bare_creature("TANH", true);
-        let comp = synapse_key("src", "d");
-        let bare = bare_deletion_key("src", "d");
-        let other = synapse_key("input-0", "d");
-        let member = |uuid: &str, delta: f64| BundleMember {
-            uuid: uuid.to_owned(),
-            kind: CandidateKind::Synapse,
-            delta,
-        };
-        for (bare_delta, comp_delta) in [(0.9, 0.8), (0.8, 0.9)] {
-            let members = vec![
-                member(&comp, comp_delta),
-                member(&bare, bare_delta),
-                member(&other, 0.5),
-            ];
-            let plans = bundle_plans(&members);
-            assert!(!plans.plans.is_empty(), "{plans:?}");
-            let keep = if bare_delta > comp_delta {
-                &bare
-            } else {
-                &comp
-            };
-            let drop = if bare_delta > comp_delta {
-                &comp
-            } else {
-                &bare
-            };
-            for plan in &plans.plans {
-                assert!(!plan.contains(drop), "the weaker sibling joined {plan:?}");
-                assert!(plan.contains(keep), "{plan:?}");
-                apply_bundle(&creature, &stats, MergeIndex::empty(), plan)
-                    .unwrap_or_else(|e| panic!("{plan:?} does not build: {e}"));
-            }
-        }
-    }
 }

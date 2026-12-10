@@ -456,6 +456,32 @@ pub const MAX_CONFIRMED_POOL: usize = 64;
 /// Weight of the newest cohort in the rolling cost estimate (Issue #58).
 const FULL_COST_SMOOTHING: f64 = 0.3;
 
+/// Splits the known wins a replay re-scores into the three ways it judges them.
+///
+/// A ranked edge (it has a range product, Issue #308) is scored alone, on any
+/// strictly higher full score. An unranked bare deletion (Issue #309) is scored
+/// as an individual on its own paired full score and never enters a combined
+/// plan, where another win could carry it. Every other win may be combined.
+fn split_replay_wins(
+    applied: &[String],
+    range_products: &HashMap<String, f64>,
+) -> (Vec<String>, Vec<String>, Vec<String>) {
+    let mut ranked = Vec::new();
+    let mut bare = Vec::new();
+    let mut plain = Vec::new();
+    for uuid in applied {
+        let bucket = if range_products.contains_key(uuid) {
+            &mut ranked
+        } else if crate::sweep::is_bare_deletion_key(uuid) {
+            &mut bare
+        } else {
+            &mut plain
+        };
+        bucket.push(uuid.clone());
+    }
+    (ranked, bare, plain)
+}
+
 /// Safety multiple applied to a cost estimate derived from a screen (Issue #58).
 const SCREEN_FALLBACK_SAFETY: f64 = 1.5;
 
@@ -1396,10 +1422,8 @@ fn ockham_loop(
                     })
                     .collect()
             };
-            let (ranked_applied, plain_applied): (Vec<String>, Vec<String>) = applied
-                .iter()
-                .cloned()
-                .partition(|u| range_products.contains_key(u));
+            let (ranked_applied, bare_applied, plain_applied) =
+                split_replay_wins(&applied, &range_products);
             // The count covers every win that replays across the passes; a ranked edge is scored alone, so the rest wait for a later pass.
             log::info(&format!(
                 "replay: {} of {} known win(s) still on incumbent ({accepted_only} applied elsewhere, {confirmed_only} confirmed only, {from_history} from older corpus epochs — re-scored here)",
@@ -1439,8 +1463,11 @@ fn ockham_loop(
             // Scored as individuals: the lone ranked edge, or the one plain win
             // when there is nothing to combine it with.
             let mut singles: Vec<&String> = lone_ranked.into_iter().collect();
-            if plans.is_empty() && lone_ranked.is_none() {
-                singles.extend(plain_applied.iter());
+            if lone_ranked.is_none() {
+                singles.extend(bare_applied.iter());
+                if plans.is_empty() {
+                    singles.extend(plain_applied.iter());
+                }
             }
             let mut sampled: Vec<SampledWinner> = Vec::new();
             for uuid in singles {
@@ -1512,7 +1539,16 @@ fn ockham_loop(
                     cost.observe_full(full.full_ms, full.entries());
                     tally.observe(&full, config.min_improvement);
                     journal_full(&journal_path, &full, clock, started)?;
-                    if full.winner.is_none() && sampled.is_empty() && plain_applied.len() > 1 {
+                    // The probe covers the plain wins only: a lone ranked edge
+                    // or the bare deletions scored beside the plans do not
+                    // stand in for them.
+                    if full.winner.is_none()
+                        && lone_ranked.is_none()
+                        && sampled
+                            .iter()
+                            .all(|w| crate::sweep::is_bare_deletion_key(&w.candidate.uuid))
+                        && plain_applied.len() > 1
+                    {
                         log::info(&format!(
                             "replay: every plan missed; probing {probe_n} known win(s) individually"
                         ));
@@ -10186,6 +10222,33 @@ mod tests {
             crate::ordering::exploration_seed(&corpus_identity_of(&train)),
             "with no readable history the order is the corpus-seeded one"
         );
+    }
+
+    /// Issue #309: an unranked bare deletion is scored on its own, so replay
+    /// keeps it out of the plain wins that `replay_plans` combines.
+    #[test]
+    fn replay_keeps_a_bare_deletion_out_of_the_combined_plain_wins() {
+        let bare = crate::sweep::bare_deletion_key("a", "b");
+        let ranked_bare = crate::sweep::bare_deletion_key("c", "d");
+        let ranked = crate::sweep::synapse_key("e", "f");
+        let plain_edge = crate::sweep::synapse_key("g", "h");
+        let applied: Vec<String> = [
+            "h_a".to_string(),
+            bare.clone(),
+            plain_edge.clone(),
+            ranked_bare.clone(),
+            ranked.clone(),
+        ]
+        .to_vec();
+        let products: HashMap<String, f64> =
+            [(ranked_bare.clone(), 0.5), (ranked.clone(), 0.4)].into();
+        let (r, b, p) = split_replay_wins(&applied, &products);
+        assert_eq!(r, vec![ranked_bare, ranked], "a ranked key stays ranked");
+        assert_eq!(b, vec![bare], "an unranked bare key is its own bucket");
+        assert_eq!(p, vec!["h_a".to_string(), plain_edge]);
+        for plan in replay_plans(&p) {
+            assert!(plan.iter().all(|u| !crate::sweep::is_bare_deletion_key(u)));
+        }
     }
 
     #[test]

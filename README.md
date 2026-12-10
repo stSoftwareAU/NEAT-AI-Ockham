@@ -477,6 +477,9 @@ lenient ranked screen, its own cohort, and acceptance on any strictly higher
 paired full-corpus score. An unranked one keeps the ordinary screen threshold
 and `--min-improvement` floor. Either is accepted only on its own full-corpus
 score against the creature it was cut from.
+A bare deletion, ranked or not, joins no bundle and no combined replay plan, so
+no other cut in the same plan can carry it: it is scored as an individual and
+accepted only on its own delta.
 
 ### Accepting a pure synapse win
 
@@ -1601,7 +1604,7 @@ dropped:   12 entries over budget (est 18s/creature)
 funnel:    neurons 9100 visits · 8680 blocked · 420 proposed · 312 screened · 24 scored
 funnel:    synapses 31400 visits · 29295 blocked · 2105 proposed · 1840 screened · 60 scored
 rate:      neurons 312 screened/h · synapses 1840 screened/h · full rescan ~0.8h
-eta:       visit rescan ~0.2h · scored rescan ~0.8h · 5013 neurons + 2000 edges eligible
+eta:       visit rescan ~0.2h · scored rescan ~0.8h · 5013 neurons + 2000 edge visits eligible
 ```
 
 - the runs-remaining estimate divides `unchecked` by the configured

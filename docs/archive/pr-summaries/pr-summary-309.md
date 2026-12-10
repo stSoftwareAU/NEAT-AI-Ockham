@@ -10,9 +10,9 @@ Ockham's validation guard still run. The bare deletion has its own visit key, `s
 screen record, cached verdict and full-corpus score. A cached verdict for the
 compensated `prune_edge` cut of the same pair no longer retires the pair
 before the bare deletion has been scored. The compensated candidate is
-unchanged and is still offered as its own visit. A bundle plan holds at most
-one of the two siblings, so a plan never fails because its first sibling
-already removed the edge. Closes #309.
+unchanged and is still offered as its own visit. A bare deletion joins no
+bundle and no combined replay plan, so it is accepted only on its own paired
+full-corpus score and no other cut can carry it. Closes #309.
 
 ## Spec
 
@@ -57,8 +57,10 @@ already removed the edge. Closes #309.
   `sweep` subject clause (`N/M edge visits`), the `synapses:` line of
   `coverage.txt` (`N of M edge visits checked this epoch`), the `snapshot:`
   arithmetic (`H hidden + E edge visits = V visits`) and the `lifetime:` and
-  `never:` lines. The README coverage section, its mermaid node and the
-  `docs/grq-integration.md` snapshot line say the same. No JSON key changed, so
+  `never:` lines, and the `eta:` clause (`N neurons + M edge visits eligible`,
+  from `Throughput::lines`). The README coverage section, its mermaid node and
+  contract example, and the `docs/grq-integration.md` snapshot and `eta:` text
+  say the same. No JSON key changed, so
   an older `coverage.json` still reads.
 - `prune::prune_edge_uncompensated` builds the bare candidate through core:
   it calls `prune_edge(.., None, None)`, so neat-core takes its `NoStatistics`
@@ -77,15 +79,17 @@ already removed the edge. Closes #309.
   out of its cache reads. If the compensated cut cannot be compensated (an
   unmeasured, non-constant source), the two siblings build the same creature
   and both are scored. This is accepted as a rare cost.
-- `promote::bundle_plans` lets at most one visit per (from, to) pair into a
-  bundle. Both siblings can win in the same batch, or one can win fresh while
-  the other is carried in the pool. Whichever sibling a plan applies first
-  removes the edge, so `apply_bundle` would read the second as already gone
-  and the whole plan would fail to build. The higher-ranked sibling (larger
-  delta, ties broken by key) is kept, and fresh and carried members are
-  treated the same, because every bundle plan is built here. `visit_present`
-  and `apply_bundle` are unchanged. Replay is not affected: `apply_available`
-  already skips a key whose edge has gone.
+- A bare deletion, ranked or not, is never a bundle member. In
+  `promote::evaluate_full` the `not_ranked` filter also drops every
+  `is_bare_deletion_key`, for fresh winners and for the carried pool, so it is
+  scored only as an individual (`i…` stem). It is accepted on its own delta:
+  strictly higher when ranked, above `--min-improvement` when unranked. That
+  also means the compensated and bare siblings of one pair can never share a
+  plan, where the second would read as already gone, so `bundle_plans` is
+  unchanged. Replay does the same: `run::split_replay_wins` keeps an unranked
+  bare key out of the plain wins that `replay_plans` combines, and scores it as
+  an individual beside the plans. The failed-plan probe still covers the plain
+  wins only. `visit_present` and `apply_bundle` are unchanged.
 
 ### Undiscoverable Facts
 
@@ -114,9 +118,9 @@ flowchart LR
 
 ## Test Plan
 
-- On the working tree (on top of d76b34f) these passed: `cargo fmt --all --check`,
+- On the working tree (on top of 7f3e93e) these passed: `cargo fmt --all --check`,
   `cargo clippy --workspace --all-targets --all-features -- -D warnings`,
-  `cargo test --workspace --all-features` (880 lib tests plus the integration
+  `cargo test --workspace --all-features` (881 lib tests plus the integration
   and doc tests) and `markdownlint-cli2`. The deny and audit checks of
   `quality.sh` and its shell checks were not re-run here; CI runs them on the
   pushed head.
@@ -141,13 +145,19 @@ flowchart LR
     - `an_eligible_pair_yields_both_visits_and_each_ineligible_shape_only_the_compensated_one`
     - `a_verdict_avoided_for_the_compensated_key_does_not_hide_the_bare_key`
     - `a_ranked_bare_candidate_carries_its_pairs_range_product_and_is_batched_alone`
-    - `bundle_plans_hold_at_most_one_sibling_per_pair_and_every_plan_builds`:
-      bundle plans built from both siblings of one pair plus another edge
-      winner, once with each sibling ranked first. It asserts that every plan
-      keeps only the stronger sibling and that every plan builds through
-      `apply_bundle`. Before the `bundle_plans` fix it failed on head 6bf3111:
-      the all-winners plan held both siblings and failed to build with
-      "bundle: `synapse␟src␟d` already gone after a prior step".
+  - `ockham/src/promote.rs`:
+    - `an_unranked_bare_deletion_is_in_no_bundle_and_is_judged_on_its_own_delta`:
+      an unranked bare winner (a weight in the lost band) beside two neuron
+      winners and a carried compensated sibling. The neurons and the sibling
+      still bundle, but no scored bundle holds the bare key, and the bare key is the accepted winner on its own
+      delta.
+  - `ockham/src/run.rs`:
+    - `replay_keeps_a_bare_deletion_out_of_the_combined_plain_wins`: an
+      unranked bare key is its own replay bucket, a ranked bare key stays
+      ranked, and no `replay_plans` plan holds a bare key.
+  - `ockham/src/throughput.rs`:
+    - `a_sub_six_minute_eta_and_a_single_neuron_render_honestly` now also pins
+      `3 neurons + 6 edge visits eligible` and `1 edge visit eligible`.
   - `ockham/src/coverage.rs`:
     - `a_bare_eligible_pair_counts_two_edge_visits_and_the_lines_say_so`: three
       inputs into one smooth fan-3 output are 3 edges and 6 edge visits. It

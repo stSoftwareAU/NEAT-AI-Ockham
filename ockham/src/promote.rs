@@ -25,8 +25,7 @@ use crate::scorer::{DirectoryScorer, ScoreResult, ScorerMode};
 use crate::signature::MergeIndex;
 use crate::stats::ActivationStats;
 use crate::sweep::{
-    CandidateKind, SampledWinner, SweepCandidate, parse_synapse_key, propose, propose_group,
-    visit_present,
+    CandidateKind, SampledWinner, SweepCandidate, propose, propose_group, visit_present,
 };
 
 /// Most bundle plans one cohort may carry (Issue #55).
@@ -259,12 +258,6 @@ pub struct BundlePlans {
 /// Plans shorter than two are skipped, duplicates are de-duplicated on the
 /// joined uuid key, and the order is deterministic for a given member list —
 /// ties in delta are broken by uuid.
-///
-/// At most one edge visit per ordered pair joins (Issue #309): the compensated
-/// cut and the bare deletion of one edge are separate visits that can both
-/// win, fresh or carried, but whichever a plan applies first removes the edge,
-/// so the other would read as already gone and fail the whole plan. The
-/// higher-ranked sibling is kept.
 pub fn bundle_plans(members: &[BundleMember]) -> BundlePlans {
     let mut ranked = members.to_vec();
     ranked.sort_by(|a, b| {
@@ -272,11 +265,6 @@ pub fn bundle_plans(members: &[BundleMember]) -> BundlePlans {
             .partial_cmp(&a.delta)
             .unwrap_or(std::cmp::Ordering::Equal)
             .then_with(|| a.uuid.cmp(&b.uuid))
-    });
-    let mut pairs: HashSet<(String, String)> = HashSet::new();
-    ranked.retain(|m| {
-        parse_synapse_key(&m.uuid)
-            .is_none_or(|(from, to)| pairs.insert((from.to_owned(), to.to_owned())))
     });
     let ids: Vec<String> = ranked.iter().map(|m| m.uuid.clone()).collect();
     let n = ids.len();
@@ -492,10 +480,17 @@ pub fn evaluate_full(
     //
     // A ranked edge (Issue #308) never joins a bundle: it is judged alone, on
     // its own full score, and a bundle would hide it behind other members.
+    //
+    // A bare deletion (Issue #309) is the same, ranked or not: it is accepted
+    // only on its own paired full score against the creature it was cut from,
+    // so it joins no bundle and no carried pool plan. That also keeps it from
+    // sharing a plan with the compensated cut of its own pair, which would
+    // read as already gone once the first of the two was applied.
     let edges = RankedEdges::new(incumbent, stats);
     let not_ranked = |m: &BundleMember| {
-        crate::sweep::parse_synapse_key(&m.uuid)
-            .is_none_or(|(from, to)| edges.product(from, to).is_none())
+        !crate::sweep::is_bare_deletion_key(&m.uuid)
+            && crate::sweep::parse_synapse_key(&m.uuid)
+                .is_none_or(|(from, to)| edges.product(from, to).is_none())
     };
     let mut members = members_of(sampled);
     members.retain(&not_ranked);
@@ -1944,5 +1939,69 @@ mod tests {
                 bundle.uuids
             );
         }
+    }
+
+    /// Issue #309: an unranked bare deletion (here a weight in the lost band, so
+    /// no range product) is accepted only on its own paired full score, so it
+    /// joins no bundle, and a bundle cannot carry it.
+    #[test]
+    fn an_unranked_bare_deletion_is_in_no_bundle_and_is_judged_on_its_own_delta() {
+        let (mut incumbent, _) = ranked_incumbent();
+        for s in &mut incumbent.synapses {
+            if s.from_uuid == "h1" && s.to_uuid == "d" {
+                s.weight = 2e-6;
+            }
+        }
+        let at = incumbent
+            .synapses
+            .iter()
+            .position(|s| s.from_uuid == "h1" && s.to_uuid == "d")
+            .unwrap();
+        incumbent
+            .synapses
+            .insert(at + 1, synapse("h1", "output-0", 1.0));
+        validate_creature(&incumbent).unwrap();
+        let mut stats = stats_for(&incumbent);
+        for n in &mut stats.neurons {
+            n.min = -0.5;
+            n.max = 0.5;
+        }
+        let bare = crate::sweep::bare_deletion_key("h1", "d");
+        let comp = crate::sweep::synapse_key("h1", "d");
+        let visits = vec![bare.clone(), "h2".to_string(), "h3".to_string()];
+        let batch = built(&incumbent, &stats, &visits);
+        assert_eq!(batch[0].uuid, bare);
+        assert!(batch[0].range_product.is_none(), "the pair is unranked");
+        let winners: Vec<SampledWinner> = batch
+            .into_iter()
+            .enumerate()
+            .map(|(i, c)| sampled(c, 0.60 - i as f64 / 100.0, 0.50))
+            .collect();
+        // The compensated sibling of the pair is an ordinary unranked member: it
+        // may bundle, but never beside the bare key.
+        let pool = [BundleMember {
+            uuid: comp.clone(),
+            kind: CandidateKind::Synapse,
+            delta: 0.1,
+        }];
+        // No bundle scores above the baseline; the bare deletion gains 1e-5.
+        let out = full_with(
+            &incumbent,
+            &stats,
+            &winners,
+            &[("i000", 0.50 + 1e-5)],
+            &pool,
+        );
+        assert!(!out.bundles.is_empty(), "the two neurons still bundle");
+        for bundle in &out.bundles {
+            assert!(
+                bundle.uuids.iter().all(|u| *u != bare),
+                "{:?}",
+                bundle.uuids
+            );
+        }
+        let win = out.winner.expect("its own delta accepts it");
+        assert_eq!(win.candidate.uuids, vec![bare]);
+        assert_eq!(win.candidate.kind, "synapse");
     }
 }
