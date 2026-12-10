@@ -394,11 +394,11 @@ mod tests {
 
     #[test]
     fn cohort_note_reads_a_hosted_line() {
-        let stderr = "[cohort] hosted 64 creatures: 8083 neuron activations per record (directory mode 499611, 0.0162x)\n";
+        let stderr = "[cohort] hosted 64 creatures: 8083 neuron activations per record (directory mode 499611, 0.0162x), 9100 synapses per record (directory mode 512000, 0.0178x)\n";
         assert_eq!(
             cohort_note(stderr),
             Some(CohortNote::Hosted {
-                detail: "64 creatures: 8083 neuron activations per record (directory mode 499611, 0.0162x)"
+                detail: "64 creatures: 8083 neuron activations per record (directory mode 499611, 0.0162x), 9100 synapses per record (directory mode 512000, 0.0178x)"
                     .to_string(),
             })
         );
@@ -479,7 +479,7 @@ mod tests {
 
         let hosted = ExternalScorer::new(stub(
             "hosted.sh",
-            "[cohort] hosted 1 creatures: 10 neuron activations per record (directory mode 20, 0.5x)",
+            "[cohort] hosted 1 creatures: 10 neuron activations per record (directory mode 20, 0.5000x), 12 synapses per record (directory mode 24, 0.5000x)",
         ));
         let scored = hosted
             .score_directory_reporting(&creatures, &training, ScorerMode::Full)
@@ -487,7 +487,7 @@ mod tests {
         assert_eq!(
             scored.cohort,
             Some(CohortNote::Hosted {
-                detail: "1 creatures: 10 neuron activations per record (directory mode 20, 0.5x)"
+                detail: "1 creatures: 10 neuron activations per record (directory mode 20, 0.5000x), 12 synapses per record (directory mode 24, 0.5000x)"
                     .to_string(),
             })
         );

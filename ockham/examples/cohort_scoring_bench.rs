@@ -1,6 +1,8 @@
 //! Native cohort scoring against the ordinary directory path for pruning
 //! batches (Issue #310).
 //!
+//! The recorded results and conclusion are in `docs/cohort-scoring-experiment.md`.
+//!
 //! Each (shape, seed) builds one real sweep batch and scores it three ways:
 //!
 //! * `ordinary` — the sampled screen and full-corpus promotion through
@@ -226,12 +228,6 @@ fn layered(seed: u64, mean: bool) -> CreatureExport {
                 continue;
             }
             let to = &targets[i % targets.len()];
-            if synapses
-                .iter()
-                .any(|s| &s.from_uuid == from && &s.to_uuid == to)
-            {
-                continue;
-            }
             let w = if dead.contains(from) {
                 dead_weight(&mut rng)
             } else {
@@ -265,7 +261,7 @@ fn forest_if(seed: u64) -> CreatureExport {
             let leaf = format!("l{t}_{f}");
             neurons.push(neuron("hidden", &leaf, bias(&mut rng), Some("TANH")));
             synapses.push(synapse(&root, &leaf, weight(&mut rng)));
-            let out = if leaf_no % DEAD_LEAF_EVERY == 0 {
+            let out = if leaf_no.is_multiple_of(DEAD_LEAF_EVERY) {
                 dead_weight(&mut rng)
             } else {
                 weight(&mut rng)

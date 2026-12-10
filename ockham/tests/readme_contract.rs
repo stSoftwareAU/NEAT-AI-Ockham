@@ -69,6 +69,7 @@ const FOREIGN_FLAGS: &[&str] = &[
     "--sample-rate",
     "--sample-phase",
     "--cost",
+    "--cohort",
     "--release",
     "--features",
     "--check",

@@ -2130,11 +2130,15 @@ Common options:
 | `--no-exact-cleanup` | off (the pre-pass runs) | Skip the exact structural cleanup pre-pass; see [The exact cleanup pre-pass](#the-exact-cleanup-pre-pass). The pre-pass removes only structure it can prove redundant (for `IF` branches, proof may come from one stream of the training corpus, valid for that corpus only), before the first sampled screen. It costs, when the creature has an `IF` it can check, one corpus stream (a forward pass per record, stopping early once no `IF` can still be decided) and one full score more than a run without it (the original and the compacted creature are each scored once), the score only when the pass changed something — skip it to measure what it buys. |
 | `--max-experiments` | none | Optional experiment cap in addition to timeout. |
 | `--scorer` | `rust_scorer` | NEAT-AI-scorer binary. |
-| `--scorer-arg` | none | Extra scorer argument; repeatable. |
+| `--scorer-arg` | none | Extra scorer argument; repeatable. `--scorer-arg --cohort` turns on cohort scoring, see [Cohort scoring through the scorer](#cohort-scoring-through-the-scorer). |
 | `--global-champion` | none | Latest champion JSON for the re-entry comparison. |
 | `--output-dir` | `.` | Output workspace. |
 
 The supplied creature is never modified in place.
+
+### Cohort scoring through the scorer
+
+`--scorer-arg --cohort` hands NEAT-AI-scorer's cohort mode (stSoftwareAU/NEAT-AI-scorer#683) to every scorer call, so a batch of near-clone candidates is scored as one union network. Ockham logs the scorer's `[cohort]` note, a hosted batch as a detail line and a fallback as a warning, and never changes a score because of it. On hostable synthetic shapes it measured 0.11–0.50× the wall time with rank and win parity; when the scorer falls back it costs 5–11% extra. Details and the benchmark (`cargo run --release --example cohort_scoring_bench`) are in [docs/cohort-scoring-experiment.md](docs/cohort-scoring-experiment.md).
 
 ## Candidate ordering
 
