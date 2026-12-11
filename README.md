@@ -225,11 +225,18 @@ predictions are cached under `workspace/scan.v*.json`. A cached file is reused
 by the next run over the same incumbent only when the creature, corpus, stats
 sample, scorer cost and baseline complexity penalty all match.
 
+A cut whose core prune leaves a hidden or constant source with no outward
+edge is still predicted: core's cleanup then removes only dead structure, so
+the output change is the direct cut's, and the scan takes the post-cut
+complexity from the candidate core actually builds for the cut (built in
+parallel). If core's build fails, differs from the modelled transform, or
+folds a neuron or downgrades an `IF`, the cut is unmodeled instead.
+
 Cuts the scan does not predict are listed as unmodeled and left to the sampled
-sweep: a cut whose core prune would also cascade (it leaves a hidden or
-constant neuron with no outward edge, or a hidden neuron with no inward edge;
-`cascade_unmodeled` in the cache), neurons with a correlated-merge proposal,
-and neurons with no outgoing edge.
+sweep: a cut that leaves a hidden target with no inward edge (core folds it
+into a constant; `cascade_unmodeled` in the cache, together with the refused
+builds above), neurons with a correlated-merge proposal, and neurons with no
+outgoing edge.
 
 The scan fails loudly rather than estimating anything it cannot compute
 exactly: an unsupported aggregate squash (`HYPOT`, `HYPOTv2`, or any future aggregate
