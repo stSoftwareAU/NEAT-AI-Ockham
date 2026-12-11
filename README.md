@@ -209,17 +209,27 @@ How it works:
 4. The perturbation propagates exactly, topologically, through only the
    neurons that changed — ordinary squashes recompute their weighted sum in
    compiled order, an `IF` re-selects its branch on `condition_sum > 0.0`
-   exactly as the forward pass does, `MINIMUM`/`MAXIMUM` recompute over their
-   inputs — and stops as soon as a change is exactly `0.0`.
-5. The per-record error change accumulates in f64 and the predicted Δscore
-   combines it with the cut's complexity change under the shared formula,
-   using the growth cost inferred from the run's own authoritative baseline.
+   exactly as the forward pass does, `MINIMUM`/`MAXIMUM`/`MEAN` recompute over
+   their inputs — and stops as soon as a change is exactly `0.0`.
+5. The per-record error change is `neat_core::loss::mse_record` on the new
+   outputs minus `neat_core::loss::mse_record` on the old ones, accumulated in
+   f64. The complexity change is `neat_core::score::complexity_penalty` over
+   the post-cut score components minus the incumbent's, under the growth cost
+   inferred from the run's own authoritative baseline. The predicted Δscore
+   combines the two under the shared formula.
 
 Every visit the scan covers is filed as **checked** under a distinct
 `estimated` state — never confused with `scored` — and every cut predicted at
 or above `--min-improvement` goes to full-corpus scoring, best first. The
-predictions are cached per (creature, corpus, stats sample) under
-`workspace/scan.v*.json`, so the next run over the same incumbent reuses them.
+predictions are cached under `workspace/scan.v*.json`. A cached file is reused
+by the next run over the same incumbent only when the creature, corpus, stats
+sample, scorer cost and baseline complexity penalty all match.
+
+Cuts the scan does not predict are listed as unmodeled and left to the sampled
+sweep: a cut whose core prune would also cascade (it leaves a hidden or
+constant neuron with no outward edge, or a hidden neuron with no inward edge;
+`cascade_unmodeled` in the cache), neurons with a correlated-merge proposal,
+and neurons with no outgoing edge.
 
 The scan fails loudly rather than estimating anything it cannot compute
 exactly: an unsupported aggregate squash (`HYPOT`, `HYPOTv2`, or any future aggregate
