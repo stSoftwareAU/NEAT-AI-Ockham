@@ -80,7 +80,9 @@ pub const DEFAULT_SCAN_BLOCK_RECORDS: usize = 8_192;
 /// Scan-cache format version, bumped when the prediction schema or the
 /// propagator's arithmetic changes. Version 2: the exact propagator and the
 /// core complexity model change every prediction, so v1 caches are never read.
-pub const SCAN_FORMAT_VERSION: u32 = 2;
+/// Version 3: cascading cuts are no longer predicted, and `baseline_error` is
+/// finalised under the cost, so v2 caches carry figures v3 must not supply.
+pub const SCAN_FORMAT_VERSION: u32 = 3;
 
 /// The screen-cache kind every scanned visit files (Issue #321).
 ///
@@ -195,8 +197,9 @@ pub struct Prediction {
     /// scorer's own formula and this run's inferred growth cost.
     pub delta_score: f64,
     /// Direct structural Δ in scorer growth units (`hidden + synapses / 10`),
-    /// negative when the cut removes structure. The cleanup cascade is not
-    /// modelled, so the exact figure comes from the scored candidate.
+    /// negative when the cut removes structure. Cascading cuts are not
+    /// predicted at all (they are listed in [`ScanOutcome::cascade_unmodeled`]),
+    /// so this figure is complete for every prediction the scan makes.
     pub growth_units_delta: f64,
     /// Records on which the perturbation reached at least one output.
     pub records_touched: u64,
@@ -232,7 +235,9 @@ pub struct ScanOutcome {
     pub stats_tag: String,
     /// Records the scan read.
     pub record_count: u64,
-    /// Baseline error the scan's own forward pass measured (MSE mean).
+    /// Baseline error the scan's own forward pass measured, finalised under the
+    /// cost the way the scorer reports it: the MSE mean for `MSE` (or no cost),
+    /// its square root for `RMSE`. Comparable with the scorer's baseline error.
     pub baseline_error: f64,
     /// Authoritative baseline error the scorer reported, for the gap check.
     pub scored_baseline_error: f64,
@@ -251,6 +256,13 @@ pub struct ScanOutcome {
     pub predictions: Vec<Prediction>,
     /// Visits the scan could not model; they stay on the sweep path.
     pub unmodeled: Vec<String>,
+    /// The subset of [`Self::unmodeled`] routed there with the reason
+    /// `cascade`: the applied prune would also make core's cleanup remove or
+    /// rewrite stranded structure (a hidden source left with no outward edge,
+    /// or a hidden target left with no inward edge), which the scan does not
+    /// price, so the visit goes to the sampled sweep instead of a prediction.
+    #[serde(default)]
+    pub cascade_unmodeled: Vec<String>,
     /// Back-test against recorded single-synapse verdicts.
     pub back_test: BackTest,
     /// Wall time of the scan (ms).
@@ -263,7 +275,7 @@ impl ScanOutcome {
         self.predictions.iter().find(|p| p.uuid == uuid)
     }
 
-    /// The scan's own measured baseline error (MSE mean).
+    /// The scan's own measured baseline error, finalised under the cost.
     pub fn baseline_error(&self) -> f64 {
         self.baseline_error
     }
@@ -946,8 +958,9 @@ fn core_squash_penalty(squash: Option<&str>) -> f64 {
 }
 
 /// One cut's exact direct structural change, in the terms core's complexity
-/// formula reads (Issue #321). Core's cleanup cascade (dangling neurons it then
-/// removes) is not included.
+/// formula reads (Issue #321). Cascading cuts (core's cleanup would also remove
+/// or rewrite stranded structure) are never built into a model: [`cascades`]
+/// routes them to the sampled sweep, so the delta here is complete.
 #[derive(Debug, Clone, Copy, Default)]
 struct StructureDelta {
     /// Change in the hidden-and-constant neuron count.
@@ -1015,6 +1028,38 @@ fn after_cut(
     }
 }
 
+/// Whether removing the compiled rows `removed` would make core's cleanup remove
+/// or rewrite structure the scan does not price (Issue #321).
+///
+/// Core's cleanup removes a hidden neuron left with no outward edge, along with
+/// its inward edges, so its own feeders may follow; and it folds a hidden
+/// neuron left with no inward edge into a constant. Either changes the neuron
+/// count and so the complexity, which the per-cut model does not carry, so such
+/// a cut is not predicted. `ablated` is the neuron the cut itself removes or
+/// turns into a constant; it is never counted as stranded. Inputs and outputs
+/// are never cleanup's to move. Constant sources are not checked here: a
+/// constant's fold keeps its prediction, and a constant core removes for having
+/// no outward edge is a known gap in the complexity model.
+fn cascades(view: &CompiledView, ablated: Option<u32>, removed: &[u32]) -> bool {
+    let hidden = |idx: u32| {
+        let i = idx as usize;
+        !view.is_input[i] && !view.is_output[i] && !view.is_constant[i]
+    };
+    let stranded_source = removed.iter().any(|&k| {
+        let s = view.edges[k as usize].from;
+        Some(s) != ablated
+            && hidden(s)
+            && view.outgoing[s as usize]
+                .iter()
+                .all(|r| removed.contains(r))
+    });
+    let stranded_target = removed.iter().any(|&k| {
+        let t = view.edges[k as usize].to;
+        Some(t) != ablated && hidden(t) && view.incoming_rows(t).iter().all(|r| removed.contains(r))
+    });
+    stranded_source || stranded_target
+}
+
 /// Build every cut model for the incumbent (Issue #321).
 ///
 /// The dispatch mirrors [`crate::sweep::propose`]'s ladder — identity
@@ -1022,15 +1067,19 @@ fn after_cut(
 /// preferred shape when the prune leaves a target uncompensated — so the model
 /// predicts the transform the sweep will actually propose. `base` is the
 /// incumbent's score components, which every cut's post-cut components move.
+///
+/// Returns the cut models, the visits left unmodelled, and the subset of those
+/// left because the cut would cascade ([`cascades`]).
 fn build_cuts(
     creature: &CreatureExport,
     view: &CompiledView,
     stats: &ActivationStats,
     merges: &MergeIndex,
     base: &ScoreComponents,
-) -> (Vec<CutModel>, Vec<String>) {
+) -> (Vec<CutModel>, Vec<String>, Vec<String>) {
     let mut cuts = Vec::new();
     let mut unmodeled = Vec::new();
+    let mut cascade = Vec::new();
     let base_values = creature.synapses.len() + creature.neurons.len();
     let base_value_sum: f64 = creature
         .synapses
@@ -1051,6 +1100,11 @@ fn build_cuts(
             continue;
         };
         let edge = view.edges[row as usize];
+        if cascades(view, None, &[row]) {
+            cascade.push(key.clone());
+            unmodeled.push(key);
+            continue;
+        }
         let j = edge.to;
         let mut m = TargetMod {
             removed: vec![row],
@@ -1159,6 +1213,23 @@ fn build_cuts(
             .all(|(j, rows)| view.target_foldable(*j, rows));
         let substitute = !fully_compensated && mean.is_some();
 
+        // The rows this cut removes: a substitution keeps every outgoing edge
+        // and drops only the inward ones; a prune drops both sides.
+        let removed: Vec<u32> = if substitute {
+            view.incoming_rows(n_idx)
+        } else {
+            outgoing
+                .iter()
+                .copied()
+                .chain(view.incoming_rows(n_idx))
+                .collect()
+        };
+        if cascades(view, Some(n_idx), &removed) {
+            cascade.push(uuid.clone());
+            unmodeled.push(uuid.clone());
+            continue;
+        }
+
         let mut delta = StructureDelta::default();
         let mut targets = Vec::with_capacity(by_target.len());
         for (j, rows) in by_target {
@@ -1240,7 +1311,7 @@ fn build_cuts(
         });
     }
 
-    (cuts, unmodeled)
+    (cuts, unmodeled, cascade)
 }
 
 /// The activation cache and the per-cut accumulators one pass fills.
@@ -1429,7 +1500,8 @@ pub fn scan_feasibility(
     }
 
     let view = CompiledView::build(incumbent)?;
-    let (cuts, unmodeled) = build_cuts(incumbent, &view, stats, merges, &components);
+    let (cuts, unmodeled, cascade_unmodeled) =
+        build_cuts(incumbent, &view, stats, merges, &components);
     // The incumbent's complexity under the inferred growth cost; every cut's
     // Δcomplexity is the post-cut complexity less this.
     let before_complexity = complexity_penalty(&components, growth_cost);
@@ -1530,13 +1602,19 @@ pub fn scan_feasibility(
         corpus_identity: corpus.identity.clone(),
         stats_tag: stats.sample.tag(),
         record_count,
-        baseline_error: baseline_mse,
+        // Finalised as the scorer reports it, so the run's gap check compares
+        // like with like: the RMSE of the same sums the Δerror is taken over.
+        baseline_error: match cost_name {
+            Some("RMSE") => baseline_mse.sqrt(),
+            _ => baseline_mse,
+        },
         scored_baseline_error: baseline_error,
         growth_cost,
         cost_name: cost_name.map(str::to_string),
         baseline_complexity_penalty,
         predictions,
         unmodeled,
+        cascade_unmodeled,
         back_test,
         ms: clock.now().saturating_duration_since(started).as_millis() as u64,
     })
@@ -1654,10 +1732,13 @@ mod tests {
 
     #[test]
     fn an_unknown_aggregate_fails_loudly() {
-        // HYPOT is deprecated and the name parser refuses it outright; the
-        // UnsupportedSquash arm guards any future aggregate the parser does
-        // accept but the propagator does not implement — the run fails with a
-        // clear error either way, never an estimate.
+        // HYPOT is deprecated and neat-core's name parser refuses it outright,
+        // so this fails as Compile before the scan's own guard is reached.
+        // ScanError::UnsupportedSquash is therefore unreachable today: HYPOT and
+        // HYPOTv2 are the only aggregates outside the four the scan implements,
+        // and the parser rejects both. The arm stays as the fail-loud refusal
+        // for a future core aggregate the parser accepts but the propagator
+        // does not implement — never an estimate.
         let creature = creature(
             1,
             1,
@@ -1671,6 +1752,103 @@ mod tests {
         assert!(
             matches!(err, ScanError::Compile(_)),
             "the deprecated name is refused at compile: {err}"
+        );
+    }
+
+    #[test]
+    fn a_cut_that_strands_its_hidden_source_is_unmodeled_not_predicted() {
+        let tmp = tempfile::tempdir().unwrap();
+        // h_src's only outward edge is h_src→output-0. Cutting it leaves h_src
+        // with nothing to feed, so core's cleanup removes it, which the direct
+        // structural delta does not price. The cut must go to the sweep instead.
+        let creature = creature(
+            1,
+            1,
+            vec![
+                neuron("hidden", "h_src", 0.0, Some("IDENTITY")),
+                neuron("output", "output-0", 0.0, Some("IDENTITY")),
+            ],
+            vec![
+                synapse("input-0", "h_src", 1.0),
+                synapse("h_src", "output-0", 1.0),
+                synapse("input-0", "output-0", 0.5),
+            ],
+        );
+        let corpus = tiny_corpus(tmp.path(), &[(-1.0, 0.0), (1.0, 1.0)]);
+        let stats = measure(&creature, tmp.path(), &corpus);
+        let outcome = run_scan(&creature, tmp.path(), &corpus, &stats);
+
+        let stranding = synapse_key("h_src", "output-0");
+        assert!(
+            outcome.unmodeled.contains(&stranding),
+            "{:?}",
+            outcome.unmodeled
+        );
+        assert!(
+            outcome.cascade_unmodeled.contains(&stranding),
+            "reason `cascade` missing: {:?}",
+            outcome.cascade_unmodeled
+        );
+        assert!(outcome.prediction(&stranding).is_none());
+
+        // The sibling cut strands nothing (an input source into an output) and
+        // stays predicted.
+        let sibling = synapse_key("input-0", "output-0");
+        assert!(outcome.prediction(&sibling).is_some());
+        assert!(!outcome.cascade_unmodeled.contains(&sibling));
+
+        // The applied prune does remove h_src, so the routing reflects core.
+        let built = crate::prune::prune_edge(
+            &creature,
+            "h_src",
+            "output-0",
+            stats.by_uuid("h_src").map(|s| s.mean),
+            stats.by_uuid("h_src"),
+        )
+        .expect("the prune builds");
+        assert!(built.creature.neurons.iter().all(|n| n.uuid != "h_src"));
+    }
+
+    #[test]
+    fn an_rmse_scan_reports_the_finalised_baseline_error() {
+        let tmp = tempfile::tempdir().unwrap();
+        // The output is 0 on every record (x = 0, bias 0), so the squared errors
+        // are (1 - 0)² = 1 and (3 - 0)² = 9: MSE mean (1 + 9) / 2 = 5, and the
+        // RMSE the scorer reports is sqrt(5).
+        let creature = creature(
+            1,
+            1,
+            vec![neuron("output", "output-0", 0.0, Some("IDENTITY"))],
+            vec![synapse("input-0", "output-0", 1.0)],
+        );
+        let corpus = tiny_corpus(tmp.path(), &[(0.0, 1.0), (0.0, 3.0)]);
+        let stats = measure(&creature, tmp.path(), &corpus);
+        let outcome = scan_feasibility(
+            &ManualClock::new(),
+            &creature,
+            "test-checksum",
+            &stats,
+            MergeIndex::empty(),
+            tmp.path(),
+            &corpus,
+            2.236_067_977_499_79,
+            1e-8,
+            Some("RMSE"),
+            8,
+            &[],
+            &CancelToken::new(),
+        )
+        .unwrap();
+        assert_eq!(outcome.record_count, 2);
+        assert!(
+            (outcome.baseline_error - 2.236_067_977_499_79).abs() < 1e-12,
+            "RMSE baseline {} is not sqrt(5)",
+            outcome.baseline_error
+        );
+        assert!(
+            (outcome.baseline_error - 5.0).abs() > 1.0,
+            "the MSE mean {} leaked into an RMSE baseline",
+            outcome.baseline_error
         );
     }
 
@@ -1690,6 +1868,9 @@ mod tests {
                 synapse("h_src", "h_mean", 1.0),
                 synapse("input-0", "h_mean", 2.0),
                 synapse("h_mean", "output-0", 1.0),
+                // h_src keeps a second outward edge, so the cut strands nothing
+                // and stays a prediction (a stranded source is routed to the sweep).
+                synapse("h_src", "output-0", 0.5),
             ],
         );
         let corpus = tiny_corpus(tmp.path(), &[(-1.0, 0.0), (1.0, 2.0)]);
@@ -1770,8 +1951,26 @@ mod tests {
     #[test]
     fn a_prune_model_matches_the_core_prune_per_record() {
         let tmp = tempfile::tempdir().unwrap();
-        let creature = identity_fixture();
-        let corpus = tiny_corpus(tmp.path(), &[(-1.0, 0.0), (0.0, 0.5), (1.0, 1.0)]);
+        // h keeps a second inward edge from input-1, so cutting input-0→h
+        // leaves it an inward edge and strands nothing (core folds a hidden
+        // neuron left with no inward edge, which the scan routes to the sweep).
+        let creature = creature(
+            2,
+            1,
+            vec![
+                neuron("hidden", "h", 0.5, Some("TANH")),
+                neuron("output", "output-0", 0.0, Some("IDENTITY")),
+            ],
+            vec![
+                synapse("input-0", "h", 2.0),
+                synapse("input-1", "h", 1.0),
+                synapse("h", "output-0", 1.0),
+            ],
+        );
+        let corpus = two_input_corpus(
+            tmp.path(),
+            &[(-1.0, 0.5, 0.0), (0.0, 0.0, 0.5), (1.0, -1.0, 1.0)],
+        );
         let stats = measure(&creature, tmp.path(), &corpus);
         let baseline = mean_error(&creature, tmp.path(), &corpus);
         let outcome = run_scan(&creature, tmp.path(), &corpus, &stats);
@@ -2113,6 +2312,7 @@ mod tests {
                 },
             ],
             unmodeled: vec![],
+            cascade_unmodeled: vec![],
             back_test: BackTest::default(),
             ms: 0,
         };
@@ -2162,6 +2362,7 @@ mod tests {
                 records_touched: 0,
             }],
             unmodeled: vec![],
+            cascade_unmodeled: vec![],
             back_test: BackTest::default(),
             ms: 12,
         };

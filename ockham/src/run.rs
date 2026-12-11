@@ -109,6 +109,18 @@ pub fn establish_run_with_clock(
     scorer: &dyn DirectoryScorer,
     clock: &dyn Clock,
 ) -> Result<BaselineRun, String> {
+    establish_run_with_token(config, scorer, clock, &CancelToken::new())
+}
+
+/// [`establish_run_with_clock`] with the cancellation token injected, so a
+/// test can cancel the run at a chosen point — mid-scan, say — rather than
+/// only before it starts.
+fn establish_run_with_token(
+    config: &OckhamConfig,
+    scorer: &dyn DirectoryScorer,
+    clock: &dyn Clock,
+    cancel: &CancelToken,
+) -> Result<BaselineRun, String> {
     let source = config.creature.clone();
     let source_before = std::fs::read(&source).map_err(|e| format!("{}: {e}", source.display()))?;
     let mut incumbent = load_incumbent(&source).map_err(|e| e.to_string())?;
@@ -228,7 +240,6 @@ pub fn establish_run_with_clock(
     std::fs::write(config.output_dir.join("best.json"), &opening_best)
         .map_err(|e| format!("best.json: {e}"))?;
 
-    let cancel = CancelToken::new();
     let loop_out = ockham_loop(
         config,
         clock,
@@ -241,7 +252,7 @@ pub fn establish_run_with_clock(
         creature_meta,
         &baseline,
         &workspace,
-        &cancel,
+        cancel,
     )?;
 
     let reentry = if let Some(path) = &config.global_champion {
@@ -1922,7 +1933,7 @@ fn ockham_loop(
                     incumbent.short_checksum()
                 ));
             } else {
-                let (index, covered, scan_ms) = run_feasibility_scan(
+                let Some((index, covered, scan_ms)) = run_feasibility_scan(
                     config,
                     clock,
                     &incumbent,
@@ -1938,7 +1949,13 @@ fn ockham_loop(
                     &journal_path,
                     workspace,
                     cancel,
-                )?;
+                )?
+                else {
+                    // Cancelled mid-scan: end the run the way a cancel between
+                    // experiments does, so best.json and the reports are written.
+                    stop_reason = "cancelled".into();
+                    break;
+                };
                 scan_index = Some(index);
                 scan_covered = covered;
                 scan_checksum = Some(incumbent.checksum.clone());
@@ -3209,7 +3226,7 @@ fn run_feasibility_scan(
     journal_path: &std::path::Path,
     workspace: &std::path::Path,
     cancel: &CancelToken,
-) -> Result<(crate::scan::ScanIndex, HashSet<String>, u64), String> {
+) -> Result<Option<(crate::scan::ScanIndex, HashSet<String>, u64)>, String> {
     // Back-test rows: previously full-scored single-synapse cuts, the recorded
     // scorer Δ the issue's acceptance criterion replays the prediction against.
     let back_test_rows: Vec<(String, f64, bool)> = known
@@ -3243,7 +3260,7 @@ fn run_feasibility_scan(
         ));
         (cached, true)
     } else {
-        let computed = crate::scan::scan_feasibility(
+        let computed = match crate::scan::scan_feasibility(
             clock,
             &incumbent.creature,
             &incumbent.checksum,
@@ -3257,8 +3274,14 @@ fn run_feasibility_scan(
             config.scan_block_records,
             &back_test_rows,
             cancel,
-        )
-        .map_err(|e| e.to_string())?;
+        ) {
+            Ok(computed) => computed,
+            // A cancel mid-scan is a graceful stop, not a failed run: the
+            // caller ends the loop as `cancelled`, as it does for a cancel
+            // between experiments (Issue #321).
+            Err(crate::scan::ScanError::Cancelled) => return Ok(None),
+            Err(e) => return Err(e.to_string()),
+        };
         if let Err(e) = crate::scan::store_cached_scan(&cache, &computed) {
             log::warn(&format!("scan cache not written: {e}"));
         }
@@ -3340,7 +3363,11 @@ fn run_feasibility_scan(
     )?;
 
     let covered: HashSet<String> = outcome.predictions.iter().map(|p| p.uuid.clone()).collect();
-    Ok((crate::scan::ScanIndex::of(&outcome), covered, scan_ms))
+    Ok(Some((
+        crate::scan::ScanIndex::of(&outcome),
+        covered,
+        scan_ms,
+    )))
 }
 
 /// File one screen-coverage record per checked candidate and journal the count.
@@ -3925,6 +3952,14 @@ mod tests {
                     .starts_with("scan.v")
             })
             .expect("the first run writes a scan cache");
+        // Tamper with a count only the cache carries. A recomputed scan reads
+        // the fixture's records afresh, so a journalled count of TAMPERED can
+        // only come from the cache the second run loaded.
+        const TAMPERED: u64 = 1_234_567;
+        let mut cached: serde_json::Value =
+            serde_json::from_str(&std::fs::read_to_string(&cache).unwrap()).unwrap();
+        cached["recordCount"] = serde_json::json!(TAMPERED);
+        std::fs::write(&cache, serde_json::to_string(&cached).unwrap()).unwrap();
         establish_run(&cfg, &ScriptedScorer::ok(0.9, 0.1)).unwrap();
         assert!(
             cache.exists(),
@@ -3946,6 +3981,80 @@ mod tests {
             scan_ms[1], 0,
             "the cached scan costs no scan time: {journal}"
         );
+        // The second scan event reports the record count the loaded cache
+        // carried, not a fresh read of the fixture.
+        let scan_records: Vec<u64> = journal
+            .lines()
+            .filter(|l| l.contains("\"record\":\"scan\""))
+            .filter_map(|l| {
+                let v: serde_json::Value = serde_json::from_str(l).ok()?;
+                v.get("records").and_then(|r| r.as_u64())
+            })
+            .collect();
+        assert_eq!(scan_records.len(), 2, "{journal}");
+        assert_eq!(
+            scan_records[1], TAMPERED,
+            "the second run must read the cache, not re-scan: {journal}"
+        );
+    }
+
+    /// A clock that cancels the run's token on its `at`-th read. The run's
+    /// reads before its first pass are fixed, and the fifth is the read just
+    /// before the feasibility scan (line ~1907), so `at: 5` cancels the run
+    /// immediately ahead of the scan rather than at the top of the loop.
+    struct CancelOnNthRead {
+        inner: ManualClock,
+        token: CancelToken,
+        at: usize,
+        reads: std::sync::atomic::AtomicUsize,
+    }
+
+    impl Clock for CancelOnNthRead {
+        fn now(&self) -> Instant {
+            let read = self.reads.fetch_add(1, std::sync::atomic::Ordering::SeqCst) + 1;
+            if read == self.at {
+                self.token.cancel();
+            }
+            self.inner.now()
+        }
+    }
+
+    /// A cancel that lands inside the feasibility scan ends the run as
+    /// `cancelled`, with `best.json` written, rather than failing it.
+    #[test]
+    fn a_cancel_during_the_scan_ends_the_run_cancelled_not_failed() {
+        let tmp = tempfile::tempdir().unwrap();
+        let cfg = OckhamConfig {
+            scan: true,
+            scan_block_records: 64,
+            min_improvement: 1.0,
+            max_experiments: Some(1),
+            output_dir: tmp.path().join("out"),
+            creature: tmp.path().join("creature.json"),
+            training_data: tmp.path().join("train"),
+            seed: Some(7),
+            timeout: Duration::from_secs(30),
+            learnings_dir: None,
+            ..test_defaults()
+        };
+        std::fs::write(&cfg.creature, identity_creature_json(1, 1)).unwrap();
+        std::fs::create_dir(&cfg.training_data).unwrap();
+        write_bin_file(
+            &cfg.training_data.join("0.bin"),
+            &[(vec![1.0f32], vec![1.0f32]), (vec![2.0], vec![2.0])],
+        )
+        .unwrap();
+        let token = CancelToken::new();
+        let clock = CancelOnNthRead {
+            inner: ManualClock::new(),
+            token: token.clone(),
+            at: 5,
+            reads: std::sync::atomic::AtomicUsize::new(0),
+        };
+        let run = establish_run_with_token(&cfg, &ScriptedScorer::ok(0.9, 0.1), &clock, &token)
+            .expect("a cancel mid-scan is a graceful stop, not a failed run");
+        assert_eq!(run.stop_reason, "cancelled");
+        assert!(cfg.output_dir.join("best.json").is_file());
     }
 
     #[test]
