@@ -3227,7 +3227,7 @@ fn run_feasibility_scan(
         &corpus.identity,
         &activation.sample.tag(),
     );
-    let outcome = if let Some(cached) = crate::scan::load_cached_scan(
+    let (outcome, from_cache) = if let Some(cached) = crate::scan::load_cached_scan(
         &cache,
         &incumbent.checksum,
         &corpus.identity,
@@ -3241,7 +3241,7 @@ fn run_feasibility_scan(
             cached.predictions.len(),
             cached.unmodeled.len()
         ));
-        cached
+        (cached, true)
     } else {
         let computed = crate::scan::scan_feasibility(
             clock,
@@ -3262,7 +3262,7 @@ fn run_feasibility_scan(
         if let Err(e) = crate::scan::store_cached_scan(&cache, &computed) {
             log::warn(&format!("scan cache not written: {e}"));
         }
-        computed
+        (computed, false)
     };
     let scan_ms = outcome.ms;
 
@@ -3317,13 +3317,13 @@ fn run_feasibility_scan(
         progress.observe(&filed.uuid);
     }
     // One recorder call per scan: coverage for every visit it estimated, and
-    // the scan's own time only when it computed (a cache hit has `ms == 0`).
+    // the scan's own time only when it computed (a cache hit is not timed).
     let scanned: Vec<crate::throughput::VisitKind> = outcome
         .predictions
         .iter()
         .map(|p| crate::throughput::VisitKind::of_visit(&p.uuid))
         .collect();
-    funnel.record_scan(outcome.ms, &scanned);
+    funnel.record_scan(outcome.ms, &scanned, !from_cache);
     journal::append(
         journal_path,
         &Event::Scan {

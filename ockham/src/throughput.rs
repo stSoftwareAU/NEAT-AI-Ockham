@@ -199,15 +199,16 @@ impl Funnel {
     }
 
     /// Count one feasibility scan (Issue #321): every visit it estimated, and —
-    /// when it actually computed (`ms > 0`) rather than reading the cache — its
-    /// wall clock and those visits as timed work. A cached scan (`ms == 0`)
-    /// adds coverage and nothing timed, so it cannot dilute the scan's rate.
-    pub(crate) fn record_scan(&mut self, ms: u64, visits: &[VisitKind]) {
+    /// when it actually computed (`computed`) rather than reading the cache —
+    /// its wall clock and those visits as timed work. A cached scan adds
+    /// coverage and nothing timed, so it cannot dilute the scan's rate.
+    pub(crate) fn record_scan(&mut self, ms: u64, visits: &[VisitKind], computed: bool) {
         for &kind in visits {
             self.scan_estimated.add(kind);
         }
-        if ms > 0 {
-            self.scan_ms += ms;
+        if computed {
+            // A computed scan is measured at no less than the clock's 1 ms resolution.
+            self.scan_ms += ms.max(1);
             for &kind in visits {
                 self.scan_timed.add(kind);
             }
@@ -723,7 +724,7 @@ mod tests {
     #[test]
     fn a_scan_measures_the_full_rescan() {
         let mut f = funnel((100, 0), (90, 0), (10, 0));
-        f.record_scan(ONE_HOUR_MS, &scanned(2000, 4000));
+        f.record_scan(ONE_HOUR_MS, &scanned(2000, 4000), true);
         let t = Throughput::measured(
             f,
             counts(100, 0),
@@ -766,9 +767,9 @@ mod tests {
     fn the_scan_rate_is_over_the_scans_own_time() {
         let half_hour = ONE_HOUR_MS / 2;
         let mut f = funnel((100, 0), (90, 0), (10, 0));
-        f.record_scan(half_hour, &scanned(100, 200));
-        f.record_scan(0, &scanned(100, 200));
-        f.record_scan(half_hour, &scanned(100, 200));
+        f.record_scan(half_hour, &scanned(100, 200), true);
+        f.record_scan(0, &scanned(100, 200), false);
+        f.record_scan(half_hour, &scanned(100, 200), true);
         assert_eq!(
             f.scan_estimated,
             counts(300, 600),
@@ -788,6 +789,21 @@ mod tests {
         assert_eq!(t.scored_rescan_hours, Some(1.0));
     }
 
+    /// A computed scan that finished under a millisecond still counts as
+    /// measured: its visits are timed at the clock's 1 ms resolution, so the
+    /// `scan:` line survives a tiny corpus (Issue #321).
+    #[test]
+    fn a_computed_scan_under_a_millisecond_is_still_measured() {
+        let mut f = funnel((100, 0), (90, 0), (10, 0));
+        f.record_scan(0, &scanned(100, 0), true);
+        assert_eq!(f.scan_timed, counts(100, 0), "a computed scan is timed");
+        assert_eq!(f.scan_ms, 1, "a sub-millisecond scan is measured at 1 ms");
+        let t = Throughput::measured(f, counts(100, 0), counts(0, 0), ONE_HOUR_MS, 100, 0);
+        assert!(t.scan_measured());
+        let lines = t.lines().join("\n");
+        assert!(lines.contains("scan:"), "{lines}");
+    }
+
     /// A scan served wholly from the cache measured no time, so there is no
     /// scan rate: the rescan falls back to the screen, as a run without a scan
     /// does (Issue #321).
@@ -795,7 +811,7 @@ mod tests {
     fn a_cache_hit_only_scan_falls_back_to_the_screen() {
         let mut f = funnel((100, 0), (50, 0), (100, 0));
         f.sample_screened = counts(50, 0);
-        f.record_scan(0, &scanned(100, 0));
+        f.record_scan(0, &scanned(100, 0), false);
         let t = Throughput::measured(f, counts(100, 0), counts(0, 0), ONE_HOUR_MS, 100, 0);
         assert!(!t.scan_measured());
         assert_eq!(t.scan_estimated_per_hour, Rate::default());
@@ -815,7 +831,7 @@ mod tests {
     #[test]
     fn the_scan_line_sits_between_the_funnel_and_the_rate() {
         let mut f = funnel((100, 10), (0, 0), (10, 2));
-        f.record_scan(ONE_HOUR_MS, &scanned(100, 10));
+        f.record_scan(ONE_HOUR_MS, &scanned(100, 10), true);
         let t = Throughput::measured(f, counts(100, 10), counts(0, 0), ONE_HOUR_MS, 100, 10);
         let lines = t.lines();
         let labels: Vec<&str> = lines
