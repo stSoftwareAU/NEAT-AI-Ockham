@@ -95,6 +95,11 @@ fn an_exhausted_sweep_restarts_rather_than_idling() {
         // cleanup pre-pass would collapse before the sweep ever ran (#110);
         // this test is about the sweep restarting, so it opts out.
         .arg("--no-exact-cleanup")
+        // Same for the feasibility scan (Issue #321): it covers every visit
+        // with an exact prediction and stops the run as `scan-complete` once
+        // nothing clears the floor — the sweep-restart behaviour this test
+        // pins belongs to the screen-only control.
+        .arg("--scan=false")
         .output()
         .unwrap();
     assert!(
