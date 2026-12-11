@@ -48,6 +48,7 @@
 use std::cmp::Reverse;
 use std::collections::{BinaryHeap, HashMap, HashSet};
 use std::path::Path;
+use std::sync::atomic::{AtomicUsize, Ordering};
 use std::time::Instant;
 
 use neat_core::loss::mse_record;
@@ -284,7 +285,8 @@ pub struct ScanOutcome {
     /// The subset of [`Self::unmodeled`] routed there with the reason
     /// `cascade`: a cut that strands a source or a hidden target, whose core
     /// build is refused or does a rewrite the scan does not model (a fold of a
-    /// neuron the cut does not strand, or an `IF` rewrite; see `core_after`).
+    /// neuron the cut does not strand, or an `IF` rewrite; see `core_after`),
+    /// or is skipped because core's builds used their share of the run budget.
     /// A stranding cut core builds as modelled is predicted, not listed here.
     #[serde(default)]
     pub cascade_unmodeled: Vec<String>,
@@ -1196,6 +1198,21 @@ fn rewrites_beyond_the_model(detail: &crate::prune::PruneDetail, folds: &[String
         || !detail.restored_if_roles.is_empty()
 }
 
+/// The share of the time left at the scan's start that core's builds of
+/// stranding cuts may use: one part in this many.
+///
+/// The builds run before the first corpus record is read, and on a forest each
+/// is a whole-creature cleanup, so left unbounded they can outlast the run
+/// (`examples/scan_cascade_bench.rs`). The corpus pass needs the rest.
+const BUILD_BUDGET_DIVISOR: u32 = 4;
+
+/// When core's builds of stranding cuts stop: `started` plus a
+/// [`BUILD_BUDGET_DIVISOR`]th of the time left to `deadline`, or `None` when the
+/// scan has no deadline.
+fn build_deadline(started: Instant, deadline: Option<Instant>) -> Option<Instant> {
+    deadline.map(|d| started + d.saturating_duration_since(started) / BUILD_BUDGET_DIVISOR)
+}
+
 /// Take core's post-cut components for every stranding cut (Issue #321).
 ///
 /// The builds are expensive on a production creature, so they run in parallel;
@@ -1207,6 +1224,12 @@ fn rewrites_beyond_the_model(detail: &crate::prune::PruneDetail, folds: &[String
 /// cancelled or past its deadline stops within one build per thread. The clock
 /// is `Sync`, so the deadline is checked inside the parallel map too. The first
 /// error in build order is returned.
+///
+/// A build is also skipped once `build_deadline` ([`build_deadline`]) has
+/// passed: that cut is left unmodelled, as it was before the scan built
+/// stranding cuts, so the builds cannot starve the corpus pass of the run's
+/// budget. Which cuts are skipped depends on timing, but a skipped cut only
+/// loses its prediction, never gains a wrong one.
 #[allow(clippy::too_many_arguments)]
 fn resolve_cascade_cuts(
     creature: &CreatureExport,
@@ -1219,21 +1242,36 @@ fn resolve_cascade_cuts(
     cancel: &CancelToken,
     clock: &dyn Clock,
     deadline: Option<Instant>,
+    build_deadline: Option<Instant>,
 ) -> Result<(), ScanError> {
+    let out_of_time = AtomicUsize::new(0);
     let built = pending
         .par_iter()
         .map(|p| {
             if cancel.is_cancelled() {
                 return Err(ScanError::Cancelled);
             }
-            if deadline.is_some_and(|d| clock.now() >= d) {
+            let now = clock.now();
+            if deadline.is_some_and(|d| now >= d) {
                 return Err(ScanError::Deadline);
+            }
+            if build_deadline.is_some_and(|d| now >= d) {
+                out_of_time.fetch_add(1, Ordering::Relaxed);
+                return Ok(None);
             }
             core_after(creature, stats, merges, p)
         })
         .collect::<Vec<_>>()
         .into_iter()
         .collect::<Result<Vec<_>, _>>()?;
+    let out_of_time = out_of_time.into_inner();
+    if out_of_time > 0 {
+        crate::log::warn(&format!(
+            "scan: {out_of_time} of {} stranding cuts left unmodelled — core's builds \
+             reached their share of the run budget",
+            pending.len()
+        ));
+    }
     let mut refused = vec![false; cuts.len()];
     for (p, after) in pending.iter().zip(built) {
         match after {
@@ -1263,12 +1301,13 @@ fn resolve_cascade_cuts(
 ///
 /// Returns the cut models, the visits left unmodelled, and the subset of those
 /// left because core's build of a stranding cut does a rewrite the propagator
-/// does not model ([`core_after`]).
+/// does not model ([`core_after`]) or was not started in time.
 ///
 /// A cut that strands a target or a source keeps its direct model, and its post-cut
 /// components are replaced with core's own once every build is in
 /// ([`resolve_cascade_cuts`]), which fails with [`ScanError::Cancelled`] or
-/// [`ScanError::Deadline`] when `cancel` or `deadline` trips first.
+/// [`ScanError::Deadline`] when `cancel` or `deadline` trips first. A build not
+/// started by `build_deadline` leaves its cut unmodelled instead.
 #[allow(clippy::too_many_arguments)]
 fn build_cuts(
     creature: &CreatureExport,
@@ -1279,6 +1318,7 @@ fn build_cuts(
     cancel: &CancelToken,
     clock: &dyn Clock,
     deadline: Option<Instant>,
+    build_deadline: Option<Instant>,
 ) -> Result<BuiltCuts, ScanError> {
     let mut cuts = Vec::new();
     let mut unmodeled = Vec::new();
@@ -1547,6 +1587,7 @@ fn build_cuts(
         cancel,
         clock,
         deadline,
+        build_deadline,
     )?;
     Ok((cuts, unmodeled, cascade))
 }
@@ -1759,6 +1800,7 @@ pub fn scan_feasibility(
         cancel,
         clock,
         deadline,
+        build_deadline(started, deadline),
     )?;
     // The incumbent's complexity under the inferred growth cost; every cut's
     // Δcomplexity is the post-cut complexity less this.
@@ -2314,6 +2356,148 @@ mod tests {
         // An `IF` downgrade is refused even beside a modelled fold.
         detail.downgraded_if_neurons = vec!["h_if".into()];
         assert!(rewrites_beyond_the_model(&detail, &folds));
+    }
+
+    #[test]
+    fn a_cut_whose_core_build_flattens_an_if_is_unmodeled_not_predicted() {
+        let tmp = tempfile::tempdir().unwrap();
+        // `h_c` feeds `gate` only as its condition, and has no other outward
+        // edge. Cutting that edge strands `h_c` (so the cut takes core's build)
+        // and leaves `gate` with no condition, which core resolves by flattening
+        // the `IF` statically: a rewrite the propagator does not model.
+        let creature = creature(
+            1,
+            1,
+            vec![
+                neuron("hidden", "h_c", 0.0, Some("IDENTITY")),
+                neuron("hidden", "gate", 0.0, Some("IF")),
+                neuron("output", "output-0", 0.0, Some("IDENTITY")),
+            ],
+            vec![
+                synapse("input-0", "h_c", 1.0),
+                typed_synapse("h_c", "gate", 1.0, "condition"),
+                typed_synapse("input-0", "gate", 2.0, "positive"),
+                typed_synapse("input-0", "gate", 3.0, "negative"),
+                synapse("gate", "output-0", 1.0),
+                synapse("input-0", "output-0", 0.5),
+            ],
+        );
+        let corpus = tiny_corpus(tmp.path(), &[(-1.0, 0.0), (1.0, 1.0), (0.25, 0.5)]);
+        let stats = measure(&creature, tmp.path(), &corpus);
+        let refused = synapse_key("h_c", "gate");
+
+        // Positive control: core does build this cut, and does flatten the `IF`,
+        // so it is the refusal rule that routes the visit and not a failed build.
+        let proposed = crate::sweep::propose(
+            &creature,
+            &stats,
+            crate::signature::MergeIndex::empty(),
+            &refused,
+        )
+        .expect("the razor proposes the prune");
+        let detail = proposed.prune.as_ref().expect("a prune candidate");
+        assert!(
+            !detail.static_if_neurons.is_empty(),
+            "core flattens the IF statically: {detail:?}"
+        );
+
+        let outcome = run_scan_at_growth(&creature, tmp.path(), &corpus, &stats);
+        assert!(
+            outcome.unmodeled.contains(&refused),
+            "{:?}",
+            outcome.unmodeled
+        );
+        assert!(
+            outcome.cascade_unmodeled.contains(&refused),
+            "{:?}",
+            outcome.cascade_unmodeled
+        );
+        assert!(outcome.prediction(&refused).is_none());
+
+        // A sibling cut on the same creature strands nothing and stays
+        // predicted, so the refusal removed exactly the one cut.
+        let sibling = synapse_key("input-0", "output-0");
+        assert!(outcome.prediction(&sibling).is_some());
+        assert!(!outcome.unmodeled.contains(&sibling));
+        assert!(!outcome.cascade_unmodeled.contains(&sibling));
+    }
+
+    #[test]
+    fn a_stranding_cut_not_built_in_time_is_unmodeled_and_the_rest_are_kept() {
+        let creature = creature(
+            1,
+            1,
+            vec![
+                neuron("hidden", "h_src", 0.0, Some("IDENTITY")),
+                neuron("output", "output-0", 0.0, Some("IDENTITY")),
+            ],
+            vec![
+                synapse("input-0", "h_src", 1.0),
+                synapse("h_src", "output-0", 1.0),
+                synapse("input-0", "output-0", 0.5),
+            ],
+        );
+        let stats = ActivationStats::empty();
+        let view = CompiledView::build(&creature).unwrap();
+        let base = compute_score_components(&creature).unwrap();
+        let clock = ManualClock::new();
+        let stranding = synapse_key("h_src", "output-0");
+        let sibling = synapse_key("input-0", "output-0");
+        let build = |build_deadline: Option<Instant>| {
+            build_cuts(
+                &creature,
+                &view,
+                &stats,
+                MergeIndex::empty(),
+                &base,
+                &CancelToken::new(),
+                &clock,
+                Some(clock.now() + std::time::Duration::from_secs(3600)),
+                build_deadline,
+            )
+            .unwrap()
+        };
+        let keyed =
+            |cuts: &[CutModel]| -> Vec<String> { cuts.iter().map(|c| c.uuid.clone()).collect() };
+
+        // Positive control: with time left the stranding cut is built and kept.
+        let (cuts, unmodeled, cascade) =
+            build(Some(clock.now() + std::time::Duration::from_secs(60)));
+        assert!(keyed(&cuts).contains(&stranding), "{:?}", keyed(&cuts));
+        assert!(unmodeled.is_empty(), "{unmodeled:?}");
+        assert!(cascade.is_empty(), "{cascade:?}");
+
+        // Past its share of the budget the builds are skipped: both cuts that
+        // strand `h_src` (its only inward and its only outward edge) are
+        // unmodelled, and the cut that strands nothing needs no build and stays.
+        let target_stranding = synapse_key("input-0", "h_src");
+        let (cuts, unmodeled, cascade) = build(Some(clock.now()));
+        assert!(!keyed(&cuts).contains(&stranding), "{:?}", keyed(&cuts));
+        assert!(!keyed(&cuts).contains(&target_stranding));
+        assert!(keyed(&cuts).contains(&sibling), "{:?}", keyed(&cuts));
+        let mut expected = vec![target_stranding, stranding];
+        expected.sort();
+        let mut unmodeled_sorted = unmodeled.clone();
+        unmodeled_sorted.sort();
+        assert_eq!(unmodeled_sorted, expected);
+        assert_eq!(cascade, unmodeled);
+    }
+
+    #[test]
+    fn the_build_deadline_is_a_share_of_the_time_left_and_none_without_a_deadline() {
+        let clock = ManualClock::new();
+        let started = clock.now();
+        assert_eq!(build_deadline(started, None), None);
+        assert_eq!(
+            build_deadline(started, Some(started + std::time::Duration::from_secs(400))),
+            Some(started + std::time::Duration::from_secs(100))
+        );
+        // A deadline already behind the start leaves no time to build in.
+        clock.advance(std::time::Duration::from_secs(10));
+        assert_eq!(
+            build_deadline(clock.now(), Some(started)),
+            Some(clock.now())
+        );
     }
 
     #[test]

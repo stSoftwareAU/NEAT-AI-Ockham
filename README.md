@@ -236,7 +236,12 @@ propagator already gives it, so only the complexity is taken from core. If core
 refuses the cut, proposes a different kind of candidate, folds any neuron other
 than a target the cut strands, or rewrites an `IF` (a static flatten or a
 restored role), the cut is unmodeled instead (`cascade_unmodeled` in the
-cache); a core failure to score the built candidate fails the scan.
+cache); a core failure to score the built candidate fails the scan. Each build
+is a whole-creature cleanup and they run before the first corpus record is
+read, so they share a quarter of the time left to the run deadline: a build not
+started by then leaves its cut unmodeled the same way. On a creature of the
+production shape that bound is what keeps the scan inside the run
+(`cargo run --release --example scan_cascade_bench`).
 
 Cuts the scan does not predict are listed as unmodeled and left to the sampled
 sweep: the refused builds above, neurons with a correlated-merge proposal, and
