@@ -29,7 +29,7 @@ test = true
 # moves only through this repository's own PR, where `scripts/family-pins.sh`
 # refreshes it to core's latest release and CI judges the result (Issue #210).
 # Keep it on one line — that is the form family-pins.sh rewrites.
-neat-core = { git = "https://github.com/stSoftwareAU/NEAT-AI-core", tag = "v0.31.11" }
+neat-core = { git = "https://github.com/stSoftwareAU/NEAT-AI-core", tag = "v0.31.12" }
 clap = { version = "4", features = ["derive"] }
 rayon = "1.12"
 serde = { version = "1", features = ["derive"] }
