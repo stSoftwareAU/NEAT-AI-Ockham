@@ -459,13 +459,14 @@ impl CompiledView {
         for (i, neuron) in creature.neurons.iter().enumerate() {
             let squash_type = parse_squash_name(neuron.squash.as_deref().unwrap_or("IDENTITY"))
                 .map_err(|e| ScanError::Compile(e.to_string()))?;
-            // The propagator implements the ordinary squashes and the three
-            // aggregates the production creatures carry; every other
-            // aggregate (HYPOT, HYPOTv2, MEAN) is refused, never estimated.
+            // The propagator implements the ordinary squashes and the
+            // aggregates the creatures carry (IF, MINIMUM, MAXIMUM, MEAN);
+            // every other aggregate (the deprecated HYPOT pair, or a future
+            // core addition) is refused, never estimated.
             if squash_type.is_aggregate()
                 && !matches!(
                     squash_type,
-                    SquashType::Minimum | SquashType::Maximum | SquashType::If
+                    SquashType::Minimum | SquashType::Maximum | SquashType::If | SquashType::Mean
                 )
             {
                 return Err(ScanError::UnsupportedSquash {
@@ -722,6 +723,18 @@ impl<'a> Propagator<'a> {
                 } else {
                     max_val + bias
                 };
+                apply_limit_range(squash, activation)
+            }
+            SquashType::Mean => {
+                let mut sum = 0.0f32;
+                let mut n = 0usize;
+                for k in start..end {
+                    if let Some(val) = edge_val(k) {
+                        sum += val;
+                        n += 1;
+                    }
+                }
+                let activation = if n == 0 { bias } else { sum / n as f32 + bias };
                 apply_limit_range(squash, activation)
             }
             SquashType::If => {
@@ -1403,19 +1416,70 @@ mod tests {
     }
 
     #[test]
-    fn an_unsupported_squash_fails_loudly() {
+    fn an_unknown_aggregate_fails_loudly() {
+        // HYPOT is deprecated and the name parser refuses it outright; the
+        // UnsupportedSquash arm guards any future aggregate the parser does
+        // accept but the propagator does not implement — the run fails with a
+        // clear error either way, never an estimate.
         let creature = creature(
             1,
             1,
             vec![
-                neuron("hidden", "h", 0.0, Some("MEAN")),
+                neuron("hidden", "h", 0.0, Some("HYPOT")),
                 neuron("output", "output-0", 0.0, Some("IDENTITY")),
             ],
             vec![synapse("input-0", "h", 1.0), synapse("h", "output-0", 1.0)],
         );
         let err = CompiledView::build(&creature).unwrap_err();
-        assert!(matches!(err, ScanError::UnsupportedSquash { .. }), "{err}");
-        assert!(err.to_string().contains("MEAN"), "{err}");
+        assert!(
+            matches!(err, ScanError::Compile(_)),
+            "the deprecated name is refused at compile: {err}"
+        );
+    }
+
+    #[test]
+    fn a_mean_target_drop_matches_the_core_prune() {
+        let tmp = tempfile::tempdir().unwrap();
+        let creature = creature(
+            1,
+            1,
+            vec![
+                neuron("hidden", "h_src", 0.0, Some("IDENTITY")),
+                neuron("hidden", "h_mean", 0.0, Some("MEAN")),
+                neuron("output", "output-0", 0.0, Some("IDENTITY")),
+            ],
+            vec![
+                synapse("input-0", "h_src", 1.0),
+                synapse("h_src", "h_mean", 1.0),
+                synapse("input-0", "h_mean", 2.0),
+                synapse("h_mean", "output-0", 1.0),
+            ],
+        );
+        let corpus = tiny_corpus(tmp.path(), &[(-1.0, 0.0), (1.0, 2.0)]);
+        let stats = measure(&creature, tmp.path(), &corpus);
+        let baseline = mean_error(&creature, tmp.path(), &corpus);
+        let outcome = run_scan(&creature, tmp.path(), &corpus, &stats);
+        let pred = outcome
+            .prediction(&synapse_key("h_src", "h_mean"))
+            .expect("scanned");
+        assert_eq!(pred.model, ScanModel::Prune);
+        // The applied prune drops the term at the MEAN (an aggregate with an
+        // edge left); the prediction must match that creature per record.
+        let built = crate::prune::prune_edge(
+            &creature,
+            "h_src",
+            "h_mean",
+            stats.by_uuid("h_src").map(|s| s.mean),
+            stats.by_uuid("h_src"),
+        )
+        .expect("the prune builds");
+        let candidate_error = mean_error(&built.creature, tmp.path(), &corpus);
+        let actual_delta = candidate_error - baseline;
+        assert!(
+            (pred.delta_error - actual_delta).abs() < 1e-5,
+            "predicted {} vs applied {actual_delta}",
+            pred.delta_error
+        );
     }
 
     #[test]
