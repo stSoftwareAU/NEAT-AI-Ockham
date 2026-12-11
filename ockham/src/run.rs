@@ -3232,6 +3232,8 @@ fn run_feasibility_scan(
         &incumbent.checksum,
         &corpus.identity,
         &activation.sample.tag(),
+        baseline.cost_name.as_deref(),
+        baseline.complexity_penalty,
     )? {
         log::detail(&format!(
             "scan: cached predictions for {} ({} predictions, {} unmodeled)",
@@ -3314,9 +3316,14 @@ fn run_feasibility_scan(
     for filed in &screens[before..] {
         progress.observe(&filed.uuid);
     }
-    for p in &outcome.predictions {
-        funnel.record_scan_estimated(crate::throughput::VisitKind::of_visit(&p.uuid));
-    }
+    // One recorder call per scan: coverage for every visit it estimated, and
+    // the scan's own time only when it computed (a cache hit has `ms == 0`).
+    let scanned: Vec<crate::throughput::VisitKind> = outcome
+        .predictions
+        .iter()
+        .map(|p| crate::throughput::VisitKind::of_visit(&p.uuid))
+        .collect();
+    funnel.record_scan(outcome.ms, &scanned);
     journal::append(
         journal_path,
         &Event::Scan {

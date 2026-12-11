@@ -222,7 +222,8 @@ predictions are cached per (creature, corpus, stats sample) under
 `workspace/scan.v*.json`, so the next run over the same incumbent reuses them.
 
 The scan fails loudly rather than estimating anything it cannot compute
-exactly: an unsupported aggregate squash (`HYPOT`, `HYPOTv2`, `MEAN`), a
+exactly: an unsupported aggregate squash (`HYPOT`, `HYPOTv2`, or any future aggregate
+it does not model), a
 recurrent creature, or a scorer cost other than `MSE`/`RMSE` ends the run with
 a clear error. `--scan=false` runs the screen-only control. There is no
 gradient anywhere in this path: `neat_core::derivative::apply_derivative`'s
@@ -1623,7 +1624,7 @@ flowchart LR
     C --> A["applied"]
     K --> E1["visit rescan ETA<br/>population / visits per hour"]
     V --> E1
-    S --> E2["scored rescan ETA<br/>proposable / screened per hour"]
+    S --> E2["scored rescan ETA<br/>proposable / screened per hour, or the scan's own estimated per hour"]
 ```
 
 ### The GRQ commit-description contract
@@ -1734,7 +1735,10 @@ eta:       visit rescan ~0.2h · scored rescan ~0.8h · 5013 neurons + 2000 edge
   `visits:` line above it is — and each names every stage separately, so
   `visited`, `proposed`, `screened` and `scored` can never be read as the same
   figure. `rate:` is the compact GRQ line: the per-kind screened-per-hour
-  figures and the full rescan ETA — the same figure `eta:` names `scored
+  figures and the full rescan ETA — or, when a feasibility scan computed on
+  the run, the scan's own estimated-per-hour figures over the time those scans
+  took, beneath a `scan:` line that names the counts it estimated (a scan
+  served wholly from the cache leaves the screen's lines in place) — the same figure `eta:` names `scored
   rescan`, carried alone so a reader of the subject line has it. `eta:` carries
   both rescan estimates beside the eligible population they are over, renders
   `unknown` — never a zero — for an estimate nothing was measured for, and
@@ -2242,6 +2246,8 @@ Common options:
 | `--learnings-replay` | `0` | Max known-win UUIDs to replay before the random sweep; `0` = all still present on the incumbent. |
 | `--max-consecutive-scorer-failures` | `3` | Abort after this many consecutive scorer failures. |
 | `--min-improvement` | `1e-6` | Strict authoritative improvement required locally. A [ranked edge](#ranked-edges) needs only a strictly higher full-corpus score. |
+| `--scan` | `on` | Run the exact full-corpus [feasibility scan](#exact-feasibility-scan) ahead of the sampled screen. A bare `--scan` turns it on; `--scan=false` runs the screen-only control (the `=` form is required). |
+| `--scan-block-records` | `8192` | Records held in one scan activation-cache block. Sizes the scan's working set at `records × neurons × 4` bytes per block. |
 | `--seed` | corpus-derived | Sweep seed. When absent it is `exploration_seed(corpus identity)` — the first 8 bytes of a domain-separated SHA-256 of the training corpus identity — so every run over the same corpus walks the same order on any host and a new corpus scrambles it. An explicit value overrides it; the seed is printed and journalled, so passing a recorded seed back replays the order. |
 | `--unchecked-first` | on with `--learnings-dir`, off without | Screen never-checked neurons first, then recycle the stalest; see [Unchecked-first selection](#unchecked-first-selection). Set `--unchecked-first=false` to skip the coverage blocks; the seeded walk still alternates with the age order, so a short budget reaches past a long ranked prefix. |
 | `--old-corpus-first` | on with `--learnings-dir`, off without | Read what older corpus epochs learnt: check the hidden neurons they once removed before the rest, and replay their confirmed winners early as hypotheses; see [Old-corpus priority](#old-corpus-priority). Evidence only — every one is re-scored against the current corpus, and no historical record can suppress or accept a cut. Set `--old-corpus-first=false` to disable. |

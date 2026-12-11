@@ -30,17 +30,20 @@
 //!    span order and apply the real [`neat_core::squash::apply_squash`]; an
 //!    `IF` recomputes its condition and branch sums and re-selects the branch
 //!    (`condition_sum > 0.0`, exactly as the forward pass does); `MINIMUM` /
-//!    `MAXIMUM` recompute over their inputs. The cone stops as soon as a
-//!    change is exactly `0.0`.
+//!    `MAXIMUM` / `MEAN` recompute over their inputs. Each changed neuron is
+//!    recomputed once, in index order, so a neuron fed by two changed
+//!    predecessors is never counted twice. The cone stops as soon as a change
+//!    is exactly `0.0`.
 //! 5. **Score it.** The per-record error change accumulates in f64 and the
 //!    predicted Δscore combines it with the cut's complexity change under
 //!    [`neat_core::score`], using the growth cost inferred from the run's own
 //!    authoritative baseline — the formula is never copied.
 //!
-//! Unsupported structure — a squash other than the ordinary ones or
-//! `MINIMUM` / `MAXIMUM` / `IF`, a recurrent (non-forward-only) creature, a
-//! cost function other than `MSE` / `RMSE` — fails the scan with a clear
-//! error rather than substituting an estimate.
+//! Unsupported structure — a squash the propagator does not implement (the
+//! deprecated `HYPOT` / `HYPOTv2` and any other aggregate; `IF`, `MINIMUM`,
+//! `MAXIMUM` and `MEAN` are implemented), a recurrent (non-forward-only)
+//! creature, a cost function other than `MSE` / `RMSE` — fails the scan with a
+//! clear error rather than substituting an estimate.
 
 use std::cmp::Reverse;
 use std::collections::{BinaryHeap, HashMap, HashSet};
@@ -48,10 +51,15 @@ use std::path::Path;
 
 use neat_core::loss::mse_record;
 use neat_core::range::apply_limit_range;
-use neat_core::score::{complexity_penalty, compute_score_components};
+use neat_core::score::{
+    ScoreComponents, complexity_penalty, compute_score_components, magnitude_penalty,
+};
 use neat_core::squash::{SquashType, apply_squash};
 use neat_core::synapse_type::SynapseType;
-use neat_core::{CreatureExport, TrainingDataConfig, compile_creature, parse_squash_name};
+use neat_core::{
+    CreatureExport, NeuronExport, SynapseExport, TrainingDataConfig, compile_creature,
+    parse_squash_name,
+};
 use rayon::prelude::*;
 use serde::{Deserialize, Serialize};
 
@@ -69,8 +77,10 @@ use crate::sweep::{edge_visits, is_bare_deletion_key, is_identity, parse_synapse
 /// 4 bytes is about 350 MB; halve it on a small host.
 pub const DEFAULT_SCAN_BLOCK_RECORDS: usize = 8_192;
 
-/// Scan-cache format version, bumped when the prediction schema changes.
-pub const SCAN_FORMAT_VERSION: u32 = 1;
+/// Scan-cache format version, bumped when the prediction schema or the
+/// propagator's arithmetic changes. Version 2: the exact propagator and the
+/// core complexity model change every prediction, so v1 caches are never read.
+pub const SCAN_FORMAT_VERSION: u32 = 2;
 
 /// The screen-cache kind every scanned visit files (Issue #321).
 ///
@@ -88,7 +98,7 @@ pub const CALIBRATION_WARN_GAP: f64 = 1e-7;
 #[derive(Debug, Clone, PartialEq)]
 pub enum ScanError {
     /// The creature carries a squash the propagator does not implement
-    /// exactly (`HYPOT`, `HYPOTv2`, `MEAN`).
+    /// exactly (`HYPOT`, `HYPOTv2`, or another aggregate core adds later).
     UnsupportedSquash {
         /// The neuron carrying the unsupported squash.
         uuid: String,
@@ -228,6 +238,15 @@ pub struct ScanOutcome {
     pub scored_baseline_error: f64,
     /// Growth cost inferred from the authoritative baseline.
     pub growth_cost: f64,
+    /// The scorer's cost name the predictions were computed under (`None`
+    /// reads as MSE). Predicted Δerror depends on it, so a cache must match it.
+    #[serde(default)]
+    pub cost_name: Option<String>,
+    /// The authoritative baseline complexity penalty the growth cost was
+    /// inferred from. Every predicted Δscore depends on it, so a cache must
+    /// match it bit for bit.
+    #[serde(default)]
+    pub baseline_complexity_penalty: f64,
     /// Predictions, best (highest predicted Δscore) first.
     pub predictions: Vec<Prediction>,
     /// Visits the scan could not model; they stay on the sweep path.
@@ -350,12 +369,16 @@ pub fn cache_path(
     ))
 }
 
-/// Load a scan cache file only when every key matches.
+/// Load a scan cache file only when every key matches: the format version, the
+/// creature checksum, the corpus, the stats sample, the scorer's cost name and
+/// the baseline complexity penalty every prediction was computed under.
 pub fn load_cached_scan(
     path: &Path,
     checksum: &str,
     corpus_identity: &str,
     stats_tag: &str,
+    cost_name: Option<&str>,
+    baseline_complexity_penalty: f64,
 ) -> Result<Option<ScanOutcome>, String> {
     if !path.is_file() {
         return Ok(None);
@@ -367,6 +390,8 @@ pub fn load_cached_scan(
         || outcome.incumbent_checksum != checksum
         || outcome.corpus_identity != corpus_identity
         || outcome.stats_tag != stats_tag
+        || outcome.cost_name.as_deref() != cost_name
+        || outcome.baseline_complexity_penalty.to_bits() != baseline_complexity_penalty.to_bits()
     {
         return Ok(None);
     }
@@ -394,6 +419,9 @@ struct EdgeRow {
     to: u32,
     /// f32 weight the forward pass multiplies with.
     weight: f32,
+    /// The creature's exact f64 weight: bias folds and magnitude penalties read
+    /// this, as core does, never the rounded f32.
+    weight64: f64,
     /// Role at the target.
     synapse_type: SynapseType,
 }
@@ -502,6 +530,25 @@ impl CompiledView {
             }
         }
 
+        // The compiler lays each target's rows out in creature order, targets in
+        // declaration order. Pair every compiled row with its creature synapse so
+        // folds and penalties read the exact f64 weight; the f32 row the forward
+        // pass multiplies with is checked against it, and a mismatch refuses the
+        // scan rather than guessing which weight a row carries.
+        let mut by_target: HashMap<&str, Vec<&SynapseExport>> = HashMap::new();
+        for synapse in &creature.synapses {
+            by_target
+                .entry(synapse.to_uuid.as_str())
+                .or_default()
+                .push(synapse);
+        }
+        let mut creature_rows: Vec<&SynapseExport> = Vec::with_capacity(synapses.len());
+        for neuron in &creature.neurons {
+            if let Some(rows) = by_target.get(neuron.uuid.as_str()) {
+                creature_rows.extend(rows.iter().copied());
+            }
+        }
+
         let mut edges = Vec::with_capacity(synapses.len());
         let mut outgoing: Vec<Vec<u32>> = vec![Vec::new(); num_neurons];
         let mut pair_row: HashMap<(String, String), u32> = HashMap::new();
@@ -509,12 +556,21 @@ impl CompiledView {
             let from = row.from_index as u32;
             let to = row_target[k] as u32;
             let key = (uuid[from as usize].clone(), uuid[to as usize].clone());
-            let weight = row.weight;
+            let Some(source) = creature_rows.get(k).copied().filter(|s| {
+                s.weight as f32 == row.weight
+                    && s.from_uuid == uuid[from as usize]
+                    && s.to_uuid == uuid[to as usize]
+            }) else {
+                return Err(ScanError::Compile(format!(
+                    "compiled synapse row {k} does not follow the creature's synapse order"
+                )));
+            };
             let synapse_type = SynapseType::from(row.synapse_type);
             edges.push(EdgeRow {
                 from,
                 to,
-                weight,
+                weight: row.weight,
+                weight64: source.weight,
                 synapse_type,
             });
             outgoing[from as usize].push(k as u32);
@@ -586,9 +642,12 @@ impl CompiledView {
         if !squash.is_aggregate() {
             return true;
         }
-        // MINIMUM/MAXIMUM left with nothing read their bias alone, so the fold
-        // stands in exactly. HYPOT*/MEAN never reach here: the view refuses
-        // them.
+        // MINIMUM / MAXIMUM / MEAN left with nothing read their bias alone (an
+        // empty aggregate yields the bias), so the fold stands in exactly. With
+        // an inward edge still present a fold is not exact: the aggregate would
+        // read the folded bias beside the surviving terms, and MEAN's divisor
+        // would change too, so the term is dropped instead. HYPOT* never reach
+        // here: the view refuses them.
         let incoming = self.incoming_rows(j);
         incoming.len() == removed_rows.len() && incoming.iter().all(|k| removed_rows.contains(k))
     }
@@ -621,10 +680,9 @@ struct CutModel {
     visit: &'static str,
     /// How the transform was modelled.
     model: ScanModel,
-    /// Direct structural Δ in growth units (negative = removes structure).
-    growth_units_delta: f64,
-    /// Direct squash-penalty Δ (negative when an IF flattens).
-    squash_penalty_delta: f64,
+    /// The creature's score components after the cut's direct structural
+    /// change, so `complexity_penalty` gives the cut's exact complexity.
+    after: ScoreComponents,
     /// Per-target perturbations.
     targets: Vec<(u32, TargetMod)>,
     /// An exact transform: no propagation needed, Δerror is exactly `0.0`.
@@ -636,12 +694,16 @@ struct Propagator<'a> {
     view: &'a CompiledView,
     cache: &'a [f32],
     num_neurons: usize,
-    num_outputs: usize,
     row: usize,
-    /// Changed neurons and their new activations, in this record's cone.
+    /// Changed neurons and their new activations, in this record's cone. Each
+    /// neuron is recomputed at most once per record, so at most one entry.
     overrides: Vec<(u32, f32)>,
-    /// Changed neurons not yet recomputed, smallest index first.
+    /// Neurons to recompute, smallest index first (a min-heap).
     queue: BinaryHeap<Reverse<u32>>,
+    /// The record's outputs before the cut, through the scorer's reduction.
+    old_out: Vec<f32>,
+    /// The record's outputs after the cut.
+    new_out: Vec<f32>,
 }
 
 impl<'a> Propagator<'a> {
@@ -650,10 +712,11 @@ impl<'a> Propagator<'a> {
             view,
             cache,
             num_neurons,
-            num_outputs: view.num_outputs,
             row: 0,
             overrides: Vec::with_capacity(16),
             queue: BinaryHeap::new(),
+            old_out: Vec::with_capacity(view.num_outputs),
+            new_out: Vec::with_capacity(view.num_outputs),
         }
     }
 
@@ -770,51 +833,68 @@ impl<'a> Propagator<'a> {
         }
     }
 
-    /// Run one cut over the current record; returns the per-record Δerror
-    /// (already divided by the output count) and whether an output moved.
+    /// Run one cut over the current record; returns the per-record Δerror and
+    /// whether an output moved.
+    ///
+    /// Every cut target is seeded into the min-heap and recomputed only when it
+    /// is popped, with its own [`TargetMod`] (or the default one when the cut
+    /// does not touch it). Every edge runs from a smaller index to a larger one,
+    /// so when a neuron pops, each changed predecessor is already final, and
+    /// every neuron pushed later has a larger index than the one being popped.
+    /// A neuron is therefore recomputed once, and a repeat heap entry is
+    /// skipped.
+    ///
+    /// The Δerror is the change in the record's `mse_record`, the same reduction
+    /// the baseline sums, over the old and the new output vectors.
     fn propagate_record(&mut self, cut: &CutModel, targets: &[f32]) -> (f64, bool) {
         self.overrides.clear();
         self.queue.clear();
-        for (j, m) in &cut.targets {
-            let new_act = self.recompute(*j, m);
-            if new_act != self.cached(*j) {
-                self.overrides.push((*j, new_act));
-                self.queue.push(Reverse(*j));
-            }
+        for (j, _) in &cut.targets {
+            self.queue.push(Reverse(*j));
         }
-        let mut delta_error = 0.0f64;
+        let default_mod = TargetMod::default();
         let mut touched = false;
-        let out_start = (self.num_neurons - self.num_outputs) as u32;
+        let mut last_popped: Option<u32> = None;
         while let Some(Reverse(j)) = self.queue.pop() {
-            // The newest activation for j (recomputed once per queue entry).
-            let Some(&(_, new_act)) = self.overrides.iter().rev().find(|(idx, _)| *idx == j) else {
-                continue;
-            };
-            let old_act = self.cached(j);
-            if new_act == old_act {
+            if last_popped == Some(j) {
                 continue;
             }
-            // A changed output moves the per-record error.
+            last_popped = Some(j);
+            let m = cut
+                .targets
+                .iter()
+                .find(|(t, _)| *t == j)
+                .map_or(&default_mod, |(_, m)| m);
+            let new_act = self.recompute(j, m);
+            if new_act == self.cached(j) {
+                continue;
+            }
+            self.overrides.push((j, new_act));
             if self.view.is_output[j as usize] {
-                let out = (j - out_start) as usize;
-                let t = targets[out] as f64;
-                let old = old_act as f64;
-                let new = new_act as f64;
-                delta_error +=
-                    ((new - t) * (new - t) - (old - t) * (old - t)) / self.num_outputs as f64;
                 touched = true;
             }
-            // Push the downstream cone.
             for &edge in &self.view.outgoing[j as usize] {
-                let to = self.view.edges[edge as usize].to;
-                let new_down = self.recompute(to, &TargetMod::default());
-                if new_down != self.cached(to) {
-                    self.overrides.push((to, new_down));
-                    self.queue.push(Reverse(to));
-                }
+                self.queue.push(Reverse(self.view.edges[edge as usize].to));
             }
         }
-        (delta_error, touched)
+        if !touched {
+            return (0.0, false);
+        }
+        let out_start = self.num_neurons - self.view.num_outputs;
+        self.old_out.clear();
+        self.new_out.clear();
+        for idx in out_start..self.num_neurons {
+            let old = self.cached(idx as u32);
+            let new = self
+                .overrides
+                .iter()
+                .find(|(j, _)| *j as usize == idx)
+                .map_or(old, |(_, act)| *act);
+            self.old_out.push(old);
+            self.new_out.push(new);
+        }
+        let delta = mse_record(targets, &self.new_out) - mse_record(targets, &self.old_out);
+        (delta, true)
     }
 }
 
@@ -835,20 +915,129 @@ fn fold_value(
         .filter(|m| m.is_finite())
 }
 
+/// The magnitude penalty core charges one weight or bias. Only a NaN is refused,
+/// and the incumbent's own finiteness checks and the finite folds rule that out.
+fn penalty_of(value: f64) -> f64 {
+    magnitude_penalty(value).unwrap_or(0.0)
+}
+
+/// The squash complexity penalty core charges a neuron declaring `squash`.
+///
+/// Core keeps its per-squash table private, so the figure is read from core's
+/// own [`compute_score_components`] over a one-neuron probe; Ockham holds no
+/// copy of the table.
+fn core_squash_penalty(squash: Option<&str>) -> f64 {
+    let probe = CreatureExport {
+        input: 1,
+        output: 1,
+        neurons: vec![NeuronExport {
+            id: None,
+            neuron_type: "hidden".into(),
+            uuid: "probe".into(),
+            bias: 0.0,
+            squash: squash.map(str::to_string),
+        }],
+        synapses: Vec::new(),
+        semantic_version: None,
+        forward_only: true,
+        memetic: None,
+    };
+    compute_score_components(&probe).map_or(0.0, |c| c.squash_complexity_penalty)
+}
+
+/// One cut's exact direct structural change, in the terms core's complexity
+/// formula reads (Issue #321). Core's cleanup cascade (dangling neurons it then
+/// removes) is not included.
+#[derive(Debug, Clone, Copy, Default)]
+struct StructureDelta {
+    /// Change in the hidden-and-constant neuron count.
+    hidden_neurons: i64,
+    /// Change in the synapse count.
+    synapses: i64,
+    /// Change in the squash complexity penalty sum.
+    squash_penalty: f64,
+    /// Change in the number of weights and biases the mean is taken over.
+    values: i64,
+    /// Change in the sum of magnitude penalties over every weight and bias.
+    value_penalty_sum: f64,
+}
+
+impl StructureDelta {
+    /// One synapse of weight `w` removed.
+    fn drop_synapse(&mut self, w: f64) {
+        self.synapses -= 1;
+        self.values -= 1;
+        self.value_penalty_sum -= penalty_of(w);
+    }
+
+    /// A bias moved from `old` to `new`: a bias fold, or a constant's value.
+    fn move_bias(&mut self, old: f64, new: f64) {
+        self.value_penalty_sum += penalty_of(new) - penalty_of(old);
+    }
+
+    /// A hidden neuron removed with its bias and squash.
+    fn drop_neuron(&mut self, bias: f64, squash: Option<&str>) {
+        self.hidden_neurons -= 1;
+        self.values -= 1;
+        self.value_penalty_sum -= penalty_of(bias);
+        self.squash_penalty -= core_squash_penalty(squash);
+    }
+}
+
+/// The score components after one cut: the incumbent's, moved by `delta`.
+///
+/// `base_values` is the incumbent's weight-and-bias count and `base_value_sum`
+/// the sum of its magnitude penalties, both read straight off the creature.
+/// `max_weight_bias` and `avg_weight_bias` are carried over unchanged: core's
+/// complexity formula does not read them.
+fn after_cut(
+    base: &ScoreComponents,
+    base_values: usize,
+    base_value_sum: f64,
+    delta: &StructureDelta,
+) -> ScoreComponents {
+    // A cut only removes what the creature holds, so no count goes negative.
+    let values = base_values as i64 + delta.values;
+    // Every penalty is non-negative, so a negative sum is only rounding noise
+    // from cancelling the removed terms.
+    let value_sum = (base_value_sum + delta.value_penalty_sum).max(0.0);
+    ScoreComponents {
+        hidden_neuron_count: (base.hidden_neuron_count as i64 + delta.hidden_neurons) as usize,
+        synapse_count: (base.synapse_count as i64 + delta.synapses) as usize,
+        max_weight_bias: base.max_weight_bias,
+        avg_weight_bias: base.avg_weight_bias,
+        squash_complexity_penalty: base.squash_complexity_penalty + delta.squash_penalty,
+        mean_value_penalty: if values > 0 {
+            value_sum / values as f64
+        } else {
+            0.0
+        },
+    }
+}
+
 /// Build every cut model for the incumbent (Issue #321).
 ///
 /// The dispatch mirrors [`crate::sweep::propose`]'s ladder — identity
 /// collapse, then merge, then the core prune with constant substitution as the
 /// preferred shape when the prune leaves a target uncompensated — so the model
-/// predicts the transform the sweep will actually propose.
+/// predicts the transform the sweep will actually propose. `base` is the
+/// incumbent's score components, which every cut's post-cut components move.
 fn build_cuts(
     creature: &CreatureExport,
     view: &CompiledView,
     stats: &ActivationStats,
     merges: &MergeIndex,
+    base: &ScoreComponents,
 ) -> (Vec<CutModel>, Vec<String>) {
     let mut cuts = Vec::new();
     let mut unmodeled = Vec::new();
+    let base_values = creature.synapses.len() + creature.neurons.len();
+    let base_value_sum: f64 = creature
+        .synapses
+        .iter()
+        .map(|s| penalty_of(s.weight))
+        .chain(creature.neurons.iter().map(|n| penalty_of(n.bias)))
+        .sum();
 
     // --- Synapse visits: the edge ladder, one key per ordered pair. ---
     for key in edge_visits(creature) {
@@ -874,30 +1063,33 @@ fn build_cuts(
             if view.target_foldable(j, &[row])
                 && let Some(mean) = fold_value(creature, view, stats, edge.from)
             {
-                m.bias_delta = edge.weight as f64 * mean;
+                m.bias_delta = edge.weight64 * mean;
                 if view.is_fixed(edge.from) {
                     model = ScanModel::FoldableConstant;
                 }
             }
         }
-        // An IF whose last condition edge went flattens to the always-taken
-        // branch; the direct proxy charges the squash penalty for it.
-        let squash_delta = if edge.synapse_type == SynapseType::Condition {
+        let mut delta = StructureDelta::default();
+        delta.drop_synapse(edge.weight64);
+        // An IF whose last condition edge went flattens: core's static-IF
+        // rewrite leaves a point-wise squash, which carries no penalty.
+        if edge.synapse_type == SynapseType::Condition {
             let incoming = view.incoming_rows(j);
             let other_condition = incoming
                 .iter()
                 .filter(|k| **k != row)
                 .any(|k| view.edges[*k as usize].synapse_type == SynapseType::Condition);
-            if other_condition { 0.0 } else { -3.0 }
-        } else {
-            0.0
-        };
+            if !other_condition {
+                delta.squash_penalty -= core_squash_penalty(Some("IF"));
+            }
+        }
+        let bias = view.bias_f64[j as usize];
+        delta.move_bias(bias, bias + m.bias_delta);
         cuts.push(CutModel {
             uuid: key,
             visit: "synapse",
             model,
-            growth_units_delta: -0.1,
-            squash_penalty_delta: squash_delta,
+            after: after_cut(base, base_values, base_value_sum, &delta),
             targets: vec![(j, m)],
             inert: false,
         });
@@ -914,15 +1106,19 @@ fn build_cuts(
         if is_identity(creature, uuid)
             && let Ok(collapse) = collapse_identity(creature, uuid, CollapseOptions::default())
         {
-            cuts.push(CutModel {
-                uuid: uuid.clone(),
-                visit: "neuron",
-                model: ScanModel::IdentityCollapse,
-                growth_units_delta: collapse.after.growth_units - collapse.before.growth_units,
-                squash_penalty_delta: 0.0,
-                targets: Vec::new(),
-                inert: true,
-            });
+            // The collapsed candidate is already built, so its components are
+            // core's own: no structural delta to derive.
+            match compute_score_components(&collapse.creature) {
+                Ok(after) => cuts.push(CutModel {
+                    uuid: uuid.clone(),
+                    visit: "neuron",
+                    model: ScanModel::IdentityCollapse,
+                    after,
+                    targets: Vec::new(),
+                    inert: true,
+                }),
+                Err(_) => unmodeled.push(uuid.clone()),
+            }
             continue;
         }
         // Rung 2: a correlated merge — the scan does not model the merge
@@ -963,22 +1159,21 @@ fn build_cuts(
             .all(|(j, rows)| view.target_foldable(*j, rows));
         let substitute = !fully_compensated && mean.is_some();
 
-        let mut squash_delta = 0.0;
+        let mut delta = StructureDelta::default();
         let mut targets = Vec::with_capacity(by_target.len());
         for (j, rows) in by_target {
             if substitute {
                 // The substitution keeps every edge; the source now emits its
-                // mean, so each row's contribution is the constant `(w·μ)`.
+                // mean, so each row's contribution is that constant through the
+                // row's own weight, in the forward pass's f32 arithmetic.
                 let constant = mean.expect("substitute implies a mean");
+                let constant_act = apply_limit_range(SquashType::Identity, constant as f32);
                 targets.push((
                     j,
                     TargetMod {
                         replaced: rows
                             .iter()
-                            .map(|k| {
-                                let w = view.edges[*k as usize].weight;
-                                (*k, (w as f64 * constant) as f32)
-                            })
+                            .map(|k| (*k, constant_act * view.edges[*k as usize].weight))
                             .collect(),
                         ..TargetMod::default()
                     },
@@ -993,27 +1188,44 @@ fn build_cuts(
                 {
                     m.bias_delta = rows
                         .iter()
-                        .map(|k| view.edges[*k as usize].weight as f64 * mean)
+                        .map(|k| view.edges[*k as usize].weight64 * mean)
                         .sum();
+                }
+                let bias = view.bias_f64[j as usize];
+                delta.move_bias(bias, bias + m.bias_delta);
+                // An IF whose last condition edge went flattens. A substitution
+                // keeps every edge, so it never flattens a target.
+                let incoming = view.incoming_rows(j);
+                let remaining_condition = incoming
+                    .iter()
+                    .filter(|k| !rows.contains(k))
+                    .any(|k| view.edges[*k as usize].synapse_type == SynapseType::Condition);
+                let had_condition = rows
+                    .iter()
+                    .any(|k| view.edges[*k as usize].synapse_type == SynapseType::Condition);
+                if had_condition && !remaining_condition {
+                    delta.squash_penalty -= core_squash_penalty(Some("IF"));
                 }
                 targets.push((j, m));
             }
-            // An IF whose last condition edge went flattens.
-            let incoming = view.incoming_rows(j);
-            let remaining_condition = incoming
-                .iter()
-                .filter(|k| !rows.contains(k))
-                .any(|k| view.edges[*k as usize].synapse_type == SynapseType::Condition);
-            let had_condition = rows
-                .iter()
-                .any(|k| view.edges[*k as usize].synapse_type == SynapseType::Condition);
-            if had_condition && !remaining_condition {
-                squash_delta -= 3.0;
+        }
+        if substitute {
+            // The source becomes a constant: its squash goes, its bias becomes
+            // the mean, and every edge into it is dropped (core's
+            // `substitute_constant_target`).
+            let constant = mean.expect("substitute implies a mean");
+            delta.squash_penalty -= core_squash_penalty(neuron.squash.as_deref());
+            delta.move_bias(neuron.bias, constant);
+            for k in view.incoming_rows(n_idx) {
+                delta.drop_synapse(view.edges[k as usize].weight64);
+            }
+        } else {
+            // Removing the neuron drops the neuron and every incident edge.
+            delta.drop_neuron(neuron.bias, neuron.squash.as_deref());
+            for &k in outgoing.iter().chain(view.incoming_rows(n_idx).iter()) {
+                delta.drop_synapse(view.edges[k as usize].weight64);
             }
         }
-        // Removing the neuron drops the neuron and every incident edge.
-        let growth_delta =
-            -1.0 - (outgoing.len() as f64 + view.incoming_rows(n_idx).len() as f64) / 10.0;
         cuts.push(CutModel {
             uuid: uuid.clone(),
             visit: "neuron",
@@ -1022,8 +1234,7 @@ fn build_cuts(
             } else {
                 ScanModel::Prune
             },
-            growth_units_delta: growth_delta,
-            squash_penalty_delta: squash_delta,
+            after: after_cut(base, base_values, base_value_sum, &delta),
             targets,
             inert: false,
         });
@@ -1218,7 +1429,10 @@ pub fn scan_feasibility(
     }
 
     let view = CompiledView::build(incumbent)?;
-    let (cuts, unmodeled) = build_cuts(incumbent, &view, stats, merges);
+    let (cuts, unmodeled) = build_cuts(incumbent, &view, stats, merges, &components);
+    // The incumbent's complexity under the inferred growth cost; every cut's
+    // Δcomplexity is the post-cut complexity less this.
+    let before_complexity = complexity_penalty(&components, growth_cost);
     if cuts.is_empty() {
         return Err(ScanError::Corpus(
             "the creature carries no scan-eligible visits".into(),
@@ -1252,16 +1466,20 @@ pub fn scan_feasibility(
             }
             _ => delta_mse_sum / n,
         };
-        let cp_proxy_delta =
-            growth_cost * (cut.growth_units_delta + cut.squash_penalty_delta / 100.0);
-        let delta_score = -delta_error - cp_proxy_delta;
+        let delta_complexity = complexity_penalty(&cut.after, growth_cost) - before_complexity;
+        let delta_score = -delta_error - delta_complexity;
+        // Hidden neurons plus a tenth of each synapse, as the scorer's growth
+        // units count them.
+        let growth_units_delta = (cut.after.hidden_neuron_count as f64
+            - components.hidden_neuron_count as f64)
+            + (cut.after.synapse_count as f64 - components.synapse_count as f64) / 10.0;
         predictions.push(Prediction {
             uuid: cut.uuid.clone(),
             visit: cut.visit.to_string(),
             model: cut.model,
             delta_error,
             delta_score,
-            growth_units_delta: cut.growth_units_delta,
+            growth_units_delta,
             records_touched: touched,
         });
     }
@@ -1315,6 +1533,8 @@ pub fn scan_feasibility(
         baseline_error: baseline_mse,
         scored_baseline_error: baseline_error,
         growth_cost,
+        cost_name: cost_name.map(str::to_string),
+        baseline_complexity_penalty,
         predictions,
         unmodeled,
         back_test,
@@ -1341,6 +1561,21 @@ mod tests {
             record_count: rows.len() as u64,
             file_count: 1,
             input_count: 1,
+            output_count: 1,
+        }
+    }
+
+    fn two_input_corpus(dir: &Path, rows: &[(f32, f32, f32)]) -> CorpusInfo {
+        let records: Vec<(Vec<f32>, Vec<f32>)> = rows
+            .iter()
+            .map(|(a, b, y)| (vec![*a, *b], vec![*y]))
+            .collect();
+        write_bin_file(&dir.join("0.bin"), &records).unwrap();
+        CorpusInfo {
+            identity: "tiny-two".into(),
+            record_count: rows.len() as u64,
+            file_count: 1,
+            input_count: 2,
             output_count: 1,
         }
     }
@@ -1682,6 +1917,169 @@ mod tests {
     }
 
     #[test]
+    fn a_neuron_ablation_with_a_moved_target_downstream_matches_the_applied_candidate() {
+        let tmp = tempfile::tempdir().unwrap();
+        // N feeds A and B, A feeds B, and B feeds the output. Ablating N moves
+        // A and B; B's own N term and fold must survive A's change.
+        let creature = creature(
+            1,
+            1,
+            vec![
+                neuron("hidden", "n", 0.3, Some("TANH")),
+                neuron("hidden", "a", -0.2, Some("TANH")),
+                neuron("hidden", "b", 0.1, Some("TANH")),
+                neuron("output", "output-0", 0.0, Some("IDENTITY")),
+            ],
+            vec![
+                synapse("input-0", "n", 1.5),
+                synapse("input-0", "a", -0.8),
+                synapse("n", "a", 0.7),
+                synapse("n", "b", 1.2),
+                synapse("a", "b", 0.9),
+                synapse("b", "output-0", 1.1),
+            ],
+        );
+        let corpus = tiny_corpus(
+            tmp.path(),
+            &[(-1.0, 0.3), (0.5, -0.4), (2.0, 1.1), (-0.25, 0.0)],
+        );
+        let stats = measure(&creature, tmp.path(), &corpus);
+        let baseline = mean_error(&creature, tmp.path(), &corpus);
+        let outcome = run_scan(&creature, tmp.path(), &corpus, &stats);
+        let pred = outcome.prediction("n").expect("scanned");
+        let proposed = crate::sweep::propose(
+            &creature,
+            &stats,
+            crate::signature::MergeIndex::empty(),
+            "n",
+        )
+        .expect("the razor proposes the ablation");
+        assert_eq!(proposed.kind, crate::sweep::CandidateKind::Ablation);
+        let actual_delta = mean_error(&proposed.creature, tmp.path(), &corpus) - baseline;
+        assert!(
+            (pred.delta_error - actual_delta).abs() < 1e-9,
+            "predicted {} vs applied {actual_delta}",
+            pred.delta_error
+        );
+    }
+
+    #[test]
+    fn a_minimum_output_fed_by_two_moved_inputs_counts_each_record_once() {
+        let tmp = tempfile::tempdir().unwrap();
+        // N feeds A and B, and both feed a MINIMUM output (fan-in 2). Ablating
+        // N moves both of the output's inputs on the same record.
+        let creature = creature(
+            1,
+            1,
+            vec![
+                neuron("hidden", "n", 0.3, Some("TANH")),
+                neuron("hidden", "a", -0.2, Some("TANH")),
+                neuron("hidden", "b", 0.4, Some("TANH")),
+                neuron("output", "output-0", 0.0, Some("MINIMUM")),
+            ],
+            vec![
+                synapse("input-0", "n", 1.5),
+                synapse("input-0", "a", -0.8),
+                synapse("input-0", "b", 0.6),
+                synapse("n", "a", 0.7),
+                synapse("n", "b", -1.2),
+                synapse("a", "output-0", 1.0),
+                synapse("b", "output-0", 1.0),
+            ],
+        );
+        let corpus = tiny_corpus(
+            tmp.path(),
+            &[(-1.0, 0.3), (0.5, -0.4), (2.0, 1.1), (-0.25, 0.0)],
+        );
+        let stats = measure(&creature, tmp.path(), &corpus);
+        let baseline = mean_error(&creature, tmp.path(), &corpus);
+        let outcome = run_scan(&creature, tmp.path(), &corpus, &stats);
+        let pred = outcome.prediction("n").expect("scanned");
+        let proposed = crate::sweep::propose(
+            &creature,
+            &stats,
+            crate::signature::MergeIndex::empty(),
+            "n",
+        )
+        .expect("the razor proposes the ablation");
+        assert_eq!(proposed.kind, crate::sweep::CandidateKind::Ablation);
+        let actual_delta = mean_error(&proposed.creature, tmp.path(), &corpus) - baseline;
+        assert!(
+            (pred.delta_error - actual_delta).abs() < 1e-9,
+            "predicted {} vs applied {actual_delta}",
+            pred.delta_error
+        );
+    }
+
+    #[test]
+    fn a_synapse_cut_predicts_the_core_complexity_change() {
+        let tmp = tempfile::tempdir().unwrap();
+        // The cut folds w·μ into h's bias; input-1 keeps h alive, so nothing
+        // cascades and the applied candidate is the direct structural change.
+        let creature = creature(
+            2,
+            1,
+            vec![
+                neuron("hidden", "h", 0.5, Some("TANH")),
+                neuron("output", "output-0", 0.0, Some("IDENTITY")),
+            ],
+            vec![
+                synapse("input-0", "h", 2.0),
+                synapse("input-1", "h", 0.5),
+                synapse("h", "output-0", 1.0),
+            ],
+        );
+        let corpus = two_input_corpus(
+            tmp.path(),
+            &[(1.0, 0.5, 0.2), (3.0, -0.5, 0.9), (2.0, 0.0, 0.4)],
+        );
+        let stats = measure(&creature, tmp.path(), &corpus);
+        // A growth cost of 0.01 makes the complexity change large enough to
+        // compare at 1e-12.
+        let growth = 0.01;
+        let before = compute_score_components(&creature).unwrap();
+        let baseline_penalty = complexity_penalty(&before, growth);
+        let outcome = scan_feasibility(
+            &ManualClock::new(),
+            &creature,
+            "test-checksum",
+            &stats,
+            MergeIndex::empty(),
+            tmp.path(),
+            &corpus,
+            0.1,
+            baseline_penalty,
+            Some("MSE"),
+            8,
+            &[],
+            &CancelToken::new(),
+        )
+        .unwrap();
+        let key = synapse_key("input-0", "h");
+        let pred = outcome.prediction(&key).expect("scanned");
+        let proposed = crate::sweep::propose(
+            &creature,
+            &stats,
+            crate::signature::MergeIndex::empty(),
+            &key,
+        )
+        .expect("the razor proposes the prune");
+        let after = compute_score_components(&proposed.creature).unwrap();
+        assert_ne!(
+            proposed.creature.neurons[0].bias, creature.neurons[0].bias,
+            "the cut must fold into h's bias for this test to mean anything"
+        );
+        let core_delta = complexity_penalty(&after, growth) - complexity_penalty(&before, growth);
+        // delta_score = -delta_error - Δcomplexity, so Δcomplexity is recovered
+        // from the prediction without restating the formula.
+        let predicted_delta = -pred.delta_score - pred.delta_error;
+        assert!(
+            (predicted_delta - core_delta).abs() < 1e-12,
+            "predicted Δcomplexity {predicted_delta} vs core {core_delta}"
+        );
+    }
+
+    #[test]
     fn predictions_rank_best_first() {
         let outcome = ScanOutcome {
             format_version: SCAN_FORMAT_VERSION,
@@ -1692,6 +2090,8 @@ mod tests {
             baseline_error: 0.1,
             scored_baseline_error: 0.1,
             growth_cost: 1e-7,
+            cost_name: Some("MSE".into()),
+            baseline_complexity_penalty: 1e-7,
             predictions: vec![
                 Prediction {
                     uuid: "low".into(),
@@ -1750,6 +2150,8 @@ mod tests {
             baseline_error: 0.1,
             scored_baseline_error: 0.1,
             growth_cost: 1e-7,
+            cost_name: Some("RMSE".into()),
+            baseline_complexity_penalty: 0.25,
             predictions: vec![Prediction {
                 uuid: "h".into(),
                 visit: "neuron".into(),
@@ -1765,20 +2167,24 @@ mod tests {
         };
         let path = cache_path(tmp.path(), "c", "corpus", "full");
         store_cached_scan(&path, &outcome).unwrap();
-        let loaded = load_cached_scan(&path, "c", "corpus", "full")
-            .unwrap()
-            .unwrap();
+        let load = |checksum: &str, stats: &str, cost: Option<&str>, bcp: f64| {
+            load_cached_scan(&path, checksum, "corpus", stats, cost, bcp).unwrap()
+        };
+        let loaded = load("c", "full", Some("RMSE"), 0.25).expect("a full match loads");
         assert_eq!(loaded.ms, 0);
         assert_eq!(loaded.predictions, outcome.predictions);
-        assert!(
-            load_cached_scan(&path, "other", "corpus", "full")
-                .unwrap()
-                .is_none()
-        );
-        assert!(
-            load_cached_scan(&path, "c", "corpus", "sampled")
-                .unwrap()
-                .is_none()
-        );
+        assert!(load("other", "full", Some("RMSE"), 0.25).is_none());
+        assert!(load("c", "sampled", Some("RMSE"), 0.25).is_none());
+        // A different scorer cost or baseline complexity penalty changes every
+        // prediction, so the cache is refused rather than reused.
+        assert!(load("c", "full", Some("MSE"), 0.25).is_none());
+        assert!(load("c", "full", None, 0.25).is_none());
+        assert!(load("c", "full", Some("RMSE"), 0.2500001).is_none());
+        // A v1 cache (before the propagator and the complexity model changed)
+        // is never read, whatever its keys say.
+        let mut stale = outcome.clone();
+        stale.format_version = 1;
+        store_cached_scan(&path, &stale).unwrap();
+        assert!(load("c", "full", Some("RMSE"), 0.25).is_none());
     }
 }

@@ -86,8 +86,11 @@ pub enum Event {
     ///
     /// Written once per incumbent the scan covers: predictions for every
     /// eligible visit, what it cost, and how well it back-tested against the
-    /// learnings cache. A scan that could not run writes no event — the run
-    /// falls back to the sampled screen alone and logs why.
+    /// learnings cache. A scan that fails ends the run with its error and
+    /// writes no event. The one scan that is skipped instead is a post-accept
+    /// re-scan that does not fit the remaining budget: that incumbent writes no
+    /// event either, and the run continues on the sampled sweep alone, with a
+    /// warning.
     Scan {
         /// Visits the scan predicted a Δ for.
         predicted: usize,
