@@ -179,6 +179,12 @@ pub struct IdentityCollapse {
     pub bias_updates: Vec<(String, f64, f64)>,
     /// Bypassed / merged synapses.
     pub bypasses: Vec<BypassedSynapse>,
+    /// Exact signed-zero edges the canonical zero finalisation removed after
+    /// the edit (Issue #304): a bypass product `a·b` that cancelled, or
+    /// underflowed, to `±0.0`. Reported so the operation stays truthful when
+    /// edges vanish; never an epsilon — the shared core rule owns the zero.
+    #[serde(default)]
+    pub removed_zero_edges: usize,
     /// Structure before.
     pub before: StructureSnapshot,
     /// Structure after.
@@ -287,6 +293,22 @@ pub fn collapse_identity(
         .collect();
 
     core_cleanup(&mut working).map_err(CollapseSkip::Invalid)?;
+    // The canonical zero finalisation (Issue #304): a bypass product `a·b` can
+    // cancel or underflow to an exact ±0.0 edge that contributes nothing; the
+    // scorer must not be asked to judge redundant structure, so core's
+    // role-aware zero prune (released #893) removes it once per completed
+    // edit. Genuinely required roles and zero terms that count (a MEAN
+    // denominator) survive untouched — that is the shared rule, not a local
+    // one.
+    let zero_prune = neat_core::prune_zero_weight_synapses(&working);
+    let removed_zero_edges = zero_prune.removed_zero_synapses;
+    if removed_zero_edges > 0 {
+        working = zero_prune.creature;
+    }
+    // A pruned edge can strand its source with nothing left to read it; the
+    // cleanup fixed point (the shared #894 recursive compaction) removes that
+    // dead structure rather than leaving an invalid creature behind.
+    core_cleanup(&mut working).map_err(CollapseSkip::Invalid)?;
     sort_synapses_canonically(&mut working);
 
     let after = StructureSnapshot::of(&working);
@@ -305,6 +327,7 @@ pub fn collapse_identity(
         bias: bias_y,
         bias_updates,
         bypasses,
+        removed_zero_edges,
         before,
         after,
         creature: working,
@@ -579,6 +602,124 @@ mod tests {
             err.to_string(),
             "aggregate target `h_mean` (`MEAN`); skipped"
         );
+    }
+
+    /// Issue #304: a bypass product that is exactly ±0.0 — a zero incoming
+    /// weight, a zero outgoing weight, an f64 underflow, or signed zero — must
+    /// not be emitted as a redundant edge. The canonical zero finalisation
+    /// removes it, reports it, and changes no prediction.
+    #[test]
+    fn zero_bypass_products_are_pruned_not_emitted() {
+        // h1 collapses; the bypass lands on h2, which keeps another inbound,
+        // so the zero edge is genuinely redundant and must go.
+        let cases: Vec<(f64, f64)> = vec![
+            (0.0, 2.0),       // zero incoming weight
+            (-0.0, 2.0),      // signed zero incoming weight
+            (1e-200, 1e-200), // f64 underflow of the product
+            (2.0, 0.0),       // zero outgoing weight
+        ];
+        for (w_in, w_out) in cases {
+            let parent = creature(
+                2,
+                1,
+                vec![
+                    neuron("hidden", "h1", 0.5, Some("IDENTITY")),
+                    neuron("hidden", "h2", 0.25, Some("IDENTITY")),
+                    neuron("output", "output-0", 0.0, Some("IDENTITY")),
+                ],
+                vec![
+                    synapse("input-0", "h1", w_in),
+                    synapse("h1", "h2", w_out),
+                    synapse("input-1", "h2", 1.0),
+                    synapse("h2", "output-0", 1.0),
+                ],
+            );
+            let before = outputs_1(&parent, &[0.5, 0.5]);
+            let result = collapse_identity(&parent, "h1", CollapseOptions::default())
+                .expect("the collapse builds");
+            assert_eq!(
+                result.removed_zero_edges, 1,
+                "w_in={w_in} w_out={w_out}: the zero bypass must be reported"
+            );
+            assert!(
+                result.creature.synapses.iter().all(|syn| syn.weight != 0.0),
+                "w_in={w_in} w_out={w_out}: {:?}",
+                result.creature.synapses
+            );
+            let after = outputs_1(&result.creature, &[0.5, 0.5]);
+            for (j, (b, a)) in before.iter().zip(&after).enumerate() {
+                assert!((b - a).abs() < 1e-6, "record {j}: {b} vs {a}");
+            }
+        }
+    }
+
+    /// Issue #304, the keep side of the shared rule: a zero edge that is the
+    /// only inbound of an output is structural — cleanup would have to feed
+    /// it again — so the finalisation must keep it, and the report must say
+    /// nothing was removed.
+    #[test]
+    fn an_outputs_structural_inbound_zero_is_kept() {
+        let parent = one_in_one_out(0.5, 0.0, 2.0);
+        let result = collapse_identity(&parent, "h1", CollapseOptions::default())
+            .expect("the collapse builds");
+        assert_eq!(result.removed_zero_edges, 0);
+        assert_eq!(
+            result
+                .creature
+                .synapses
+                .iter()
+                .filter(|syn| syn.weight == 0.0)
+                .count(),
+            1,
+            "{:?}",
+            result.creature.synapses
+        );
+        // Predictions unchanged either way: the edge reads zero on every record.
+        let before = outputs_1(&parent, &[-1.0, 0.0, 1.0]);
+        let after = outputs_1(&result.creature, &[-1.0, 0.0, 1.0]);
+        for (i, (b, a)) in before.iter().zip(&after).enumerate() {
+            assert!((b - a).abs() < 1e-6, "record {i}: {b} vs {a}");
+        }
+    }
+
+    /// Issue #304: a zero term that genuinely counts — a MEAN denominator — is
+    /// the shared rule's to keep, not the transform's to drop. The
+    /// finalisation is idempotent: a second pass removes nothing more.
+    #[test]
+    fn required_zero_roles_survive_and_the_prune_is_idempotent() {
+        // h_relay collapses into the ordinary h_out; the MEAN sits on its own
+        // branch with one zero term, whose denominator it changes.
+        let parent = creature(
+            1,
+            1,
+            vec![
+                neuron("hidden", "h_relay", 0.0, Some("IDENTITY")),
+                neuron("hidden", "h_out", 0.5, Some("IDENTITY")),
+                neuron("hidden", "h_mean", 0.0, Some("MEAN")),
+                neuron("output", "output-0", 0.0, Some("IDENTITY")),
+            ],
+            vec![
+                synapse("input-0", "h_relay", 1.0),
+                synapse("h_relay", "h_out", 2.0),
+                synapse("input-0", "h_mean", 0.0),
+                synapse("h_out", "h_mean", 1.0),
+                synapse("h_out", "output-0", 1.0),
+                synapse("h_mean", "output-0", 1.0),
+            ],
+        );
+        let result = collapse_identity(&parent, "h_relay", CollapseOptions::default())
+            .expect("the collapse builds");
+        // The zero term into the MEAN survives.
+        let zero_into_mean = result
+            .creature
+            .synapses
+            .iter()
+            .filter(|syn| syn.to_uuid == "h_mean" && syn.weight == 0.0)
+            .count();
+        assert_eq!(zero_into_mean, 1, "{:?}", result.creature.synapses);
+        // Idempotence: a second finalisation pass removes nothing.
+        let again = neat_core::prune_zero_weight_synapses(&result.creature);
+        assert_eq!(again.removed_zero_synapses, 0);
     }
 
     #[test]
