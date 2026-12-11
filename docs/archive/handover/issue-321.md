@@ -9,17 +9,19 @@ and tooling can pick the work up from the branch `issue-321-exact-feasibility-sc
 
 This Ockham branch builds against `neat_core::score`, the shared home of the
 scorer's `score = 1 - error - complexityPenalty - versionPenalty` formula.
-That module lands through NEAT-AI-core PR #931 (`score-formula-shared-home`,
-additive → version 0.31.12), which must merge and release **before** this
-branch's pin can move:
+NEAT-AI-core PR #931 (`score-formula-shared-home`) is **merged onto Develop**,
+but its version bump landed on 0.31.12 — a tag another PR (#932) had already
+cut — so no release carries the module. The remaining steps:
 
-1. Merge NEAT-AI-core PR #931 → the release workflow cuts tag `v0.31.12`.
+1. Release NEAT-AI-core **v0.31.13**: a bump-only commit is prepared locally
+   in the core checkout (`branch chore/bump-version-for-score-release`, not
+   yet pushed). Merging it triggers core's release workflow for v0.31.13.
 2. In this branch, remove the temporary `[patch."https://github.com/stSoftwareAU/NEAT-AI-core"]`
-   block at the bottom of the **workspace-root** `Cargo.toml` (it points at a
-   local worktree), then run `scripts/family-pins.sh` from the repo root so the
-   `ockham/Cargo.toml` neat-core pin and `Cargo.lock` move to `v0.31.12`.
+   block at the bottom of the **workspace-root** `Cargo.toml`, then run
+   `scripts/family-pins.sh` from the repo root so the `ockham/Cargo.toml`
+   neat-core pin and `Cargo.lock` move to `v0.31.13`.
 3. `cargo update -p neat-core` if the lock does not follow, then run the full
-   `quality.sh` gate again.
+   `quality.sh` gate again and open the Ockham PR.
 
 Until the release exists, CI on this branch cannot build: do not open the
 Ockham PR before step 2.
