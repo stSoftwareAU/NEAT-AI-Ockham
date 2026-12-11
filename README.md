@@ -230,7 +230,7 @@ zero for aggregates is never consulted.
 
 Calibration is reported, never tuned away. Every cut the scan proposes and the
 cohort full-scores is compared against its prediction in
-`scan-calibration.jsonl` (predicted Δ, scored Δ, gap); a gap beyond 1e-6 is
+`scan-calibration.jsonl` (predicted Δ, scored Δ, gap); a gap beyond 1e-7 is
 warned about as a bug to fix. Previously full-scored single-synapse cuts in
 the learnings cache are replayed against the predictions and reported as a
 back-test (rows, mean/max gap, AUC) in the journal's `scan` record and the

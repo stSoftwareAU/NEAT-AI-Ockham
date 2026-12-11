@@ -78,9 +78,11 @@ pub const SCAN_FORMAT_VERSION: u32 = 1;
 /// while still counting the visit as checked for coverage.
 pub const SCREEN_KIND_ESTIMATED: &str = "estimated";
 
-/// Absolute gap between a predicted Δ and the scorer's Δ that is reported as a
-/// calibration warning rather than f32 noise (Issue #321: "well under 1e-7").
-pub const CALIBRATION_WARN_GAP: f64 = 1e-6;
+/// Absolute gap between a predicted Δ and the scorer's Δ above which a
+/// calibration warning is reported. Predicted and scored Δ should agree to f32
+/// accumulation noise, well under 1e-7 (Issue #321), so a gap beyond 1e-7 is
+/// warned about as a bug to fix, never tolerated.
+pub const CALIBRATION_WARN_GAP: f64 = 1e-7;
 
 /// Why a scan could not run at all.
 #[derive(Debug, Clone, PartialEq)]
