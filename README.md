@@ -237,7 +237,8 @@ it does not model), a
 recurrent creature, or a scorer cost other than `MSE`/`RMSE` ends the run with
 a clear error. `--scan=false` runs the screen-only control. There is no
 gradient anywhere in this path: `neat_core::derivative::apply_derivative`'s
-zero for aggregates is never consulted.
+zero for aggregates is never consulted. A scan that reaches the run deadline
+or a cancel ends the run gracefully, as `timeout` or `cancelled`.
 
 Calibration is reported, never tuned away. Every cut the scan proposes and the
 cohort full-scores is compared against its prediction in

@@ -1933,7 +1933,7 @@ fn ockham_loop(
                     incumbent.short_checksum()
                 ));
             } else {
-                let Some((index, covered, scan_ms)) = run_feasibility_scan(
+                let (index, covered, scan_ms) = match run_feasibility_scan(
                     config,
                     clock,
                     &incumbent,
@@ -1949,12 +1949,21 @@ fn ockham_loop(
                     &journal_path,
                     workspace,
                     cancel,
-                )?
-                else {
-                    // Cancelled mid-scan: end the run the way a cancel between
-                    // experiments does, so best.json and the reports are written.
-                    stop_reason = "cancelled".into();
-                    break;
+                    deadline,
+                )? {
+                    Ok(scanned) => scanned,
+                    Err(stop) => {
+                        // Cancelled or past the deadline mid-scan: end the run the
+                        // way the loop's own checks do, so best.json and the
+                        // reports are written. A deadline in a coverage tail is
+                        // journalled as the tail's end, as the loop's check does.
+                        if stop == "timeout" && coverage_tail {
+                            tail_end = stop.into();
+                        } else {
+                            stop_reason = stop.into();
+                        }
+                        break;
+                    }
                 };
                 scan_index = Some(index);
                 scan_covered = covered;
@@ -3209,6 +3218,9 @@ fn journal_full(
 /// against the scorer's authoritative one: a large gap means the two forward
 /// passes disagree, which is exactly what the calibration criterion exists to
 /// catch.
+/// A feasibility scan's index, covered visits and elapsed milliseconds.
+type ScannedFeasibility = (crate::scan::ScanIndex, HashSet<String>, u64);
+
 #[allow(clippy::too_many_arguments)]
 fn run_feasibility_scan(
     config: &OckhamConfig,
@@ -3226,7 +3238,8 @@ fn run_feasibility_scan(
     journal_path: &std::path::Path,
     workspace: &std::path::Path,
     cancel: &CancelToken,
-) -> Result<Option<(crate::scan::ScanIndex, HashSet<String>, u64)>, String> {
+    deadline: Instant,
+) -> Result<Result<ScannedFeasibility, &'static str>, String> {
     // Back-test rows: previously full-scored single-synapse cuts, the recorded
     // scorer Δ the issue's acceptance criterion replays the prediction against.
     let back_test_rows: Vec<(String, f64, bool)> = known
@@ -3274,12 +3287,14 @@ fn run_feasibility_scan(
             config.scan_block_records,
             &back_test_rows,
             cancel,
+            Some(deadline),
         ) {
             Ok(computed) => computed,
-            // A cancel mid-scan is a graceful stop, not a failed run: the
-            // caller ends the loop as `cancelled`, as it does for a cancel
-            // between experiments (Issue #321).
-            Err(crate::scan::ScanError::Cancelled) => return Ok(None),
+            // A cancel or the run deadline mid-scan is a graceful stop, not a
+            // failed run: the caller ends the loop with that stop reason, as it
+            // does for the same stops between experiments (Issue #321).
+            Err(crate::scan::ScanError::Cancelled) => return Ok(Err("cancelled")),
+            Err(crate::scan::ScanError::Deadline) => return Ok(Err("timeout")),
             Err(e) => return Err(e.to_string()),
         };
         if let Err(e) = crate::scan::store_cached_scan(&cache, &computed) {
@@ -3363,11 +3378,7 @@ fn run_feasibility_scan(
     )?;
 
     let covered: HashSet<String> = outcome.predictions.iter().map(|p| p.uuid.clone()).collect();
-    Ok(Some((
-        crate::scan::ScanIndex::of(&outcome),
-        covered,
-        scan_ms,
-    )))
+    Ok(Ok((crate::scan::ScanIndex::of(&outcome), covered, scan_ms)))
 }
 
 /// File one screen-coverage record per checked candidate and journal the count.
@@ -4056,6 +4067,65 @@ mod tests {
         let run = establish_run_with_token(&cfg, &ScriptedScorer::ok(0.9, 0.1), &clock, &token)
             .expect("a cancel mid-scan is a graceful stop, not a failed run");
         assert_eq!(run.stop_reason, "cancelled");
+        assert!(cfg.output_dir.join("best.json").is_file());
+    }
+
+    /// A clock that jumps an hour forward on its `at`-th read and on every read
+    /// after, so the run's deadline has passed by the time the scan reads it.
+    struct JumpOnNthRead {
+        inner: ManualClock,
+        at: usize,
+        reads: std::sync::atomic::AtomicUsize,
+    }
+
+    impl Clock for JumpOnNthRead {
+        fn now(&self) -> Instant {
+            let read = self.reads.fetch_add(1, std::sync::atomic::Ordering::SeqCst) + 1;
+            let now = self.inner.now();
+            if read >= self.at {
+                now + Duration::from_secs(3600)
+            } else {
+                now
+            }
+        }
+    }
+
+    /// A run whose deadline passes inside the feasibility scan ends as
+    /// `timeout`, with `best.json` written, rather than failing.
+    #[test]
+    fn a_deadline_during_the_scan_ends_the_run_timeout_not_failed() {
+        let tmp = tempfile::tempdir().unwrap();
+        let cfg = OckhamConfig {
+            scan: true,
+            scan_block_records: 64,
+            min_improvement: 1.0,
+            max_experiments: Some(1),
+            output_dir: tmp.path().join("out"),
+            creature: tmp.path().join("creature.json"),
+            training_data: tmp.path().join("train"),
+            seed: Some(7),
+            timeout: Duration::from_secs(30),
+            learnings_dir: None,
+            ..test_defaults()
+        };
+        std::fs::write(&cfg.creature, identity_creature_json(1, 1)).unwrap();
+        std::fs::create_dir(&cfg.training_data).unwrap();
+        write_bin_file(
+            &cfg.training_data.join("0.bin"),
+            &[(vec![1.0f32], vec![1.0f32]), (vec![2.0], vec![2.0])],
+        )
+        .unwrap();
+        let token = CancelToken::new();
+        // The ninth read is the one just before the feasibility scan (see
+        // `CancelOnNthRead`), so the scan starts with the deadline already past.
+        let clock = JumpOnNthRead {
+            inner: ManualClock::new(),
+            at: 9,
+            reads: std::sync::atomic::AtomicUsize::new(0),
+        };
+        let run = establish_run_with_token(&cfg, &ScriptedScorer::ok(0.9, 0.1), &clock, &token)
+            .expect("a deadline mid-scan is a graceful stop, not a failed run");
+        assert_eq!(run.stop_reason, "timeout");
         assert!(cfg.output_dir.join("best.json").is_file());
     }
 

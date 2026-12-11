@@ -48,6 +48,7 @@
 use std::cmp::Reverse;
 use std::collections::{BinaryHeap, HashMap, HashSet};
 use std::path::Path;
+use std::time::Instant;
 
 use neat_core::loss::mse_record;
 use neat_core::range::apply_limit_range;
@@ -126,6 +127,8 @@ pub enum ScanError {
     Corpus(String),
     /// The run was cancelled mid-scan.
     Cancelled,
+    /// The run's deadline passed mid-scan.
+    Deadline,
 }
 
 impl std::fmt::Display for ScanError {
@@ -150,6 +153,7 @@ impl std::fmt::Display for ScanError {
             ScanError::GrowthCost(m) => write!(f, "cannot infer the scorer's growth cost: {m}"),
             ScanError::Corpus(m) => write!(f, "corpus scan failed: {m}"),
             ScanError::Cancelled => write!(f, "scan cancelled"),
+            ScanError::Deadline => write!(f, "scan stopped at the run deadline"),
         }
     }
 }
@@ -1394,6 +1398,7 @@ impl PassState<'_> {
 /// cut over every record in parallel, and accumulate the Δerror per cut.
 ///
 /// Returns `(baseline_mse_sum, record_count, per-cut (Δmse_sum, touched))`.
+#[allow(clippy::too_many_arguments)]
 fn run_pass(
     creature: &CreatureExport,
     view: &CompiledView,
@@ -1402,6 +1407,8 @@ fn run_pass(
     corpus: &CorpusInfo,
     block_records: usize,
     cancel: &CancelToken,
+    clock: &dyn Clock,
+    deadline: Option<Instant>,
 ) -> Result<(f64, u64, PerCutAccum), ScanError> {
     let config = TrainingDataConfig::new(corpus.input_count, corpus.output_count);
     let num_neurons = view.squash.len();
@@ -1414,6 +1421,9 @@ fn run_pass(
         for r in 0..chunk.records {
             if cancel.is_cancelled() {
                 return Err("cancelled".into());
+            }
+            if deadline.is_some_and(|d| clock.now() >= d) {
+                return Err("deadline".into());
             }
             if state.rows() >= block_records {
                 state.flush();
@@ -1442,6 +1452,8 @@ fn run_pass(
     .map_err(|e| {
         if e == "cancelled" {
             ScanError::Cancelled
+        } else if e == "deadline" {
+            ScanError::Deadline
         } else {
             ScanError::Corpus(e)
         }
@@ -1458,6 +1470,9 @@ fn run_pass(
 ///
 /// `back_test_rows` carries previously full-scored single-synapse cuts
 /// `(visit key, recorded full Δscore, accepted)` from the learnings cache.
+///
+/// `deadline` is checked on every record alongside `cancel`: a scan that
+/// reaches it returns [`ScanError::Deadline`] (Issue #321).
 #[allow(clippy::too_many_arguments)]
 pub fn scan_feasibility(
     clock: &dyn Clock,
@@ -1473,6 +1488,7 @@ pub fn scan_feasibility(
     block_records: usize,
     back_test_rows: &[(String, f64, bool)],
     cancel: &CancelToken,
+    deadline: Option<Instant>,
 ) -> Result<ScanOutcome, ScanError> {
     let started = clock.now();
     match cost_name {
@@ -1520,6 +1536,8 @@ pub fn scan_feasibility(
         corpus,
         block_records,
         cancel,
+        clock,
+        deadline,
     )?;
     if cancel.is_cancelled() {
         return Err(ScanError::Cancelled);
@@ -1715,6 +1733,7 @@ mod tests {
             8,
             &[],
             &CancelToken::new(),
+            None,
         )
         .unwrap()
     }
@@ -1838,6 +1857,7 @@ mod tests {
             8,
             &[],
             &CancelToken::new(),
+            None,
         )
         .unwrap();
         assert_eq!(outcome.record_count, 2);
@@ -1943,6 +1963,7 @@ mod tests {
             8,
             &[],
             &CancelToken::new(),
+            None,
         )
         .unwrap_err();
         assert!(matches!(err, ScanError::UnsupportedCost(_)), "{err}");
@@ -2294,6 +2315,7 @@ mod tests {
             8,
             &[],
             &CancelToken::new(),
+            None,
         )
         .unwrap();
         let key = synapse_key("input-0", "h");
