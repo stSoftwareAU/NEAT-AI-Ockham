@@ -3113,6 +3113,7 @@ NEAT-AI-Ockham/
 │       ├── tags.rs            # GRQ-sampler creature/neuron tag sidecar
 │       ├── learnings.rs       # fleet prune-verdict cache + screen coverage
 │       ├── coverage.rs       # checked/total/percent + coverage.txt / coverage.json
+│       ├── feasibility.rs     # exact sparse Δ propagation over cached activations (Issue #321)
 │       ├── lifetime.rs       # cross-epoch lifetime coverage, staleness and visit-origin report shapes (Issue #317)
 │       ├── ordering.rs        # named candidate ordering strategies
 │       ├── output_guard.rs    # shared --out overwrite guard and atomic report writer
