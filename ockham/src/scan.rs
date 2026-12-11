@@ -284,7 +284,7 @@ pub struct ScanOutcome {
     /// The subset of [`Self::unmodeled`] routed there with the reason
     /// `cascade`: a cut that strands a source or a hidden target, whose core
     /// build is refused or does a rewrite the scan does not model (a fold of a
-    /// neuron the cut does not strand, or an `IF` rewrite; see [`core_after`]).
+    /// neuron the cut does not strand, or an `IF` rewrite; see `core_after`).
     /// A stranding cut core builds as modelled is predicted, not listed here.
     #[serde(default)]
     pub cascade_unmodeled: Vec<String>,
