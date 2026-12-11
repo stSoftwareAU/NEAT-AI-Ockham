@@ -449,6 +449,7 @@ mod tests {
     fn learning(uuid: &str, outcome: Outcome, full_delta: Option<f64>) -> Learning {
         Learning {
             version: crate::learnings::LEARNINGS_FORMAT_VERSION,
+            scan_block_records: None,
             uuid: uuid.into(),
             kind: "ablation".into(),
             outcome,

@@ -149,6 +149,11 @@ pub struct Learning {
     /// the old binary the moment one upgraded host wrote a record.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub full_delta: Option<f64>,
+    /// The `--scan-block-records` value the feasibility scan ran with, when it
+    /// ran (Issue #321, GRQ scan-block rotation). `None` on a run with
+    /// `--scan=false` and on records filed before the field existed.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub scan_block_records: Option<usize>,
     /// The group cut this verdict came from, when it came from one (#108).
     ///
     /// Every hidden neuron the neighbourhood removed, upstream-first, repeated
@@ -313,6 +318,14 @@ pub struct Screened {
     /// instead of failing the whole load (see [`crate::blocked`]).
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub blocked_reason: Option<BlockedReason>,
+    /// The `--scan-block-records` value the feasibility scan ran with, when it
+    /// ran (Issue #321, GRQ scan-block rotation).
+    ///
+    /// `None` on a run with `--scan=false` and on records filed before the
+    /// field existed. Carried so fleet records stay attributable when GRQ
+    /// rotates the scan's activation-cache block size across runs.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub scan_block_records: Option<usize>,
 }
 
 impl Screened {
@@ -1253,6 +1266,7 @@ pub fn file_verdicts(
     store: Option<&LearningsStore>,
     verdicts: &[Verdict<'_>],
     known: &mut Vec<Learning>,
+    scan_block_records: Option<usize>,
 ) -> usize {
     let mut n = 0;
     let host = store.map(|s| s.host.clone()).unwrap_or_else(default_host);
@@ -1260,6 +1274,7 @@ pub fn file_verdicts(
     for v in verdicts {
         let learning = Learning {
             version: LEARNINGS_FORMAT_VERSION,
+            scan_block_records,
             uuid: v.uuid.to_string(),
             kind: kind_label(v.kind).to_string(),
             outcome: v.outcome,
@@ -1431,6 +1446,7 @@ pub fn file_screens(
     store: Option<&LearningsStore>,
     tries: &[ScreenTry<'_>],
     known: &mut Vec<Screened>,
+    scan_block_records: Option<usize>,
 ) -> usize {
     let mut n = 0;
     let host = store.map(|s| s.host.clone()).unwrap_or_else(default_host);
@@ -1439,6 +1455,7 @@ pub fn file_screens(
     for t in tries {
         let screened = Screened {
             version: t.version,
+            scan_block_records,
             uuid: t.uuid.to_string(),
             kind: t.kind.to_string(),
             outcome: t.outcome,
@@ -1488,6 +1505,7 @@ mod tests {
     fn rec(uuid: &str, outcome: Outcome, secs: u64) -> Learning {
         Learning {
             version: LEARNINGS_FORMAT_VERSION,
+            scan_block_records: None,
             uuid: uuid.into(),
             kind: "ablation".into(),
             outcome,
@@ -1732,6 +1750,7 @@ mod tests {
         Screened {
             blocked_reason: Default::default(),
             version: SCREENS_FORMAT_VERSION,
+            scan_block_records: None,
             uuid: uuid.into(),
             kind: "ablation".into(),
             outcome,
@@ -2013,6 +2032,7 @@ mod tests {
                 ScreenTry::visited("h_c", SCREEN_KIND_KNOWN_FAILURE),
             ],
             &mut seen,
+            None,
         );
         assert_eq!(written, 3);
 
@@ -2071,6 +2091,7 @@ mod tests {
                 ScreenTry::scored("h_b", CandidateKind::Identity, ScreenOutcomeKind::Loser),
             ],
             &mut seen,
+            None,
         );
         assert_eq!(written, 2);
         assert_eq!(seen.len(), 2);
@@ -2363,6 +2384,7 @@ mod tests {
                 ScreenOutcomeKind::Winner,
             )],
             &mut seen,
+            None,
         );
         assert_eq!(seen[0].corpus_identity.as_deref(), Some("corpus-a"));
         assert_eq!(seen[0].version, SCREENS_FORMAT_VERSION);
@@ -2388,6 +2410,7 @@ mod tests {
                 ScreenTry::scored("h_ok", CandidateKind::Ablation, ScreenOutcomeKind::Loser),
             ],
             &mut known,
+            None,
         );
         assert_eq!(filed, 3);
 
@@ -2426,6 +2449,7 @@ mod tests {
         let pre_103 = Screened {
             kind: SCREEN_KIND_SKIPPED.into(),
             version: SCREENS_VISIT_FORMAT_VERSION,
+            scan_block_records: None,
             blocked_reason: None,
             ..screen("h_old", ScreenOutcomeKind::Loser, 1)
         };
@@ -2445,6 +2469,7 @@ mod tests {
         let mut record = serde_json::to_value(Screened {
             kind: SCREEN_KIND_SKIPPED.into(),
             version: SCREENS_VISIT_FORMAT_VERSION,
+            scan_block_records: None,
             blocked_reason: Some(BlockedReason::ValidationFailed),
             ..screen("h_future", ScreenOutcomeKind::Loser, 1)
         })
@@ -2491,6 +2516,7 @@ mod tests {
                 ScreenOutcomeKind::Winner,
             )],
             &mut seen,
+            None,
         );
         assert_eq!(written, 0);
         assert!(seen.is_empty());
@@ -2636,6 +2662,7 @@ mod tests {
                 ScreenOutcomeKind::Winner,
             )],
             &mut filed,
+            None,
         );
         assert_eq!(n, 1);
         assert_eq!(filed[0].uuid, key);
@@ -2658,6 +2685,7 @@ mod tests {
                 ScreenTry::visited(&key, SCREEN_KIND_KNOWN_FAILURE),
             ],
             &mut filed,
+            None,
         );
         assert_eq!(filed[0].uuid, key);
         assert!(filed[0].is_skipped());
@@ -3075,11 +3103,13 @@ mod tests {
             Screened {
                 kind: SCREEN_KIND_SKIPPED.into(),
                 version: SCREENS_VISIT_FORMAT_VERSION,
+                scan_block_records: None,
                 ..other_epoch("h_c", "corpus-old", 21)
             },
             Screened {
                 kind: SCREEN_KIND_KNOWN_FAILURE.into(),
                 version: SCREENS_VISIT_FORMAT_VERSION,
+                scan_block_records: None,
                 ..other_epoch("h_d", "corpus-old", 22)
             },
             Screened {
@@ -3139,6 +3169,7 @@ mod tests {
                 ScreenOutcomeKind::Loser,
             )],
             &mut known,
+            None,
         );
         assert_eq!(filed, 1);
         let loaded = store.load_screens().unwrap();

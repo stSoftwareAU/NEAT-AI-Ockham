@@ -221,6 +221,9 @@ How it works:
 Every visit the scan covers is filed as **checked** under a distinct
 `estimated` state — never confused with `scored` — and every cut predicted at
 or above `--min-improvement` goes to full-corpus scoring, best first. The
+screen records and verdicts carry the `--scan-block-records` value the scan ran
+with (`scanBlockRecords`), so fleet records stay attributable when GRQ rotates
+the knob across runs. The
 predictions are cached under `workspace/scan.v*.json`. A cached file is reused
 by the next run over the same incumbent only when the creature, corpus, stats
 sample, scorer cost and baseline complexity penalty all match.

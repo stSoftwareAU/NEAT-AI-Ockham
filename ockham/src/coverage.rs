@@ -1743,6 +1743,7 @@ mod tests {
         Screened {
             blocked_reason: Default::default(),
             version: SCREENS_FORMAT_VERSION,
+            scan_block_records: None,
             uuid: uuid.into(),
             kind: "ablation".into(),
             outcome: ScreenOutcomeKind::Loser,
