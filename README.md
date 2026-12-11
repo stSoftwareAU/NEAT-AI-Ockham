@@ -137,6 +137,16 @@ known-good creature
 corpus-seeded, hash-keyed ordering of visits — hidden neurons and synapses (random control by default)
         │
         ▼
+exact full-corpus feasibility scan (`--scan`) — one pass over cached
+activations predicts a full-corpus Δscore for every eligible visit
+        │
+        ▼
+every cut predicted at or above `--min-improvement`, best first
+        │
+        └── full-corpus scoring straight away — the sampled screen only ever
+            sees the rest
+        │
+        ▼
 ~100 pruning candidates
         │
         ├── mean-activation bias compensation
@@ -170,6 +180,61 @@ full-corpus NEAT-AI-scorer vs current Ockham incumbent
 At re-entry time, Ockham's best can optionally be compared with the **latest
 external/global champion** in a fresh same-call full-corpus scorer comparison.
 Only a genuine frontier win is emitted as population-ready.
+
+
+## Exact feasibility scan
+
+The screen samples; the scan computes. One pass over the whole corpus produces
+a full-corpus predicted Δerror for **every** eligible visit — every
+single-synapse cut and every hidden-neuron ablation — and converts it to a
+predicted Δscore with the scorer's own formula
+(`1 - error - complexityPenalty - versionPenalty`, shared from
+`neat_core::score`). The sampled screen and the full-corpus scorer keep their
+authority unchanged: the scan only proposes and ranks; the scorer alone
+accepts.
+
+How it works:
+
+1. The incumbent is compiled once through `neat_core::compile_creature`, and
+   the exact forward-pass layout is read back — per-neuron squash, bias and
+   synapse span, per-synapse source, weight and role, in the order the
+   compiled forward pass walks them.
+2. The incumbent's activations are cached for one block of records (one f32
+   per neuron per record; the block is sized by `--scan-block-records`, the
+   default of 8192 records is about 350 MB on the production creature).
+3. Each cut is modelled the way Ockham applies it: an edge removal folds
+   `w·μ` into an ordinary target's bias and drops the term at an aggregate
+   target; a constant substitution keeps the edge with the source replaced by
+   its mean; an identity collapse changes no activation at all.
+4. The perturbation propagates exactly, topologically, through only the
+   neurons that changed — ordinary squashes recompute their weighted sum in
+   compiled order, an `IF` re-selects its branch on `condition_sum > 0.0`
+   exactly as the forward pass does, `MINIMUM`/`MAXIMUM` recompute over their
+   inputs — and stops as soon as a change is exactly `0.0`.
+5. The per-record error change accumulates in f64 and the predicted Δscore
+   combines it with the cut's complexity change under the shared formula,
+   using the growth cost inferred from the run's own authoritative baseline.
+
+Every visit the scan covers is filed as **checked** under a distinct
+`estimated` state — never confused with `scored` — and every cut predicted at
+or above `--min-improvement` goes to full-corpus scoring, best first. The
+predictions are cached per (creature, corpus, stats sample) under
+`workspace/scan.v*.json`, so the next run over the same incumbent reuses them.
+
+The scan fails loudly rather than estimating anything it cannot compute
+exactly: an unsupported aggregate squash (`HYPOT`, `HYPOTv2`, `MEAN`), a
+recurrent creature, or a scorer cost other than `MSE`/`RMSE` ends the run with
+a clear error. `--scan=false` runs the screen-only control. There is no
+gradient anywhere in this path: `neat_core::derivative::apply_derivative`'s
+zero for aggregates is never consulted.
+
+Calibration is reported, never tuned away. Every cut the scan proposes and the
+cohort full-scores is compared against its prediction in
+`scan-calibration.jsonl` (predicted Δ, scored Δ, gap); a gap beyond 1e-6 is
+warned about as a bug to fix. Previously full-scored single-synapse cuts in
+the learnings cache are replayed against the predictions and reported as a
+back-test (rows, mean/max gap, AUC) in the journal's `scan` record and the
+run log.
 
 ## Two kinds of winning
 
@@ -3104,6 +3169,7 @@ NEAT-AI-Ockham/
 │       ├── signature.rs       # behavioural signatures + correlated-pair discovery
 │       ├── merge.rs           # correlated-neuron merging
 │       ├── blocked.rs         # blocked-reason codes + per-epoch breakdown
+│       ├── scan.rs            # exact full-corpus feasibility scan (Issue #321)
 │       ├── sweep.rs           # seeded neuron + synapse visit sweep + 5% screen
 │       ├── screening.rs       # progressive adaptive screening ladder
 │       ├── promote.rs         # full-score winners + bundles

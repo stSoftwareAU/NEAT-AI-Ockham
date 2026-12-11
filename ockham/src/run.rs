@@ -239,6 +239,7 @@ pub fn establish_run_with_clock(
         baseline.score,
         baseline.scorer_ms,
         creature_meta,
+        &baseline,
         &workspace,
         &cancel,
     )?;
@@ -1008,6 +1009,7 @@ fn ockham_loop(
     opening_score: f64,
     baseline_ms: u64,
     mut meta: CreatureMeta,
+    baseline: &AuthoritativeBaseline,
     workspace: &std::path::Path,
     cancel: &CancelToken,
 ) -> Result<LoopOut, String> {
@@ -1246,6 +1248,16 @@ fn ockham_loop(
     // the visits themselves, so the funnel head is taken from it at the end
     // rather than counted twice here.
     let mut funnel = crate::throughput::Funnel::default();
+    // Feasibility-scan state (Issue #321). The index is rebuilt per incumbent;
+    // `scan_covered` names the visits the scan's predictions already cover —
+    // the sweep walks past them and the run proposes them best-first from the
+    // index instead. `scan_checksum` is what invalidates both after an accept.
+    let mut scan_index: Option<crate::scan::ScanIndex> = None;
+    let mut scan_covered: HashSet<String> = HashSet::new();
+    let mut scan_checksum: Option<String> = None;
+    let mut last_scan_ms: Option<u64> = None;
+    // Predicted-vs-scored rows this run produced, filed at the end.
+    let mut scan_calibration: Vec<serde_json::Value> = Vec::new();
     let mut sweep = fresh_sweep(
         &incumbent.creature,
         &activation,
@@ -1808,7 +1820,13 @@ fn ockham_loop(
         if sweep.exhausted() {
             if pass_candidates == 0 {
                 // A whole permutation that proposed nothing would restart into
-                // exactly the same nothing. Stop with a reason instead.
+                // exactly the same nothing. Stop with a reason instead. When
+                // the feasibility scan ran, "nothing proposed" means the scan
+                // estimated every visit and none cleared `--min-improvement`:
+                // that is a completed exact search, not a defect (#321).
+                let scan_done = scan_index
+                    .as_ref()
+                    .is_some_and(|s| s.exhausted(config.min_improvement));
                 log::warn(&format!(
                     "sweep: a whole pass over {} hidden neuron(s) produced no candidate — every \
                      visit was skipped as a known failure or could not propose; stopping",
@@ -1817,7 +1835,11 @@ fn ockham_loop(
                 if coverage_tail {
                     tail_end = "no-candidates".into();
                 } else {
-                    stop_reason = "no-candidates".into();
+                    stop_reason = if scan_done {
+                        "scan-complete".into()
+                    } else {
+                        "no-candidates".into()
+                    };
                 }
                 break;
             }
@@ -1860,7 +1882,7 @@ fn ockham_loop(
             continue;
         }
 
-        let avoid = known_failures(
+        let mut avoid = known_failures(
             &known,
             &incumbent.creature,
             replay_cfg,
@@ -1873,12 +1895,119 @@ fn ockham_loop(
                 avoid.len()
             ));
         }
+        // The scan queue proposes over known failures only: scan-covered
+        // visits are exactly what it proposes, so they cannot be in its avoid.
+        let avoid_proposals = avoid.clone();
+
+        // The feasibility scan runs once per incumbent, after replay applied
+        // its wins and before any batch fill: predictions are per-creature,
+        // and the proposals they rank are only valid while the incumbent they
+        // were computed over still stands (Issue #321).
+        if config.scan && scan_checksum.as_deref() != Some(&incumbent.checksum) {
+            let remaining = deadline.saturating_duration_since(clock.now());
+            let rerun_floor = last_scan_ms.map(|ms| {
+                std::time::Duration::from_millis(ms.saturating_mul(2))
+                    .saturating_add(std::time::Duration::from_secs(30))
+            });
+            if rerun_floor.is_some_and(|floor| remaining < floor) {
+                // The predictions describe a creature that no longer stands;
+                // they must not propose for the new one.
+                scan_index = None;
+                scan_covered.clear();
+                scan_checksum = None;
+                log::warn(&format!(
+                    "scan: {}s left is too small to re-scan {} after the accept; continuing \
+                     on the sampled sweep",
+                    remaining.as_secs(),
+                    incumbent.short_checksum()
+                ));
+            } else {
+                let (index, covered, scan_ms) = run_feasibility_scan(
+                    config,
+                    clock,
+                    &incumbent,
+                    &activation,
+                    &merges,
+                    corpus,
+                    baseline,
+                    &known,
+                    store,
+                    &mut screens,
+                    &mut progress,
+                    &mut funnel,
+                    &journal_path,
+                    workspace,
+                    cancel,
+                )?;
+                scan_index = Some(index);
+                scan_covered = covered;
+                scan_checksum = Some(incumbent.checksum.clone());
+                last_scan_ms = Some(scan_ms);
+            }
+        }
+        // Scan-covered visits are already checked under `estimated`: the sweep
+        // walks past them, and the scan queue proposes them instead.
+        avoid.extend(scan_covered.iter().cloned());
         // Tagged neurons are candidates like any other (#63); `meta.neuron_tags`
         // is still read below for the informational coverage count.
         // A ranked edge (Issue #308) is a batch of its own, so its screen and
         // full cohort carry nothing else. The coverage tail full-scores nothing,
         // so a singleton batch there would only waste screen calls.
-        let (mut candidates, skips) = if coverage_tail {
+        // The scan's proposals, best first, go straight to full scoring: the
+        // exact prediction has already screened them, and only the scorer can
+        // settle them (Issue #321). A proposal the razor refuses is logged and
+        // left covered by its `estimated` record; the sweep's own walk would
+        // have filed the same refusal.
+        let mut scan_winners: Vec<SampledWinner> = Vec::new();
+        if !coverage_tail && let Some(scan) = scan_index.as_mut() {
+            while scan_winners.len() < config.candidates {
+                let Some(uuid) = scan.next_proposal(config.min_improvement, &avoid_proposals)
+                else {
+                    break;
+                };
+                scan.mark_proposed(&uuid);
+                match crate::sweep::propose(&incumbent.creature, &activation, &merges, &uuid) {
+                    Ok(proposed) => {
+                        let pred = scan.prediction(&uuid).expect("proposed from the index");
+                        scan_winners.push(SampledWinner {
+                            candidate: SweepCandidate {
+                                members: vec![uuid.clone()],
+                                uuid,
+                                permutation_index: 0,
+                                kind: proposed.kind,
+                                merged_with: proposed.merged_with,
+                                from_uuid: proposed.from_uuid,
+                                to_uuid: proposed.to_uuid,
+                                weight: proposed.weight,
+                                prune: proposed.prune,
+                                range_product: None,
+                                stem: format!("s{:03}", scan_winners.len()),
+                                creature: proposed.creature,
+                            },
+                            score: current_score + pred.delta_score,
+                            baseline_score: current_score,
+                            delta: pred.delta_score,
+                        });
+                    }
+                    Err(blocked) => {
+                        log::detail(&format!(
+                            "scan: proposal {uuid} refused by the razor: {}",
+                            blocked.detail
+                        ));
+                    }
+                }
+            }
+        }
+        let scan_batch = !scan_winners.is_empty();
+        if scan_batch {
+            log::info(&format!(
+                "batch {batch_idx}: {} scan proposal(s) to full scoring (predicted Δ, best first)",
+                scan_winners.len()
+            ));
+        }
+        let (mut candidates, skips) = if scan_batch {
+            (Vec::new(), Vec::new())
+        } else if coverage_tail {
             sweep.fill_batch_avoiding(
                 &incumbent.creature,
                 &activation,
@@ -1921,8 +2050,11 @@ fn ockham_loop(
             // The same split `skip_try` files below: a known failure was
             // proposed, scored and judged on an earlier run, so it is skipped
             // rather than blocked, and counting it as blocked would report
-            // proposable structure as unproposable (#162).
-            if skip.reason == crate::sweep::KNOWN_FAILURE_REASON && skip.blocked.is_none() {
+            // proposable structure as unproposable (#162). A scan-covered
+            // visit was counted when the scan estimated it (Issue #321), so
+            // the walk past it counts nothing here.
+            if scan_covered.contains(&skip.uuid) {
+            } else if skip.reason == crate::sweep::KNOWN_FAILURE_REASON && skip.blocked.is_none() {
                 funnel.record_judged(kind);
             } else {
                 funnel.record_blocked(kind);
@@ -1938,8 +2070,10 @@ fn ockham_loop(
         // coverage it drives are untouched, because a group screen says nothing
         // about whether its members are removable one at a time.
         let mut group_candidates = 0usize;
-        // Never beside a ranked edge: it is scored alone (Issue #308).
-        if config.group_cuts && candidates.iter().all(|c| c.range_product.is_none()) {
+        // Never beside a ranked edge (Issue #308) or a scan batch: the scan's
+        // candidates ride their own cohort.
+        if config.group_cuts && !scan_batch && candidates.iter().all(|c| c.range_product.is_none())
+        {
             let groups = crate::neighbourhood::group_batch(
                 &incumbent.creature,
                 &activation,
@@ -1997,7 +2131,11 @@ fn ockham_loop(
             &journal_path,
             &Event::Batch {
                 batch: batch_idx,
-                candidates: candidates.len(),
+                candidates: if scan_batch {
+                    scan_winners.len()
+                } else {
+                    candidates.len()
+                },
                 skipped: skips.len(),
                 remaining: sweep.remaining(),
             },
@@ -2021,7 +2159,7 @@ fn ockham_loop(
             .filter(|s| !progress.seen(&s.uuid))
             .map(skip_try)
             .collect();
-        if candidates.is_empty() {
+        if candidates.is_empty() && !scan_batch {
             if !visits.is_empty() {
                 file_batch_screens(
                     store,
@@ -2050,199 +2188,202 @@ fn ockham_loop(
                 ));
             }
         }
-        let sampled = match &ladder {
-            Some(ladder) => {
-                match screen_progressive(
-                    clock,
-                    scorer,
-                    &config.training_data,
-                    &incumbent.creature,
-                    candidates,
-                    ProgressiveConfig {
-                        ladder,
-                        threshold: config.screen_threshold,
-                        batch: batch_idx,
-                        remaining_after: sweep.remaining(),
-                        workspace,
-                    },
-                ) {
-                    Ok(screen) => {
-                        consecutive_fail = 0;
-                        // The incumbent is scored alongside every stage, and a
-                        // stage below the promotion rate is a fraction of a
-                        // promotion-rate creature-score (#104).
-                        cost.observe_screen(
-                            screen.screen_ms,
-                            screen.promotion_rate_creatures(ladder),
-                        );
-                        log::detail(&format!(
-                            "screen: {} winners / {} losers in {}ms",
-                            screen.winners.len(),
-                            screen.losers.len(),
-                            screen.screen_ms
-                        ));
-                        journal::append(
-                            &journal_path,
-                            &Event::Screen {
-                                winners: screen.winners.len(),
-                                losers: screen.losers.len(),
-                                ms: screen.screen_ms,
-                            },
-                        )?;
-                        // The control is fully described by `screen` above; a
-                        // ladder is not, so each rung says what it cost and
-                        // what it ended (#104).
-                        if ladder.is_progressive() {
-                            log::detail(&screen_ladder_line(&screen, batch_size));
-                            for stage in &screen.stages {
-                                journal::append(
-                                    &journal_path,
-                                    &Event::ScreenStage {
-                                        batch: batch_idx,
-                                        stage: stage.stage,
-                                        rate: stage.rate,
-                                        phase: stage.phase,
-                                        entered: stage.entered,
-                                        rejected: stage.rejected,
-                                        promoted: stage.promoted,
-                                        records_scored: stage.records_scored,
-                                        mean_delta: stage.mean_delta,
-                                        ms: stage.ms,
-                                        outcome: stage.outcome.to_string(),
-                                    },
-                                )?;
-                            }
+        let sampled = if scan_batch {
+            // The scan's exact prediction already screened these; nothing
+            // enters the screen cache twice (the estimated records stand).
+            scan_winners
+        } else if let Some(ladder) = &ladder {
+            match screen_progressive(
+                clock,
+                scorer,
+                &config.training_data,
+                &incumbent.creature,
+                candidates,
+                ProgressiveConfig {
+                    ladder,
+                    threshold: config.screen_threshold,
+                    batch: batch_idx,
+                    remaining_after: sweep.remaining(),
+                    workspace,
+                },
+            ) {
+                Ok(screen) => {
+                    consecutive_fail = 0;
+                    // The incumbent is scored alongside every stage, and a
+                    // stage below the promotion rate is a fraction of a
+                    // promotion-rate creature-score (#104).
+                    cost.observe_screen(screen.screen_ms, screen.promotion_rate_creatures(ladder));
+                    log::detail(&format!(
+                        "screen: {} winners / {} losers in {}ms",
+                        screen.winners.len(),
+                        screen.losers.len(),
+                        screen.screen_ms
+                    ));
+                    journal::append(
+                        &journal_path,
+                        &Event::Screen {
+                            winners: screen.winners.len(),
+                            losers: screen.losers.len(),
+                            ms: screen.screen_ms,
+                        },
+                    )?;
+                    // The control is fully described by `screen` above; a
+                    // ladder is not, so each rung says what it cost and
+                    // what it ended (#104).
+                    if ladder.is_progressive() {
+                        log::detail(&screen_ladder_line(&screen, batch_size));
+                        for stage in &screen.stages {
+                            journal::append(
+                                &journal_path,
+                                &Event::ScreenStage {
+                                    batch: batch_idx,
+                                    stage: stage.stage,
+                                    rate: stage.rate,
+                                    phase: stage.phase,
+                                    entered: stage.entered,
+                                    rejected: stage.rejected,
+                                    promoted: stage.promoted,
+                                    records_scored: stage.records_scored,
+                                    mean_delta: stage.mean_delta,
+                                    ms: stage.ms,
+                                    outcome: stage.outcome.to_string(),
+                                },
+                            )?;
                         }
+                    }
+                    for w in screen.winners.iter().filter(|w| !w.candidate.is_group()) {
+                        funnel.record_sample_winner(crate::throughput::VisitKind::of_visit(
+                            &w.candidate.uuid,
+                        ));
+                    }
+                    let mut coverage = visits.clone();
+                    // A sampled winner is a lead, and only full scoring
+                    // settles it. In a coverage tail nothing will score it,
+                    // so filing it as checked would bury it: the record is
+                    // the freshest in the store, `oldest_screened_first`
+                    // sorts it last, and unchecked-first would defer it
+                    // behind every never-screened neuron on the creature.
+                    // It stays unchecked, so the next run screens *and*
+                    // scores it (Issue #91).
+                    // A group candidate files no screen record for the
+                    // neuron it was keyed on (Issue #108): what was screened
+                    // is the neighbourhood, and marking a member checked
+                    // would claim coverage of a single cut nothing tried.
+                    if !coverage_tail {
                         for w in screen.winners.iter().filter(|w| !w.candidate.is_group()) {
-                            funnel.record_sample_winner(crate::throughput::VisitKind::of_visit(
-                                &w.candidate.uuid,
+                            coverage.push(ScreenTry::scored(
+                                w.candidate.uuid.as_str(),
+                                w.candidate.kind,
+                                ScreenOutcomeKind::Winner,
                             ));
                         }
-                        let mut coverage = visits.clone();
-                        // A sampled winner is a lead, and only full scoring
-                        // settles it. In a coverage tail nothing will score it,
-                        // so filing it as checked would bury it: the record is
-                        // the freshest in the store, `oldest_screened_first`
-                        // sorts it last, and unchecked-first would defer it
-                        // behind every never-screened neuron on the creature.
-                        // It stays unchecked, so the next run screens *and*
-                        // scores it (Issue #91).
-                        // A group candidate files no screen record for the
-                        // neuron it was keyed on (Issue #108): what was screened
-                        // is the neighbourhood, and marking a member checked
-                        // would claim coverage of a single cut nothing tried.
-                        if !coverage_tail {
-                            for w in screen.winners.iter().filter(|w| !w.candidate.is_group()) {
-                                coverage.push(ScreenTry::scored(
-                                    w.candidate.uuid.as_str(),
-                                    w.candidate.kind,
-                                    ScreenOutcomeKind::Winner,
-                                ));
-                            }
-                        }
-                        for l in screen
+                    }
+                    for l in screen
+                        .losers
+                        .iter()
+                        .filter(|l| l.kind != crate::sweep::CandidateKind::Group)
+                    {
+                        coverage.push(ScreenTry::scored(
+                            l.uuid.as_str(),
+                            l.kind,
+                            ScreenOutcomeKind::Loser,
+                        ));
+                    }
+                    file_batch_screens(
+                        store,
+                        &mut screens,
+                        &mut progress,
+                        &coverage,
+                        &journal_path,
+                        batch_idx,
+                    )?;
+                    if let Some(log) = &candidate_log {
+                        // A group loser's delta belongs to the whole
+                        // neighbourhood, so it is not a row about the
+                        // neuron it was keyed on (#108) — the same rule the
+                        // judged rows, the bundle pool and screen coverage
+                        // already follow.
+                        let solo: Vec<crate::sweep::ScreenedLoser> = screen
                             .losers
                             .iter()
                             .filter(|l| l.kind != crate::sweep::CandidateKind::Group)
-                        {
-                            coverage.push(ScreenTry::scored(
-                                l.uuid.as_str(),
-                                l.kind,
-                                ScreenOutcomeKind::Loser,
-                            ));
-                        }
+                            .cloned()
+                            .collect();
+                        log.screened_out(
+                            &incumbent.creature,
+                            &activation,
+                            &incumbent.checksum,
+                            &solo,
+                            screen.screen_ms,
+                            // Winners, losers and the incumbent: every
+                            // creature the one screen call scored.
+                            screen.winners.len() + screen.losers.len() + 1,
+                        );
+                    }
+                    screen.winners
+                }
+                Err(e) => {
+                    consecutive_fail += 1;
+                    log::warn(&format!("screen failed: {e}"));
+                    // The scorer lost the candidates, not the visits the
+                    // sweep already made past them (#93) — filed before the
+                    // failure limit is consulted, so the last batch's
+                    // coverage is not thrown away with the run. A batch with
+                    // nothing to file journals nothing: an empty screened
+                    // record would claim coverage work that never happened.
+                    if !visits.is_empty() {
                         file_batch_screens(
                             store,
                             &mut screens,
                             &mut progress,
-                            &coverage,
+                            &visits,
                             &journal_path,
                             batch_idx,
                         )?;
-                        if let Some(log) = &candidate_log {
-                            // A group loser's delta belongs to the whole
-                            // neighbourhood, so it is not a row about the
-                            // neuron it was keyed on (#108) — the same rule the
-                            // judged rows, the bundle pool and screen coverage
-                            // already follow.
-                            let solo: Vec<crate::sweep::ScreenedLoser> = screen
-                                .losers
-                                .iter()
-                                .filter(|l| l.kind != crate::sweep::CandidateKind::Group)
-                                .cloned()
-                                .collect();
-                            log.screened_out(
-                                &incumbent.creature,
-                                &activation,
-                                &incumbent.checksum,
-                                &solo,
-                                screen.screen_ms,
-                                // Winners, losers and the incumbent: every
-                                // creature the one screen call scored.
-                                screen.winners.len() + screen.losers.len() + 1,
-                            );
-                        }
-                        screen.winners
                     }
-                    Err(e) => {
-                        consecutive_fail += 1;
-                        log::warn(&format!("screen failed: {e}"));
-                        // The scorer lost the candidates, not the visits the
-                        // sweep already made past them (#93) — filed before the
-                        // failure limit is consulted, so the last batch's
-                        // coverage is not thrown away with the run. A batch with
-                        // nothing to file journals nothing: an empty screened
-                        // record would claim coverage work that never happened.
-                        if !visits.is_empty() {
-                            file_batch_screens(
-                                store,
-                                &mut screens,
-                                &mut progress,
-                                &visits,
-                                &journal_path,
-                                batch_idx,
-                            )?;
-                        }
-                        if consecutive_fail >= config.max_consecutive_scorer_failures {
-                            stop_reason = "scorer-failures".into();
-                            break;
-                        }
-                        batch_idx += 1;
-                        experiments += 1;
-                        continue;
+                    if consecutive_fail >= config.max_consecutive_scorer_failures {
+                        stop_reason = "scorer-failures".into();
+                        break;
                     }
+                    batch_idx += 1;
+                    experiments += 1;
+                    continue;
                 }
             }
-            None => {
-                // Screening off: every candidate goes straight to full scoring,
-                // so every candidate is checked and must leave a screen record.
-                let mut coverage = visits.clone();
-                coverage.extend(candidates.iter().filter(|c| !c.is_group()).map(|c| {
-                    ScreenTry::scored(c.uuid.as_str(), c.kind, ScreenOutcomeKind::Winner)
-                }));
-                file_batch_screens(
-                    store,
-                    &mut screens,
-                    &mut progress,
-                    &coverage,
-                    &journal_path,
-                    batch_idx,
-                )?;
+        } else {
+            // Screening off: every candidate goes straight to full scoring,
+            // so every candidate is checked and must leave a screen record.
+            let mut coverage = visits.clone();
+            coverage.extend(
                 candidates
-                    .into_iter()
-                    .map(|c| SampledWinner {
-                        delta: 1.0,
-                        score: 1.0,
-                        baseline_score: 0.0,
-                        candidate: c,
-                    })
-                    .collect()
-            }
+                    .iter()
+                    .filter(|c| !c.is_group())
+                    .map(|c| ScreenTry::scored(c.uuid.as_str(), c.kind, ScreenOutcomeKind::Winner)),
+            );
+            file_batch_screens(
+                store,
+                &mut screens,
+                &mut progress,
+                &coverage,
+                &journal_path,
+                batch_idx,
+            )?;
+            candidates
+                .into_iter()
+                .map(|c| SampledWinner {
+                    delta: 1.0,
+                    score: 1.0,
+                    baseline_score: 0.0,
+                    candidate: c,
+                })
+                .collect()
         };
 
         experiments += 1;
         batch_idx += 1;
-        screened_batches += 1;
+        if !scan_batch {
+            screened_batches += 1;
+        }
         if coverage_tail {
             // The losers and the visits the razor could propose nothing for are
             // filed: those are finished business. The winners are not — nothing
@@ -2353,6 +2494,38 @@ fn ockham_loop(
                 tally.observe(&full, config.min_improvement);
                 // The scored, confirmed and applied end of the funnel (#162).
                 funnel.observe_full(&full, config.min_improvement);
+                // Calibration (Issue #321): every scan-proposed individual is
+                // compared against the prediction that proposed it, and the row
+                // is filed beside the run's coverage report. A gap beyond
+                // `CALIBRATION_WARN_GAP` is a bug to fix, not a tolerance to
+                // widen, so it is warned about loudly.
+                if let Some(scan) = scan_index.as_ref() {
+                    for cand in &full.individuals {
+                        if cand.uuids.len() != 1 {
+                            continue;
+                        }
+                        let uuid = &cand.uuids[0];
+                        let Some(pred) = scan.prediction(uuid) else {
+                            continue;
+                        };
+                        let gap = (pred.delta_score - cand.delta).abs();
+                        scan_calibration.push(serde_json::json!({
+                            "uuid": uuid,
+                            "model": pred.model,
+                            "predictedDeltaScore": pred.delta_score,
+                            "predictedDeltaError": pred.delta_error,
+                            "scoredDelta": cand.delta,
+                            "gap": gap,
+                        }));
+                        if gap > crate::scan::CALIBRATION_WARN_GAP {
+                            log::warn(&format!(
+                                "scan calibration: predicted Δ {:.3e} vs scored Δ {:.3e} for \
+                                 {uuid} (gap {:.3e}) — investigate before widening any tolerance",
+                                pred.delta_score, cand.delta, gap
+                            ));
+                        }
+                    }
+                }
                 if let Some(log) = &candidate_log {
                     log.judged(
                         &incumbent.creature,
@@ -2622,6 +2795,28 @@ fn ockham_loop(
                 crate::coverage::COVERAGE_JSON_FILE
             )),
             Err(e) => log::warn(&format!("coverage files not written: {e}")),
+        }
+        // The predicted-vs-scored rows this run produced (Issue #321): one
+        // JSON object per line, so the calibration audit grows append-only
+        // beside the coverage report. Never a tolerance: a gap beyond
+        // `CALIBRATION_WARN_GAP` was already warned about when it was seen.
+        if !scan_calibration.is_empty() {
+            let path = config.output_dir.join("scan-calibration.jsonl");
+            let mut text = scan_calibration
+                .iter()
+                .map(|row| serde_json::to_string(row).unwrap_or_else(|_| "{}".into()))
+                .collect::<Vec<_>>()
+                .join("\n");
+            text.push('\n');
+            if let Err(e) = std::fs::write(&path, text) {
+                log::warn(&format!("{}: {e}", path.display()));
+            } else {
+                log::detail(&format!(
+                    "scan: wrote {} calibration row(s) to {}",
+                    scan_calibration.len(),
+                    path.display()
+                ));
+            }
         }
     }
 
@@ -2987,6 +3182,160 @@ fn journal_full(
     )
 }
 
+/// Run the exact feasibility scan for the current incumbent (Issue #321),
+/// once per creature: load the scan cache when it matches, compute it
+/// otherwise, journal the outcome, file the `estimated` coverage records and
+/// hand back the proposal queue plus the covered-visit set.
+///
+/// Any scan failure fails the run — unsupported structure is a clear error,
+/// never a fallback to an estimate. The scan's own baseline error is checked
+/// against the scorer's authoritative one: a large gap means the two forward
+/// passes disagree, which is exactly what the calibration criterion exists to
+/// catch.
+#[allow(clippy::too_many_arguments)]
+fn run_feasibility_scan(
+    config: &OckhamConfig,
+    clock: &dyn Clock,
+    incumbent: &Incumbent,
+    activation: &ActivationStats,
+    merges: &MergeIndex,
+    corpus: &crate::corpus::CorpusInfo,
+    baseline: &AuthoritativeBaseline,
+    known: &[crate::learnings::Learning],
+    store: Option<&LearningsStore>,
+    screens: &mut Vec<Screened>,
+    progress: &mut crate::coverage::ScreenProgress,
+    funnel: &mut crate::throughput::Funnel,
+    journal_path: &std::path::Path,
+    workspace: &std::path::Path,
+    cancel: &CancelToken,
+) -> Result<(crate::scan::ScanIndex, HashSet<String>, u64), String> {
+    // Back-test rows: previously full-scored single-synapse cuts, the recorded
+    // scorer Δ the issue's acceptance criterion replays the prediction against.
+    let back_test_rows: Vec<(String, f64, bool)> = known
+        .iter()
+        .filter(|l| l.kind == "synapse")
+        .filter_map(|l| {
+            l.full_delta
+                .map(|d| (l.uuid.clone(), d, l.outcome == Outcome::Accepted))
+        })
+        .collect();
+
+    let cache = crate::scan::cache_path(
+        workspace,
+        &incumbent.checksum,
+        &corpus.identity,
+        &activation.sample.tag(),
+    );
+    let outcome = if let Some(cached) = crate::scan::load_cached_scan(
+        &cache,
+        &incumbent.checksum,
+        &corpus.identity,
+        &activation.sample.tag(),
+    )? {
+        log::detail(&format!(
+            "scan: cached predictions for {} ({} predictions, {} unmodeled)",
+            incumbent.short_checksum(),
+            cached.predictions.len(),
+            cached.unmodeled.len()
+        ));
+        cached
+    } else {
+        let computed = crate::scan::scan_feasibility(
+            clock,
+            &incumbent.creature,
+            &incumbent.checksum,
+            activation,
+            merges,
+            &config.training_data,
+            corpus,
+            baseline.error,
+            baseline.complexity_penalty,
+            baseline.cost_name.as_deref(),
+            config.scan_block_records,
+            &back_test_rows,
+            cancel,
+        )
+        .map_err(|e| e.to_string())?;
+        if let Err(e) = crate::scan::store_cached_scan(&cache, &computed) {
+            log::warn(&format!("scan cache not written: {e}"));
+        }
+        computed
+    };
+    let scan_ms = outcome.ms;
+
+    // The scan's own forward pass must read the same error the scorer
+    // reported — the acceptance criterion's calibration floor.
+    let gap = (outcome.baseline_error - baseline.error).abs();
+    if gap > 1e-4 {
+        log::warn(&format!(
+            "scan: baseline error gap {gap:.3e} (scan {} vs scorer {}) — the scan's forward \
+             pass disagrees with the scorer",
+            outcome.baseline_error, baseline.error
+        ));
+    } else {
+        log::detail(&format!("scan: baseline error gap {gap:.3e}"));
+    }
+
+    let promising = outcome
+        .predictions
+        .iter()
+        .filter(|p| p.delta_score >= config.min_improvement)
+        .count();
+    log::info(&format!(
+        "scan: {} predictions, {} unmodeled, {promising} promising (>= {}) over {} records in \
+         {}ms; growth cost {:.3e}",
+        outcome.predictions.len(),
+        outcome.unmodeled.len(),
+        config.min_improvement,
+        outcome.record_count,
+        outcome.ms,
+        outcome.growth_cost
+    ));
+    log::detail(&format!(
+        "scan: back-test {} rows / {} matched, mean gap {:.3e}, max gap {:.3e}, AUC {:.3}",
+        outcome.back_test.rows,
+        outcome.back_test.matched,
+        outcome.back_test.mean_abs_gap,
+        outcome.back_test.max_abs_gap,
+        outcome.back_test.auc
+    ));
+
+    // Coverage: every scanned visit is checked, under the distinct
+    // `estimated` state, and counted on the scan stage of the funnel.
+    let tries: Vec<ScreenTry<'_>> = outcome
+        .predictions
+        .iter()
+        .filter(|p| !progress.seen(&p.uuid))
+        .map(|p| ScreenTry::estimated(&p.uuid))
+        .collect();
+    let before = screens.len();
+    crate::learnings::file_screens(store, &tries, screens);
+    for filed in &screens[before..] {
+        progress.observe(&filed.uuid);
+    }
+    for p in &outcome.predictions {
+        funnel.record_scan_estimated(crate::throughput::VisitKind::of_visit(&p.uuid));
+    }
+    journal::append(
+        journal_path,
+        &Event::Scan {
+            predicted: outcome.predictions.len(),
+            unmodeled: outcome.unmodeled.len(),
+            promising,
+            records: outcome.record_count,
+            ms: outcome.ms,
+            baseline_error: outcome.baseline_error,
+            back_test_rows: outcome.back_test.matched,
+            back_test_gap: outcome.back_test.mean_abs_gap,
+            back_test_auc: outcome.back_test.auc,
+        },
+    )?;
+
+    let covered: HashSet<String> = outcome.predictions.iter().map(|p| p.uuid.clone()).collect();
+    Ok((crate::scan::ScanIndex::of(&outcome), covered, scan_ms))
+}
+
 /// File one screen-coverage record per checked candidate and journal the count.
 ///
 /// Coverage only: nothing filed here accepts or rejects a prune. Store faults
@@ -3334,6 +3683,12 @@ mod tests {
     fn test_defaults() -> OckhamConfig {
         OckhamConfig {
             exact_cleanup: false,
+            // The run-loop tests below exercise the sampled screen and the
+            // promotion path against scripted scorers; the feasibility scan
+            // has its own tests in `crate::scan` and the dedicated loop tests
+            // below. Off by default so a scripted score is never mistaken for
+            // a prediction.
+            scan: false,
             ..OckhamConfig::default()
         }
     }
@@ -3392,6 +3747,198 @@ mod tests {
         let journal = std::fs::read_to_string(cfg.output_dir.join("experiments.jsonl")).unwrap();
         assert!(journal.contains("\"record\":\"start\""));
         assert!(journal.contains("\"record\":\"stop\""));
+    }
+
+    /// Issue #321: with the scan on, every visit is checked under the
+    /// `estimated` state, the journal records the scan, and a search whose
+    /// predictions all sit under `--min-improvement` stops as `scan-complete`
+    /// rather than `no-candidates`.
+    #[test]
+    fn a_scan_estimates_every_visit_and_stops_scan_complete_when_nothing_is_promising() {
+        let tmp = tempfile::tempdir().unwrap();
+        let learnings_dir = tmp.path().join("learnings");
+        let cfg = OckhamConfig {
+            scan: true,
+            scan_block_records: 64,
+            min_improvement: 1.0, // above every prediction on this fixture
+            max_experiments: Some(4),
+            learnings_dir: Some(learnings_dir.clone()),
+            learnings_host: Some("t".into()),
+            ..config(tmp.path())
+        };
+        let run = establish_run(&cfg, &ScriptedScorer::ok(0.9, 0.1)).unwrap();
+        assert_eq!(run.stop_reason, "scan-complete", "{run:?}");
+        let journal = std::fs::read_to_string(cfg.output_dir.join("experiments.jsonl")).unwrap();
+        assert!(journal.contains("\"record\":\"scan\""), "{journal}");
+        assert!(journal.contains("\"promising\":0"), "{journal}");
+        // Every eligible visit carries an `estimated` screen record, under a
+        // state apart from `scored`.
+        let store = screens_store(&learnings_dir, &cfg.training_data);
+        let records = store.load_screens().unwrap();
+        assert!(!records.is_empty(), "the scan files estimated records");
+        assert!(
+            records
+                .iter()
+                .all(|r| r.kind == crate::scan::SCREEN_KIND_ESTIMATED),
+            "{records:?}"
+        );
+        // The journal's coverage record carries the scan stage of the funnel:
+        // every eligible visit was estimated, and the full-rescan ETA is the
+        // scan's own one-pass figure. (The rendered `scan:` / `est/h` lines in
+        // coverage.txt are asserted end-to-end in the CLI test, where a real
+        // process always measures wall clock — this in-process run can finish
+        // inside one millisecond, which the throughput contract reads as
+        // "measured nothing".)
+        let coverage_event: serde_json::Value = journal
+            .lines()
+            .map(|l| serde_json::from_str(l).unwrap())
+            .find(|v: &serde_json::Value| v["record"] == "coverage")
+            .expect("the run journals coverage");
+        let funnel = &coverage_event["throughput"]["funnel"];
+        assert_eq!(funnel["scanEstimated"]["total"], 1, "{coverage_event}");
+        // The ETA renders `null` when the in-process run finished inside one
+        // millisecond — "measured no wall clock" — which is exactly the
+        // throughput contract; the scan stage itself is what must be counted.
+        assert!(
+            coverage_event["throughput"]["scoredRescanHours"].is_null()
+                || coverage_event["throughput"]["scoredRescanHours"].is_number(),
+            "{coverage_event}"
+        );
+    }
+
+    /// Issue #321: a prediction at or above `--min-improvement` is proposed
+    /// straight to full scoring, best first — no sampled screen in between —
+    /// and the scorer's verdict is compared against the prediction in
+    /// `scan-calibration.jsonl`.
+    #[test]
+    fn a_scan_proposal_goes_straight_to_full_scoring_and_is_calibrated() {
+        let tmp = tempfile::tempdir().unwrap();
+        let learnings_dir = tmp.path().join("learnings");
+        // The flat fixture with targets pinned to the input mean: cutting the
+        // single `input -> output` edge folds the mean (1.5) into the output
+        // bias, which reads the targets exactly — the scan predicts a clear
+        // win, and a floor of zero sends it to the cohort.
+        let creature = tmp.path().join("creature.json");
+        std::fs::write(&creature, identity_creature_json(1, 1)).unwrap();
+        let train = tmp.path().join("train");
+        std::fs::create_dir(&train).unwrap();
+        write_bin_file(
+            &train.join("0.bin"),
+            &[(vec![1.0f32], vec![1.5f32]), (vec![2.0], vec![1.5])],
+        )
+        .unwrap();
+        let cfg = OckhamConfig {
+            creature,
+            training_data: train,
+            output_dir: tmp.path().join("out"),
+            scan: true,
+            scan_block_records: 64,
+            min_improvement: 0.0,
+            max_experiments: Some(2),
+            learnings_dir: Some(learnings_dir.clone()),
+            learnings_host: Some("t".into()),
+            timeout: Duration::from_secs(30),
+            ..test_defaults()
+        };
+        // The scripted scorer accepts the proposal: the cut applies, the
+        // incumbent changes, and the scan re-runs for the new creature.
+        let run = establish_run(
+            &cfg,
+            &ScriptedScorer {
+                baseline_score: 0.50,
+                candidate_score: Some(0.80),
+                ..ScriptedScorer::ok(0.50, 0.50)
+            },
+        )
+        .unwrap();
+        assert!(
+            run.accepts >= 1,
+            "the scan proposal must be accepted: {run:?}"
+        );
+        let journal = std::fs::read_to_string(cfg.output_dir.join("experiments.jsonl")).unwrap();
+        assert!(journal.contains("\"record\":\"scan\""), "{journal}");
+        // The calibration file records the predicted Δ against the scorer's Δ
+        // for the proposal the cohort judged.
+        let calibration =
+            std::fs::read_to_string(cfg.output_dir.join("scan-calibration.jsonl")).unwrap();
+        assert!(!calibration.trim().is_empty(), "a calibration row is filed");
+        let row: serde_json::Value =
+            serde_json::from_str(calibration.lines().next().unwrap()).unwrap();
+        assert!(row.get("predictedDeltaScore").is_some(), "{row}");
+        assert!(row.get("scoredDelta").is_some(), "{row}");
+        assert!(row.get("gap").is_some(), "{row}");
+        // A scan cache was written for the incumbent, keyed by checksum and
+        // corpus. The accepted cut emptied the creature, so the loop ends
+        // before a re-scan would run.
+        let scan_files = std::fs::read_dir(cfg.output_dir.join("workspace"))
+            .unwrap()
+            .filter_map(|e| e.ok())
+            .map(|e| e.file_name().to_string_lossy().into_owned())
+            .filter(|n| n.starts_with("scan.v"))
+            .count();
+        assert_eq!(scan_files, 1, "one scan cache per scanned incumbent");
+    }
+
+    /// Issue #321: a second run over the same creature, corpus and stats
+    /// sample reuses the cached predictions instead of re-scanning.
+    #[test]
+    fn a_scan_cache_is_reused_by_the_next_run() {
+        let tmp = tempfile::tempdir().unwrap();
+        let make = |_name: &str| OckhamConfig {
+            scan: true,
+            scan_block_records: 64,
+            min_improvement: 1.0,
+            max_experiments: Some(1),
+            output_dir: tmp.path().join("out"),
+            creature: tmp.path().join("creature.json"),
+            training_data: tmp.path().join("train"),
+            seed: Some(7),
+            timeout: Duration::from_secs(30),
+            learnings_dir: None,
+            ..test_defaults()
+        };
+        let cfg = make("first");
+        // Reuse the fixture files `config()` built.
+        std::fs::write(&cfg.creature, identity_creature_json(1, 1)).unwrap();
+        std::fs::create_dir(&cfg.training_data).unwrap();
+        write_bin_file(
+            &cfg.training_data.join("0.bin"),
+            &[(vec![1.0f32], vec![1.0f32]), (vec![2.0], vec![2.0])],
+        )
+        .unwrap();
+        establish_run(&cfg, &ScriptedScorer::ok(0.9, 0.1)).unwrap();
+        let cache = std::fs::read_dir(cfg.output_dir.join("workspace"))
+            .unwrap()
+            .filter_map(|e| e.ok())
+            .map(|e| e.path())
+            .find(|p| {
+                p.file_name()
+                    .unwrap()
+                    .to_string_lossy()
+                    .starts_with("scan.v")
+            })
+            .expect("the first run writes a scan cache");
+        establish_run(&cfg, &ScriptedScorer::ok(0.9, 0.1)).unwrap();
+        assert!(
+            cache.exists(),
+            "the cache must survive a re-run over the same keys"
+        );
+        // Both runs journal a scan; the second one reads the cache, so the
+        // second scan event carries no wall time of its own.
+        let journal = std::fs::read_to_string(cfg.output_dir.join("experiments.jsonl")).unwrap();
+        let scan_ms: Vec<u64> = journal
+            .lines()
+            .filter(|l| l.contains("\"record\":\"scan\""))
+            .filter_map(|l| {
+                let v: serde_json::Value = serde_json::from_str(l).ok()?;
+                v.get("ms").and_then(|m| m.as_u64())
+            })
+            .collect();
+        assert_eq!(scan_ms.len(), 2, "{journal}");
+        assert_eq!(
+            scan_ms[1], 0,
+            "the cached scan costs no scan time: {journal}"
+        );
     }
 
     #[test]

@@ -170,6 +170,10 @@ pub struct Funnel {
     pub confirmed: VisitCounts,
     /// Candidates an accepted winner applied to the incumbent.
     pub applied: VisitCounts,
+    /// Visits the exact feasibility scan covered with a predicted Δ
+    /// (Issue #321). Every scan-eligible visit is estimated in one pass, so
+    /// this is the population a scan-based rescan has to get through.
+    pub scan_estimated: VisitCounts,
 }
 
 impl Funnel {
@@ -181,6 +185,11 @@ impl Funnel {
     /// Count one visit skipped because the learnings cache had judged it.
     pub(crate) fn record_judged(&mut self, kind: VisitKind) {
         self.judged.add(kind);
+    }
+
+    /// Count one visit the feasibility scan estimated (Issue #321).
+    pub(crate) fn record_scan_estimated(&mut self, kind: VisitKind) {
+        self.scan_estimated.add(kind);
     }
 
     /// Count one constructed pruning candidate.
@@ -254,6 +263,11 @@ pub struct Throughput {
     pub screened_per_hour: Rate,
     /// Individually full-scored candidates per hour.
     pub full_scored_per_hour: Rate,
+    /// Visits the feasibility scan estimated per hour (Issue #321).
+    ///
+    /// Zero on a run whose scan never completed: the screen-based
+    /// [`Self::scored_rescan_hours`] path is the fallback then.
+    pub scan_estimated_per_hour: Rate,
     /// Estimated proposable candidates in the current population.
     ///
     /// The eligible population scaled by the proposable fraction this run
@@ -270,7 +284,9 @@ pub struct Throughput {
     /// measured for is unknown, and reporting `0.0` would read as "already
     /// done".
     pub visit_rescan_hours: Option<f64>,
-    /// Hours to construct and sample-score every proposable candidate once.
+    /// Hours to construct and sample-score every proposable candidate once —
+    /// or, when the feasibility scan ran, to re-scan every eligible visit once
+    /// at the scan's measured rate (Issue #321).
     ///
     /// `None` when a kind with a live population was never visited, so its
     /// proposable share is unmeasured: the total would silently omit it.
@@ -295,31 +311,49 @@ impl Throughput {
         funnel.revisits = revisits;
         let visits_per_hour = Rate::per_hour(funnel.visits, elapsed_ms);
         let screened_per_hour = Rate::per_hour(funnel.sample_screened, elapsed_ms);
+        let scan_per_hour = Rate::per_hour(funnel.scan_estimated, elapsed_ms);
         let visit_rescan_hours = rescan_hours(
             (Some(hidden as f64), visits_per_hour.neurons),
             (Some(synapses as f64), visits_per_hour.synapses),
         );
-        // Measured once and used twice: the estimate published beside the ETA
-        // and the ETA itself must be the same arithmetic, or a reader could
-        // divide one by the rate and not get the other.
-        let neurons = proposable(
-            hidden,
-            funnel.proposed.neurons + funnel.judged.neurons,
-            funnel.visits.neurons,
-        );
-        let synapse_share = proposable(
-            synapses,
-            funnel.proposed.synapses + funnel.judged.synapses,
-            funnel.visits.synapses,
-        );
-        let proposable_estimate = match (neurons, synapse_share) {
-            (Some(n), Some(s)) => Some(n + s),
-            _ => None,
+        // The feasibility scan covers every eligible visit in one pass, so
+        // once it has measured anything, the proposable estimate is the
+        // population it estimated and the rescan ETA is that population at the
+        // scan's rate — the new path the `full rescan` figure must reflect
+        // (Issue #321). Before the scan has measured anything the sampled
+        // screen's rates stand in, as they always have.
+        let (proposable_estimate, scored_rescan_hours) = if funnel.scan_estimated.total > 0 {
+            (
+                Some(funnel.scan_estimated.total as f64),
+                rescan_hours(
+                    (Some(hidden as f64), scan_per_hour.neurons),
+                    (Some(synapses as f64), scan_per_hour.synapses),
+                ),
+            )
+        } else {
+            // Measured once and used twice: the estimate published beside the
+            // ETA and the ETA itself must be the same arithmetic, or a reader
+            // could divide one by the rate and not get the other.
+            let neurons = proposable(
+                hidden,
+                funnel.proposed.neurons + funnel.judged.neurons,
+                funnel.visits.neurons,
+            );
+            let synapse_share = proposable(
+                synapses,
+                funnel.proposed.synapses + funnel.judged.synapses,
+                funnel.visits.synapses,
+            );
+            let estimate = match (neurons, synapse_share) {
+                (Some(n), Some(s)) => Some(n + s),
+                _ => None,
+            };
+            let hours = rescan_hours(
+                (neurons, screened_per_hour.neurons),
+                (synapse_share, screened_per_hour.synapses),
+            );
+            (estimate, hours)
         };
-        let scored_rescan_hours = rescan_hours(
-            (neurons, screened_per_hour.neurons),
-            (synapse_share, screened_per_hour.synapses),
-        );
         Self {
             elapsed_ms,
             funnel,
@@ -329,15 +363,21 @@ impl Throughput {
             proposed_per_hour: Rate::per_hour(funnel.proposed, elapsed_ms),
             screened_per_hour,
             full_scored_per_hour: Rate::per_hour(funnel.full_scored, elapsed_ms),
+            scan_estimated_per_hour: scan_per_hour,
             proposable_estimate,
             visit_rescan_hours,
             scored_rescan_hours,
         }
     }
 
+    /// Whether the run measured anything the feasibility scan covered.
+    pub fn scan_measured(&self) -> bool {
+        self.funnel.scan_estimated.total > 0
+    }
+
     /// Whether this run measured anything worth rendering.
     pub fn has_any(&self) -> bool {
-        self.elapsed_ms > 0 && self.funnel.visits.total > 0
+        self.elapsed_ms > 0 && (self.funnel.visits.total > 0 || self.scan_measured())
     }
 
     /// The description lines: the funnel per kind, the rates, then the ETAs.
@@ -345,8 +385,9 @@ impl Throughput {
     /// ```text
     /// funnel:    neurons 9100 visits · 8680 blocked · 0 judged · 420 proposed · 312 screened · 24 scored
     /// funnel:    synapses 31400 visits · 29295 blocked · 0 judged · 2105 proposed · 1840 screened · 60 scored
-    /// rate:      neurons 312 screened/h · synapses 1840 screened/h · full rescan ~0.8h
-    /// eta:       visit rescan ~0.6h · scored rescan ~0.8h · 5013 neurons + 2000 edge visits eligible
+    /// scan:      neurons 10606 estimated · synapses 63212 estimated · 42138 est/h
+    /// rate:      neurons 21000 est/h · synapses 124000 est/h · full rescan ~1.0h
+    /// eta:       visit rescan ~0.6h · scored rescan ~1.0h · 10606 neurons + 63212 edge visits eligible
     /// ```
     ///
     /// `full rescan` on the `rate:` line and `scored rescan` on the `eta:` line
@@ -373,13 +414,32 @@ impl Throughput {
                 self.funnel_clause(VisitKind::Synapse)
             ));
         }
-        out.push(format!(
-            "{:<11}neurons {:.0} screened/h · synapses {:.0} screened/h · full rescan {}",
-            "rate:",
-            self.screened_per_hour.neurons,
-            self.screened_per_hour.synapses,
-            hours_clause(self.scored_rescan_hours)
-        ));
+        if self.scan_measured() {
+            // The scan's own economics: the one-pass exact estimate rate and
+            // the rescan it implies (Issue #321).
+            out.push(format!(
+                "{:<11}neurons {:.0} est/h · synapses {:.0} est/h · full rescan {}",
+                "rate:",
+                self.scan_estimated_per_hour.neurons,
+                self.scan_estimated_per_hour.synapses,
+                hours_clause(self.scored_rescan_hours)
+            ));
+            out.push(format!(
+                "{:<11}neurons {} estimated · synapses {} estimated · {:.0} est/h",
+                "scan:",
+                self.funnel.scan_estimated.neurons,
+                self.funnel.scan_estimated.synapses,
+                self.scan_estimated_per_hour.total
+            ));
+        } else {
+            out.push(format!(
+                "{:<11}neurons {:.0} screened/h · synapses {:.0} screened/h · full rescan {}",
+                "rate:",
+                self.screened_per_hour.neurons,
+                self.screened_per_hour.synapses,
+                hours_clause(self.scored_rescan_hours)
+            ));
+        }
         out.push(format!(
             "{:<11}visit rescan {} · scored rescan {} · {} + {} eligible",
             "eta:",
@@ -612,6 +672,41 @@ mod tests {
         assert!(
             !lines.contains("funnel:    synapses"),
             "no edge was walked, so no edge funnel is claimed: {lines}"
+        );
+    }
+
+    /// When the feasibility scan covered any visit, the `rate:` line reports
+    /// the scan's own one-pass rate and the rescan it implies, and a `scan:`
+    /// line carries the estimated counts (Issue #321).
+    #[test]
+    fn a_scan_measures_the_full_rescan() {
+        let mut f = funnel((100, 0), (90, 0), (10, 0));
+        f.scan_estimated = counts(2000, 4000);
+        let t = Throughput::measured(f, counts(100, 0), counts(0, 0), ONE_HOUR_MS, 2000, 4000);
+        assert!(t.scan_measured());
+        assert_eq!(t.scan_estimated_per_hour.neurons, 2000.0);
+        assert_eq!(t.scan_estimated_per_hour.synapses, 4000.0);
+        // The scan covered every eligible visit, so the proposable estimate is
+        // the population it estimated and the rescan is that population at the
+        // scan's rate — not the screen's.
+        assert_eq!(t.proposable_estimate, Some(6000.0));
+        assert_eq!(t.scored_rescan_hours, Some(2.0));
+        let lines = t.lines().join("\n");
+        assert!(
+            lines.contains(
+                "rate:      neurons 2000 est/h · synapses 4000 est/h · full rescan ~2.0h"
+            ),
+            "{lines}"
+        );
+        assert!(
+            lines.contains(
+                "scan:      neurons 2000 estimated · synapses 4000 estimated · 6000 est/h"
+            ),
+            "{lines}"
+        );
+        assert!(
+            !lines.contains("screened/h"),
+            "the scan wording replaces the screen wording: {lines}"
         );
     }
 

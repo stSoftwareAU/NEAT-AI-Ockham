@@ -10,6 +10,7 @@ use crate::neighbourhood::{
     MIN_NEIGHBOURHOOD_SIZE, NeighbourhoodConfig,
 };
 use crate::ordering::{Ordering, OrderingConfig};
+use crate::scan::DEFAULT_SCAN_BLOCK_RECORDS;
 use crate::screening::{ScreenLadder, ScreenStage};
 use crate::signature::{
     DEFAULT_BAND_BITS, DEFAULT_MAX_BUCKET, DEFAULT_MAX_PARTNERS, DiscoveryConfig,
@@ -112,6 +113,14 @@ pub struct OckhamConfig {
     pub old_corpus_first: Option<bool>,
     /// Cap on records visited by the activation scan; `0` = full corpus (#44).
     pub stats_sample_records: u64,
+    /// Run the exact full-corpus feasibility scan ahead of the sampled screen
+    /// (issue #321). On by default; off measures the screen-only control.
+    pub scan: bool,
+    /// Records held in one scan activation-cache block (issue #321).
+    ///
+    /// Sizes the scan's working set on the host: the block is
+    /// `records × neurons × 4` bytes. Smaller on a memory-tight host.
+    pub scan_block_records: usize,
     /// Offer bounded structural neighbourhood group cuts (issue #108).
     ///
     /// Deliberately opt-in: the experiment adds proposals no single-neuron
@@ -175,6 +184,8 @@ impl Default for OckhamConfig {
             unchecked_first: None,
             old_corpus_first: None,
             stats_sample_records: DEFAULT_SAMPLE_RECORDS,
+            scan: true,
+            scan_block_records: DEFAULT_SCAN_BLOCK_RECORDS,
             group_cuts: false,
             group_max_size: DEFAULT_NEIGHBOURHOOD_SIZE,
             group_proposals: DEFAULT_NEIGHBOURHOOD_PROPOSALS,
@@ -397,6 +408,8 @@ impl OckhamConfig {
             unchecked_first: self.unchecked_first_enabled(),
             old_corpus_first: self.old_corpus_first_enabled(),
             stats_sample_records: self.stats_sample_records,
+            scan: self.scan,
+            scan_block_records: self.scan_block_records,
             group_cuts: self.group_cuts,
             group_max_size: self.neighbourhood_config().effective_size(),
             group_proposals: self.group_proposals,
@@ -474,6 +487,10 @@ pub struct ConfigReport {
     pub old_corpus_first: bool,
     /// Cap on records visited by the activation scan (`0` = full corpus).
     pub stats_sample_records: u64,
+    /// Whether the exact feasibility scan runs ahead of the screen (issue #321).
+    pub scan: bool,
+    /// Records per scan activation-cache block (issue #321).
+    pub scan_block_records: usize,
     /// Whether bounded neighbourhood group cuts are offered (issue #108).
     pub group_cuts: bool,
     /// Hidden neurons in one group proposal (issue #108).

@@ -44,6 +44,7 @@
 //! | injected run-budget clock | [`clock`] | #214 |
 //! | cached-output bundle-ranking experiment (opt-in benchmark) | [`additivity`] | #260 |
 //! | report-only preservation audit (opt-in, never changes acceptance) | [`preservation`] | #264 |
+//! | exact full-corpus feasibility scan | [`scan`] | #321 |
 
 #![warn(missing_docs)]
 
@@ -80,6 +81,7 @@ pub mod prune;
 pub mod reentry;
 pub mod report;
 pub mod run;
+pub mod scan;
 pub mod scorer;
 pub mod screening;
 pub mod sensitivity;

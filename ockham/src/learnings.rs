@@ -1402,6 +1402,24 @@ impl<'a> ScreenTry<'a> {
             blocked_reason: Some(reason),
         }
     }
+
+    /// A visit the feasibility scan covered with an exact predicted Δ
+    /// (Issue #321).
+    ///
+    /// Filed at [`SCREENS_VISIT_FORMAT_VERSION`] under
+    /// [`crate::scan::SCREEN_KIND_ESTIMATED`], a state apart from `scored`:
+    /// the visit counts as checked for coverage, and the prediction — never a
+    /// verdict — rides in the scan's own cache. The full scorer still judges
+    /// every cut the prediction proposes.
+    pub fn estimated(uuid: &'a str) -> Self {
+        Self {
+            uuid,
+            kind: crate::scan::SCREEN_KIND_ESTIMATED,
+            outcome: ScreenOutcomeKind::Loser,
+            version: SCREENS_VISIT_FORMAT_VERSION,
+            blocked_reason: None,
+        }
+    }
 }
 
 /// File screen tries onto `known` and the store. Returns how many were written.
