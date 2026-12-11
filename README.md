@@ -226,7 +226,7 @@ by the next run over the same incumbent only when the creature, corpus, stats
 sample, scorer cost and baseline complexity penalty all match.
 
 A cut whose core prune leaves a hidden or constant source with no outward
-edge is still predicted: core's cleanup then removes only dead structure, so
+edge is predicted (unless its build is skipped for time, below): core's cleanup then removes only dead structure, so
 the output change is the direct cut's, and the scan takes the post-cut
 complexity from the candidate core actually builds for the cut (built in
 parallel). A cut that leaves a hidden target with no inward edge is predicted
@@ -244,8 +244,8 @@ production shape that bound is what keeps the scan inside the run
 (`cargo run --release --example scan_cascade_bench`).
 
 Cuts the scan does not predict are listed as unmodeled and left to the sampled
-sweep: the refused builds above, neurons with a correlated-merge proposal, and
-neurons with no outgoing edge.
+sweep: the refused builds above, the builds skipped for time, neurons with a
+correlated-merge proposal, and neurons with no outgoing edge.
 
 The scan fails loudly rather than estimating anything it cannot compute
 exactly: an unsupported aggregate squash (`HYPOT`, `HYPOTv2`, or any future aggregate

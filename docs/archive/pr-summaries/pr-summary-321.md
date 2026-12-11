@@ -12,7 +12,8 @@ recorded in `ockham/src/scan.rs`:
   stays exact. Only the complexity differs, and the scan now takes it from the
   candidate core builds for the cut (`sweep::propose`, then
   `compute_score_components`). The builds run in parallel with rayon and stop
-  on cancel or at the run deadline.
+  on cancel or at the run deadline, and stop starting at the build budget
+  (see **Bounded builds**).
 - **Target-stranding cuts are now predicted too.** A cut that leaves a hidden
   *target* with no inward edge makes core fold that target. Core folds it at
   the value it computes from no inward edge: its squashed bias, after the

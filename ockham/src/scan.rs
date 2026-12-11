@@ -1213,12 +1213,13 @@ fn build_deadline(started: Instant, deadline: Option<Instant>) -> Option<Instant
     deadline.map(|d| started + d.saturating_duration_since(started) / BUILD_BUDGET_DIVISOR)
 }
 
-/// Take core's post-cut components for every stranding cut (Issue #321).
+/// Take core's post-cut components for the stranding cuts it builds in time
+/// (Issue #321).
 ///
 /// The builds are expensive on a production creature, so they run in parallel;
 /// the results are applied in build order, so the output never depends on
-/// scheduling. A cut core cannot build as predicted moves from `cuts` to
-/// `unmodeled` and `cascade`.
+/// scheduling. A cut core cannot build as predicted, or whose build is skipped
+/// for time (below), moves from `cuts` to `unmodeled` and `cascade`.
 ///
 /// Each build checks `cancel` and `deadline` before it starts, so a run that is
 /// cancelled or past its deadline stops within one build per thread. The clock
