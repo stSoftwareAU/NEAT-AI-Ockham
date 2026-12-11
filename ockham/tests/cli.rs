@@ -76,6 +76,9 @@ fn the_documented_cohort_opt_in_reaches_the_scorer() {
         .arg("--scorer")
         .arg(&scorer)
         .arg("--scorer-arg=--cohort")
+        // The exact feasibility scan covers this flat fixture's one edge, so
+        // this test of the cohort screen path opts out of it (Issue #321).
+        .arg("--scan=false")
         .output()
         .unwrap();
     assert!(out.status.success(), "{}", stderr(&out));
@@ -819,6 +822,103 @@ fn structure_of(path: &Path) -> (usize, usize) {
 
 /// Issue #138: a candidate that removes one synapse and no hidden neuron is
 /// accepted on the full-corpus scorer alone, and every surface accounts for it.
+/// Issue #321: `--scan` covers every eligible visit with an exact prediction
+/// in one pass, files `estimated` coverage records, proposes the promising cut
+/// straight to full scoring and writes the predicted-vs-scored calibration
+/// beside the coverage report.
+#[test]
+fn the_feasibility_scan_estimates_proposes_and_calibrates() {
+    let tmp = tempfile::tempdir().unwrap();
+    let creature = tmp.path().join("creature.json");
+    std::fs::write(&creature, identity_creature_json(1, 1)).unwrap();
+    let train = tmp.path().join("train");
+    std::fs::create_dir(&train).unwrap();
+    // Targets pinned to the input mean: the folded output reads them exactly,
+    // so the scan predicts the single-edge cut as a clear win.
+    write_bin_file(
+        &train.join("0.bin"),
+        &[
+            (vec![1.0f32], vec![1.5f32]),
+            (vec![2.0f32], vec![1.5f32]),
+            (vec![3.0f32], vec![1.5f32]),
+            (vec![4.0f32], vec![1.5f32]),
+        ],
+    )
+    .unwrap();
+    let out_dir = tmp.path().join("out");
+    let learnings = tmp.path().join("learnings");
+    // Scores whatever stems the cohort directory holds: the baseline at 0.91,
+    // every candidate at 0.93 — so the scan's proposal wins the cohort.
+    let scorer = tmp.path().join("stem_scorer");
+    let script = "#!/bin/sh\n\
+dir=\"$1\"\n\
+printf '{'\n\
+first=1\n\
+for f in \"$dir\"/*.json; do\n\
+  stem=$(basename \"$f\" .json)\n\
+  [ \"$first\" -eq 1 ] || printf ','\n\
+  first=0\n\
+  if [ \"$stem\" = baseline ]; then\n\
+    printf '\"baseline\":{\"score\":0.91,\"error\":0.09,\"complexityPenalty\":1e-8,\"recordCount\":4,\"costName\":\"MSE\",\"timeTaken\":0.01}'\n\
+  else\n\
+    printf '\"%s\":{\"score\":0.93,\"error\":0.07,\"complexityPenalty\":1e-8,\"recordCount\":4,\"costName\":\"MSE\",\"timeTaken\":0.01}' \"$stem\"\n\
+  fi\n\
+done\n\
+printf '}'\n";
+    std::fs::write(&scorer, script).unwrap();
+    let mut perms = std::fs::metadata(&scorer).unwrap().permissions();
+    perms.set_mode(0o755);
+    std::fs::set_permissions(&scorer, perms).unwrap();
+    let out = bin()
+        .arg(&creature)
+        .arg(&train)
+        .arg("--output-dir")
+        .arg(&out_dir)
+        .arg("--scorer")
+        .arg(&scorer)
+        .arg("--learnings-dir")
+        .arg(&learnings)
+        .arg("--scan")
+        .arg("--scan-block-records")
+        .arg("16")
+        .arg("--min-improvement")
+        .arg("0.000000001")
+        .arg("--max-experiments")
+        .arg("2")
+        .output()
+        .unwrap();
+    assert!(out.status.success(), "{}", stderr(&out));
+
+    // The journal records the scan and its back-test columns.
+    let journal = std::fs::read_to_string(out_dir.join("experiments.jsonl")).unwrap();
+    assert!(journal.contains("\"record\":\"scan\""), "{journal}");
+    // Coverage: the scan's own lines and the `estimated` state.
+    let coverage = std::fs::read_to_string(out_dir.join("coverage.txt")).unwrap();
+    assert!(coverage.contains("scan:"), "{coverage}");
+    assert!(coverage.contains("est/h"), "{coverage}");
+    let screens = std::fs::read_dir(learnings.join("screens"))
+        .unwrap()
+        .filter_map(|e| e.ok())
+        .map(|e| std::fs::read_to_string(e.path()).unwrap())
+        .collect::<String>();
+    assert!(screens.contains("\"kind\":\"estimated\""), "{screens}");
+    // The proposal went to full scoring and the cohort's verdict is compared
+    // against the prediction.
+    let calibration = std::fs::read_to_string(out_dir.join("scan-calibration.jsonl")).unwrap();
+    assert!(!calibration.trim().is_empty(), "a calibration row is filed");
+    let row: serde_json::Value = serde_json::from_str(calibration.lines().next().unwrap()).unwrap();
+    assert!(row.get("predictedDeltaScore").is_some(), "{row}");
+    assert!(row.get("scoredDelta").is_some(), "{row}");
+    // A scan cache exists for the next run to reuse.
+    assert!(
+        std::fs::read_dir(out_dir.join("workspace"))
+            .unwrap()
+            .filter_map(|e| e.ok())
+            .any(|e| e.file_name().to_string_lossy().starts_with("scan.v")),
+        "the scan cache is written"
+    );
+}
+
 #[test]
 fn a_pure_synapse_win_is_accepted_and_reported_end_to_end() {
     let tmp = tempfile::tempdir().unwrap();
@@ -853,6 +953,7 @@ fn a_pure_synapse_win_is_accepted_and_reported_end_to_end() {
         .arg("60")
         .arg("--candidate-log")
         .arg(out_dir.join("candidates.jsonl"))
+        .arg("--scan=false")
         .output()
         .unwrap();
     assert!(out.status.success(), "{}", stderr(&out));

@@ -424,6 +424,10 @@ pub fn summarise(paths: &[impl AsRef<Path>]) -> Result<Report, String> {
                     report.experiments += 1;
                     candidates_seen += candidates as u64;
                 }
+                // A scan event is not an experiment: it covers every eligible
+                // visit in one pass and its economics ride in the throughput
+                // lines, not the experiment count.
+                Event::Scan { .. } => {}
                 Event::SweepRestart { .. } => report.sweep_restarts += 1,
                 Event::Cascade {
                     kind,

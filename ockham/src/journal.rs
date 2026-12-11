@@ -82,6 +82,35 @@ pub enum Event {
         /// Distinct UUIDs this run had newly screened when it restarted.
         newly_screened: usize,
     },
+    /// One feasibility scan over the incumbent (Issue #321).
+    ///
+    /// Written once per incumbent the scan covers: predictions for every
+    /// eligible visit, what it cost, and how well it back-tested against the
+    /// learnings cache. A scan that fails ends the run with its error and
+    /// writes no event. The one scan that is skipped instead is a post-accept
+    /// re-scan that does not fit the remaining budget: that incumbent writes no
+    /// event either, and the run continues on the sampled sweep alone, with a
+    /// warning.
+    Scan {
+        /// Visits the scan predicted a Δ for.
+        predicted: usize,
+        /// Visits the scan could not model (merge-eligible, blocked).
+        unmodeled: usize,
+        /// Visits whose prediction clears `--min-improvement`.
+        promising: usize,
+        /// Records the scan read.
+        records: u64,
+        /// Scan wall time (ms).
+        ms: u64,
+        /// Baseline error the scan's own forward pass measured.
+        baseline_error: f64,
+        /// Back-test rows matched against recorded verdicts.
+        back_test_rows: usize,
+        /// Back-test mean absolute gap.
+        back_test_gap: f64,
+        /// Back-test AUC (`0.5` when a class is missing).
+        back_test_auc: f64,
+    },
     /// Sampled screen result.
     Screen {
         /// Sampled winners promoted to full scoring.

@@ -137,6 +137,16 @@ known-good creature
 corpus-seeded, hash-keyed ordering of visits — hidden neurons and synapses (random control by default)
         │
         ▼
+exact full-corpus feasibility scan (`--scan`) — one pass over cached
+activations predicts a full-corpus Δscore for every eligible visit
+        │
+        ▼
+every cut predicted at or above `--min-improvement`, best first
+        │
+        └── full-corpus scoring straight away — the sampled screen only ever
+            sees the rest
+        │
+        ▼
 ~100 pruning candidates
         │
         ├── mean-activation bias compensation
@@ -170,6 +180,73 @@ full-corpus NEAT-AI-scorer vs current Ockham incumbent
 At re-entry time, Ockham's best can optionally be compared with the **latest
 external/global champion** in a fresh same-call full-corpus scorer comparison.
 Only a genuine frontier win is emitted as population-ready.
+
+
+## Exact feasibility scan
+
+The screen samples; the scan computes. One pass over the whole corpus produces
+a full-corpus predicted Δerror for **every** eligible visit — every
+single-synapse cut and every hidden-neuron ablation — and converts it to a
+predicted Δscore with the scorer's own formula
+(`1 - error - complexityPenalty - versionPenalty`, shared from
+`neat_core::score`). The sampled screen and the full-corpus scorer keep their
+authority unchanged: the scan only proposes and ranks; the scorer alone
+accepts.
+
+How it works:
+
+1. The incumbent is compiled once through `neat_core::compile_creature`, and
+   the exact forward-pass layout is read back — per-neuron squash, bias and
+   synapse span, per-synapse source, weight and role, in the order the
+   compiled forward pass walks them.
+2. The incumbent's activations are cached for one block of records (one f32
+   per neuron per record; the block is sized by `--scan-block-records`, the
+   default of 8192 records is about 350 MB on the production creature).
+3. Each cut is modelled the way Ockham applies it: an edge removal folds
+   `w·μ` into an ordinary target's bias and drops the term at an aggregate
+   target; a constant substitution keeps the edge with the source replaced by
+   its mean; an identity collapse changes no activation at all.
+4. The perturbation propagates exactly, topologically, through only the
+   neurons that changed — ordinary squashes recompute their weighted sum in
+   compiled order, an `IF` re-selects its branch on `condition_sum > 0.0`
+   exactly as the forward pass does, `MINIMUM`/`MAXIMUM`/`MEAN` recompute over
+   their inputs — and stops as soon as a change is exactly `0.0`.
+5. The per-record error change is `neat_core::loss::mse_record` on the new
+   outputs minus `neat_core::loss::mse_record` on the old ones, accumulated in
+   f64. The complexity change is `neat_core::score::complexity_penalty` over
+   the post-cut score components minus the incumbent's, under the growth cost
+   inferred from the run's own authoritative baseline. The predicted Δscore
+   combines the two under the shared formula.
+
+Every visit the scan covers is filed as **checked** under a distinct
+`estimated` state — never confused with `scored` — and every cut predicted at
+or above `--min-improvement` goes to full-corpus scoring, best first. The
+predictions are cached under `workspace/scan.v*.json`. A cached file is reused
+by the next run over the same incumbent only when the creature, corpus, stats
+sample, scorer cost and baseline complexity penalty all match.
+
+Cuts the scan does not predict are listed as unmodeled and left to the sampled
+sweep: a cut whose core prune would also cascade (it leaves a hidden or
+constant neuron with no outward edge, or a hidden neuron with no inward edge;
+`cascade_unmodeled` in the cache), neurons with a correlated-merge proposal,
+and neurons with no outgoing edge.
+
+The scan fails loudly rather than estimating anything it cannot compute
+exactly: an unsupported aggregate squash (`HYPOT`, `HYPOTv2`, or any future aggregate
+it does not model), a
+recurrent creature, or a scorer cost other than `MSE`/`RMSE` ends the run with
+a clear error. `--scan=false` runs the screen-only control. There is no
+gradient anywhere in this path: `neat_core::derivative::apply_derivative`'s
+zero for aggregates is never consulted. A scan that reaches the run deadline
+or a cancel ends the run gracefully, as `timeout` or `cancelled`.
+
+Calibration is reported, never tuned away. Every cut the scan proposes and the
+cohort full-scores is compared against its prediction in
+`scan-calibration.jsonl` (predicted Δ, scored Δ, gap); a gap beyond 1e-7 is
+warned about as a bug to fix. Previously full-scored single-synapse cuts in
+the learnings cache are replayed against the predictions and reported as a
+back-test (rows, mean/max gap, AUC) in the journal's `scan` record and the
+run log.
 
 ## Two kinds of winning
 
@@ -1558,7 +1635,7 @@ flowchart LR
     C --> A["applied"]
     K --> E1["visit rescan ETA<br/>population / visits per hour"]
     V --> E1
-    S --> E2["scored rescan ETA<br/>proposable / screened per hour"]
+    S --> E2["scored rescan ETA<br/>proposable / screened per hour, or the scan's own estimated per hour"]
 ```
 
 ### The GRQ commit-description contract
@@ -1669,7 +1746,10 @@ eta:       visit rescan ~0.2h · scored rescan ~0.8h · 5013 neurons + 2000 edge
   `visits:` line above it is — and each names every stage separately, so
   `visited`, `proposed`, `screened` and `scored` can never be read as the same
   figure. `rate:` is the compact GRQ line: the per-kind screened-per-hour
-  figures and the full rescan ETA — the same figure `eta:` names `scored
+  figures and the full rescan ETA — or, when a feasibility scan computed on
+  the run, the scan's own estimated-per-hour figures over the time those scans
+  took, beneath a `scan:` line that names the counts it estimated (a scan
+  served wholly from the cache leaves the screen's lines in place) — the same figure `eta:` names `scored
   rescan`, carried alone so a reader of the subject line has it. `eta:` carries
   both rescan estimates beside the eligible population they are over, renders
   `unknown` — never a zero — for an estimate nothing was measured for, and
@@ -2177,6 +2257,8 @@ Common options:
 | `--learnings-replay` | `0` | Max known-win UUIDs to replay before the random sweep; `0` = all still present on the incumbent. |
 | `--max-consecutive-scorer-failures` | `3` | Abort after this many consecutive scorer failures. |
 | `--min-improvement` | `1e-6` | Strict authoritative improvement required locally. A [ranked edge](#ranked-edges) needs only a strictly higher full-corpus score. |
+| `--scan` | `on` | Run the exact full-corpus [feasibility scan](#exact-feasibility-scan) ahead of the sampled screen. A bare `--scan` turns it on; `--scan=false` runs the screen-only control (the `=` form is required). |
+| `--scan-block-records` | `8192` | Records held in one scan activation-cache block. Sizes the scan's working set at `records × neurons × 4` bytes per block. |
 | `--seed` | corpus-derived | Sweep seed. When absent it is `exploration_seed(corpus identity)` — the first 8 bytes of a domain-separated SHA-256 of the training corpus identity — so every run over the same corpus walks the same order on any host and a new corpus scrambles it. An explicit value overrides it; the seed is printed and journalled, so passing a recorded seed back replays the order. |
 | `--unchecked-first` | on with `--learnings-dir`, off without | Screen never-checked neurons first, then recycle the stalest; see [Unchecked-first selection](#unchecked-first-selection). Set `--unchecked-first=false` to skip the coverage blocks; the seeded walk still alternates with the age order, so a short budget reaches past a long ranked prefix. |
 | `--old-corpus-first` | on with `--learnings-dir`, off without | Read what older corpus epochs learnt: check the hidden neurons they once removed before the rest, and replay their confirmed winners early as hypotheses; see [Old-corpus priority](#old-corpus-priority). Evidence only — every one is re-scored against the current corpus, and no historical record can suppress or accept a cut. Set `--old-corpus-first=false` to disable. |
@@ -3104,6 +3186,7 @@ NEAT-AI-Ockham/
 │       ├── signature.rs       # behavioural signatures + correlated-pair discovery
 │       ├── merge.rs           # correlated-neuron merging
 │       ├── blocked.rs         # blocked-reason codes + per-epoch breakdown
+│       ├── scan.rs            # exact full-corpus feasibility scan (Issue #321)
 │       ├── sweep.rs           # seeded neuron + synapse visit sweep + 5% screen
 │       ├── screening.rs       # progressive adaptive screening ladder
 │       ├── promote.rs         # full-score winners + bundles

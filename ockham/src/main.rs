@@ -137,6 +137,21 @@ struct Cli {
     /// Records sampled for hidden-neuron activation statistics; 0 scans the whole corpus.
     #[arg(long, default_value_t = DEFAULT_SAMPLE_RECORDS)]
     stats_sample_records: u64,
+    /// Run the exact full-corpus feasibility scan ahead of the sampled screen
+    /// (issue #321). It predicts a full-corpus Δscore for every eligible visit
+    /// in one pass and proposes the promising ones to full scoring, best first;
+    /// only the scorer accepts. `--scan=false` runs the screen-only control.
+    #[arg(
+        long,
+        num_args = 0..=1,
+        require_equals = true,
+        default_missing_value = "true"
+    )]
+    scan: Option<bool>,
+    /// Records held in one scan activation-cache block (issue #321). Sizes the
+    /// scan's working set: `records × neurons × 4` bytes per block.
+    #[arg(long, default_value_t = neat_ai_ockham::scan::DEFAULT_SCAN_BLOCK_RECORDS)]
+    scan_block_records: usize,
     /// Propose removing one of two hidden neurons whose sampled behaviour
     /// correlates at least this strongly, compensating through the survivor.
     /// Omitted: correlated-neuron merging is off and no probes are retained.
@@ -403,6 +418,8 @@ fn main() -> ExitCode {
         unchecked_first: cli.unchecked_first,
         old_corpus_first: cli.old_corpus_first,
         stats_sample_records: cli.stats_sample_records,
+        scan: cli.scan.unwrap_or(true),
+        scan_block_records: cli.scan_block_records,
         merge_correlation: cli.merge_correlation,
         merge_probes: cli.merge_probes,
         merge_band_bits: cli.merge_band_bits,
