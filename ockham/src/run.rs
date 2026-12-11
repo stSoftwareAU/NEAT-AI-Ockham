@@ -3305,9 +3305,10 @@ fn run_feasibility_scan(
     let scan_ms = outcome.ms;
 
     // The scan's own forward pass must read the same error the scorer
-    // reported — the acceptance criterion's calibration floor.
+    // reported, to the same f32 accumulation noise as every cut: a gap beyond
+    // `CALIBRATION_WARN_GAP` is warned about as a bug, never a wider tolerance.
     let gap = (outcome.baseline_error - baseline.error).abs();
-    if gap > 1e-4 {
+    if gap > crate::scan::CALIBRATION_WARN_GAP {
         log::warn(&format!(
             "scan: baseline error gap {gap:.3e} (scan {} vs scorer {}) — the scan's forward \
              pass disagrees with the scorer",
