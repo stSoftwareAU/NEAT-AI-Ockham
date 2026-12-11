@@ -242,6 +242,13 @@ pub struct NeuronMerge {
     pub bias_updates: Vec<(String, f64, f64)>,
     /// Survivor edges written or merged.
     pub absorbed: Vec<AbsorbedSynapse>,
+    /// Exact signed-zero edges the canonical zero finalisation removed after
+    /// the edit (Issue #304): an absorbed weight that cancelled to `±0.0`
+    /// (`w + share == 0`, or an underflow). Reported so the operation stays
+    /// truthful when edges vanish; never an epsilon — the shared core rule
+    /// owns the zero.
+    #[serde(default)]
+    pub removed_zero_edges: usize,
     /// Neurons removed (the requested one first, then core's cleanup).
     pub removed_neurons: Vec<RemovedNeuron>,
     /// Structure before the transform.
@@ -361,6 +368,22 @@ pub fn merge_correlated(
     // Core's cleanup folds into weights, not target biases, so `bias_updates`
     // carries only the compensation above; the neurons it removes are recorded.
     removed_neurons.extend(core_cleanup(&mut working).map_err(MergeSkip::Invalid)?);
+    // The canonical zero finalisation (Issue #304): the absorbed weight can
+    // cancel to an exact ±0.0 edge (`w + share == 0`, or an underflow) that
+    // contributes nothing; the scorer must not be asked to judge redundant
+    // structure, so core's role-aware zero prune (released #893) removes it
+    // once per completed edit. Genuinely required roles and zero terms that
+    // count (a MEAN denominator) survive untouched — the shared rule, not a
+    // local one.
+    let zero_prune = neat_core::prune_zero_weight_synapses(&working);
+    let removed_zero_edges = zero_prune.removed_zero_synapses;
+    if removed_zero_edges > 0 {
+        working = zero_prune.creature;
+    }
+    // A pruned edge can strand its source with nothing left to read it; the
+    // cleanup fixed point (the shared #894 recursive compaction) removes that
+    // dead structure rather than leaving an invalid creature behind.
+    removed_neurons.extend(core_cleanup(&mut working).map_err(MergeSkip::Invalid)?);
     sort_synapses_canonically(&mut working);
 
     let after = StructureSnapshot::of(&working);
@@ -381,6 +404,7 @@ pub fn merge_correlated(
         transform_class: TransformClass::Approximate,
         bias_updates,
         absorbed,
+        removed_zero_edges,
         removed_neurons,
         before,
         after,
@@ -697,6 +721,89 @@ mod tests {
     /// The structural invariant: a merge deletes a whole neuron and writes
     /// back at most one edge per outgoing synapse it deleted, so however wide
     /// the fan-out, growth units fall.
+    /// Issue #304: a compensation share that cancels the survivor's edge to
+    /// exactly ±0.0 must not be emitted. The canonical zero finalisation
+    /// removes it, the report stays truthful, and the prediction is unchanged
+    /// because the pair computes the same function.
+    #[test]
+    fn a_cancelled_absorbed_weight_is_pruned_and_reported() {
+        // h_a and h_b compute the same function; the relation scale -1 folds
+        // h_b's contribution into h_a as a share of exactly -2.0, which
+        // cancels h_a's own +2.0 edge to zero.
+        let parent = twin_creature("IDENTITY");
+        let before = outputs(&parent, &[-1.0, 0.0, 1.0]);
+        let result = merge_correlated(
+            &parent,
+            "h_a",
+            "h_b",
+            LinearRelation {
+                scale: -1.0,
+                offset: 0.0,
+            },
+        )
+        .expect("the merge builds");
+        // The report records the cancellation truthfully…
+        let absorbed_edge = result
+            .absorbed
+            .iter()
+            .find(|edge| edge.to_uuid == "output-0")
+            .expect("the output edge is absorbed");
+        assert_eq!(absorbed_edge.removed_weight, -0.75);
+        assert_eq!(absorbed_edge.added_weight, 0.75);
+        assert_eq!(absorbed_edge.weight_after, 2.75);
+        assert!(absorbed_edge.merged);
+        // …and the cancellation case is its own fixture: make the share cancel
+        // the survivor edge exactly.
+        let cancelling = creature(
+            1,
+            1,
+            vec![
+                neuron("hidden", "h_a", 0.25, Some("IDENTITY")),
+                neuron("hidden", "h_b", 0.25, Some("IDENTITY")),
+                neuron("hidden", "h_keep", 0.0, Some("IDENTITY")),
+                neuron("output", "output-0", 0.5, Some("IDENTITY")),
+            ],
+            vec![
+                synapse("input-0", "h_a", 1.5),
+                synapse("input-0", "h_b", 1.5),
+                synapse("input-0", "h_keep", 0.25),
+                synapse("h_a", "output-0", 2.0),
+                synapse("h_b", "output-0", -2.0),
+                synapse("h_keep", "output-0", 1.0),
+            ],
+        );
+        let before_c = outputs(&cancelling, &[-1.0, 0.0, 1.0]);
+        let merged = merge_correlated(
+            &cancelling,
+            "h_a",
+            "h_b",
+            LinearRelation {
+                scale: 1.0,
+                offset: 0.0,
+            },
+        )
+        .expect("the cancelling merge builds");
+        assert_eq!(
+            merged.removed_zero_edges, 1,
+            "the exact cancellation must be reported: {:?}",
+            merged.absorbed
+        );
+        assert!(
+            merged.creature.synapses.iter().all(|syn| syn.weight != 0.0),
+            "{:?}",
+            merged.creature.synapses
+        );
+        // The pair computed the same function, so the outputs are unchanged.
+        let after_c = outputs(&merged.creature, &[-1.0, 0.0, 1.0]);
+        for (i, (b, a)) in before_c.iter().zip(&after_c).enumerate() {
+            assert!((b - a).abs() < 1e-6, "record {i}: {b} vs {a}");
+        }
+        // Idempotence: a second finalisation pass removes nothing.
+        let again = neat_core::prune_zero_weight_synapses(&merged.creature);
+        assert_eq!(again.removed_zero_synapses, 0);
+        let _ = (before, result);
+    }
+
     #[test]
     fn a_wide_fan_out_merge_still_shrinks_the_creature() {
         let outs = 12usize;
