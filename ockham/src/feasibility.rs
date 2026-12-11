@@ -467,6 +467,23 @@ pub fn scan_cut(
     })
 }
 
+/// Run every cut through the same cached block, in parallel (Issue #321).
+///
+/// Each cut reads the block immutably and owns its scratch buffers, so the
+/// scans fan out with rayon inside the block; results come back in the input
+/// order, one `Result` per cut — a refused cut (an unsupported squash, a
+/// phantom edge) fails loudly on its own without dropping its neighbours.
+pub fn scan_cuts(
+    network: &CompiledNetwork,
+    block: &ActivationBlock,
+    cuts: &[Cut],
+) -> Vec<Result<CutDelta, ScanError>> {
+    use rayon::prelude::*;
+    cuts.par_iter()
+        .map(|cut| scan_cut(network, block, cut))
+        .collect()
+}
+
 /// Recompute one neuron's activation exactly, with an optional dropped edge.
 ///
 /// `override_edge` is `(global synapse index, folded bias)`. The accumulation
@@ -858,6 +875,45 @@ mod tests {
         let act = [0.5f32, 0.0f32];
         let err = recompute_neuron(&neurons, &synapses, &act, 1, 1, None).unwrap_err();
         assert!(err.to_string().contains("not implemented exactly"), "{err}");
+    }
+
+    #[test]
+    fn scan_cuts_runs_every_cut_in_parallel_with_results_in_order() {
+        let creature_json = creature(
+            2,
+            1,
+            vec![
+                neuron("hidden", "h1", 0.25, Some("IDENTITY")),
+                neuron("output", "output-0", 0.0, Some("IDENTITY")),
+            ],
+            vec![
+                synapse("input-0", "h1", 1.0),
+                synapse("input-1", "h1", -0.5),
+                synapse("h1", "output-0", 2.0),
+            ],
+        );
+        let records: Vec<(Vec<f32>, Vec<f32>)> = (0..40)
+            .map(|i| (vec![i as f32 * 0.01, -i as f32 * 0.005], vec![0.4]))
+            .collect();
+        let mut network = compile_creature(&creature_json).unwrap();
+        let block = ActivationBlock::build(&mut network, creature_json.output, &records).unwrap();
+        let cuts = vec![
+            Cut::synapse(&network, &creature_json, "input-0", "h1", 0.2).unwrap(),
+            Cut::synapse(&network, &creature_json, "input-1", "h1", 0.35).unwrap(),
+            Cut::neuron(&network, &creature_json, "h1", 0.0).unwrap(),
+        ];
+        let parallel = scan_cuts(&network, &block, &cuts);
+        assert_eq!(parallel.len(), cuts.len());
+        for (i, result) in parallel.iter().enumerate() {
+            let sequential = scan_cut(&network, &block, &cuts[i]).unwrap();
+            let delta = result.as_ref().unwrap();
+            assert_eq!(
+                delta.delta_error.to_bits(),
+                sequential.delta_error.to_bits(),
+                "parallel row {i} matches the sequential scan"
+            );
+            assert_eq!(delta.recomputes, sequential.recomputes, "row {i}");
+        }
     }
 
     #[test]
