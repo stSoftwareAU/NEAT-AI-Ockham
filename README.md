@@ -229,8 +229,10 @@ A cut whose core prune leaves a hidden or constant source with no outward
 edge is still predicted: core's cleanup then removes only dead structure, so
 the output change is the direct cut's, and the scan takes the post-cut
 complexity from the candidate core actually builds for the cut (built in
-parallel). If core's build fails, differs from the modelled transform, or
-folds a neuron or downgrades an `IF`, the cut is unmodeled instead.
+parallel). If core refuses the cut, proposes a different kind of candidate,
+folds a neuron, or rewrites an `IF` (a static flatten or a restored role), the
+cut is unmodeled instead; a core failure to score the built candidate fails the
+scan.
 
 Cuts the scan does not predict are listed as unmodeled and left to the sampled
 sweep: a cut that leaves a hidden target with no inward edge (core folds it

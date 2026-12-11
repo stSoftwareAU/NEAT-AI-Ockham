@@ -1121,26 +1121,39 @@ struct PendingSource {
     kind: CandidateKind,
 }
 
-/// Core's post-cut components for one source-stranding cut, or `None` when the
-/// prediction must be refused: the sweep proposes nothing, proposes another
-/// kind, or core folds a neuron or downgrades an `IF`, which the propagator does
-/// not model.
+/// Core's post-cut components for one source-stranding cut (Issue #321).
+///
+/// Returns `Ok(None)` when the prediction must be refused, which is when:
+/// - the sweep refuses the cut (`propose` fails; the sweep reports why),
+/// - the sweep proposes a different kind of candidate,
+/// - core folds a neuron,
+/// - core downgrades an `IF`, or flattens one statically, or restores a role on
+///   one, which the propagator does not model.
+///
+/// Failing to score the built candidate is `Err`, not a refusal.
 fn core_after(
     creature: &CreatureExport,
     stats: &ActivationStats,
     merges: &MergeIndex,
     pending: &PendingSource,
-) -> Option<ScoreComponents> {
-    let proposed = propose(creature, stats, merges, &pending.uuid).ok()?;
+) -> Result<Option<ScoreComponents>, ScanError> {
+    let Ok(proposed) = propose(creature, stats, merges, &pending.uuid) else {
+        return Ok(None);
+    };
     if proposed.kind != pending.kind {
-        return None;
+        return Ok(None);
     }
     if let Some(detail) = &proposed.prune
-        && (!detail.folded_neurons.is_empty() || !detail.downgraded_if_neurons.is_empty())
+        && (!detail.folded_neurons.is_empty()
+            || !detail.downgraded_if_neurons.is_empty()
+            || !detail.static_if_neurons.is_empty()
+            || !detail.restored_if_roles.is_empty())
     {
-        return None;
+        return Ok(None);
     }
-    compute_score_components(&proposed.creature).ok()
+    compute_score_components(&proposed.creature)
+        .map(Some)
+        .map_err(|e| ScanError::Score(format!("visit {}: {e}", pending.uuid)))
 }
 
 /// Take core's post-cut components for every source-stranding cut (Issue #321).
@@ -1149,6 +1162,12 @@ fn core_after(
 /// the results are applied in build order, so the output never depends on
 /// scheduling. A cut core cannot build as predicted moves from `cuts` to
 /// `unmodeled` and `cascade`, the same routing as a target stranding.
+///
+/// Each build checks `cancel` and `deadline` before it starts, so a run that is
+/// cancelled or past its deadline stops within one build per thread. The clock
+/// is `Sync`, so the deadline is checked inside the parallel map too. The first
+/// error in build order is returned.
+#[allow(clippy::too_many_arguments)]
 fn resolve_source_cuts(
     creature: &CreatureExport,
     stats: &ActivationStats,
@@ -1157,11 +1176,24 @@ fn resolve_source_cuts(
     pending: &[PendingSource],
     unmodeled: &mut Vec<String>,
     cascade: &mut Vec<String>,
-) {
-    let built: Vec<Option<ScoreComponents>> = pending
+    cancel: &CancelToken,
+    clock: &dyn Clock,
+    deadline: Option<Instant>,
+) -> Result<(), ScanError> {
+    let built = pending
         .par_iter()
-        .map(|p| core_after(creature, stats, merges, p))
-        .collect();
+        .map(|p| {
+            if cancel.is_cancelled() {
+                return Err(ScanError::Cancelled);
+            }
+            if deadline.is_some_and(|d| clock.now() >= d) {
+                return Err(ScanError::Deadline);
+            }
+            core_after(creature, stats, merges, p)
+        })
+        .collect::<Vec<_>>()
+        .into_iter()
+        .collect::<Result<Vec<_>, _>>()?;
     let mut refused = vec![false; cuts.len()];
     for (p, after) in pending.iter().zip(built) {
         match after {
@@ -1178,6 +1210,7 @@ fn resolve_source_cuts(
         .zip(refused)
         .filter_map(|(cut, refused)| (!refused).then_some(cut))
         .collect();
+    Ok(())
 }
 
 /// Build every cut model for the incumbent (Issue #321).
@@ -1193,13 +1226,18 @@ fn resolve_source_cuts(
 ///
 /// A cut that strands only a source keeps its direct model, and its post-cut
 /// components are replaced with core's own once every build is in
-/// ([`resolve_source_cuts`]).
+/// ([`resolve_source_cuts`]), which fails with [`ScanError::Cancelled`] or
+/// [`ScanError::Deadline`] when `cancel` or `deadline` trips first.
+#[allow(clippy::too_many_arguments)]
 fn build_cuts(
     creature: &CreatureExport,
     view: &CompiledView,
     stats: &ActivationStats,
     merges: &MergeIndex,
     base: &ScoreComponents,
+    cancel: &CancelToken,
+    clock: &dyn Clock,
+    deadline: Option<Instant>,
 ) -> Result<BuiltCuts, ScanError> {
     let mut cuts = Vec::new();
     let mut unmodeled = Vec::new();
@@ -1465,7 +1503,10 @@ fn build_cuts(
         &pending,
         &mut unmodeled,
         &mut cascade,
-    );
+        cancel,
+        clock,
+        deadline,
+    )?;
     Ok((cuts, unmodeled, cascade))
 }
 
@@ -1667,8 +1708,16 @@ pub fn scan_feasibility(
     }
 
     let view = CompiledView::build(incumbent)?;
-    let (cuts, unmodeled, cascade_unmodeled) =
-        build_cuts(incumbent, &view, stats, merges, &components)?;
+    let (cuts, unmodeled, cascade_unmodeled) = build_cuts(
+        incumbent,
+        &view,
+        stats,
+        merges,
+        &components,
+        cancel,
+        clock,
+        deadline,
+    )?;
     // The incumbent's complexity under the inferred growth cost; every cut's
     // Δcomplexity is the post-cut complexity less this.
     let before_complexity = complexity_penalty(&components, growth_cost);
@@ -2097,7 +2146,8 @@ mod tests {
                 synapse("input-0", "h_mean", 2.0),
                 synapse("h_mean", "output-0", 1.0),
                 // h_src keeps a second outward edge, so the cut strands nothing
-                // and stays a prediction (a stranded source is routed to the sweep).
+                // and the second edge keeps it a direct prediction without core's
+                // cascade.
                 synapse("h_src", "output-0", 0.5),
             ],
         );
