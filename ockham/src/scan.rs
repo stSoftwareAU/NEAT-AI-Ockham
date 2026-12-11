@@ -86,8 +86,11 @@ pub const DEFAULT_SCAN_BLOCK_RECORDS: usize = 8_192;
 /// Version 3: cascading cuts are no longer predicted, and `baseline_error` is
 /// finalised under the cost, so v2 caches carry figures v3 must not supply.
 /// Version 4: a cut that strands only a source is predicted with core's own
-/// post-cut components, so v3 caches route it as unmodeled.
-pub const SCAN_FORMAT_VERSION: u32 = 4;
+/// post-cut components, so v3 caches route it as unmodeled. Version 5: a cut
+/// that strands a hidden target is predicted the same way (core folds the
+/// target at the value the propagator gives it), so v4 caches route it as
+/// unmodeled.
+pub const SCAN_FORMAT_VERSION: u32 = 5;
 
 /// The screen-cache kind every scanned visit files (Issue #321).
 ///
@@ -123,6 +126,9 @@ pub enum ScanError {
     },
     /// The scorer's cost function is not `MSE` or `RMSE`.
     UnsupportedCost(String),
+    /// The scorer reported no cost function, so the scan cannot know whether
+    /// its error is an `MSE` mean or an `RMSE`; it is never assumed.
+    CostNotReported,
     /// A magnitude or squash complexity penalty core would charge could not be
     /// computed, so a cut's complexity change cannot be exact.
     Score(String),
@@ -155,6 +161,12 @@ impl std::fmt::Display for ScanError {
                 f,
                 "scorer cost `{cost}` is not supported by the exact scan (only MSE and RMSE \
                  are); refuse rather than estimate (--scan=false to run without the scan)"
+            ),
+            ScanError::CostNotReported => write!(
+                f,
+                "the scorer reported no cost function, so the exact scan cannot tell an MSE \
+                 error from an RMSE one; refuse rather than assume (--scan=false to run without \
+                 the scan)"
             ),
             ScanError::Score(m) => write!(f, "cannot compute a complexity penalty: {m}"),
             ScanError::Compile(m) => write!(f, "cannot compile the incumbent: {m}"),
@@ -209,9 +221,8 @@ pub struct Prediction {
     /// scorer's own formula and this run's inferred growth cost.
     pub delta_score: f64,
     /// Structural Δ in scorer growth units (`hidden + synapses / 10`), negative
-    /// when the cut removes structure. A cut that strands a source carries
-    /// core's own post-cut counts; a cut that strands a target is not predicted
-    /// at all (it is listed in [`ScanOutcome::cascade_unmodeled`]).
+    /// when the cut removes structure. A cut that strands a source or a hidden
+    /// target carries core's own post-cut counts.
     pub growth_units_delta: f64,
     /// Records on which the perturbation reached at least one output.
     pub records_touched: u64,
@@ -248,15 +259,17 @@ pub struct ScanOutcome {
     /// Records the scan read.
     pub record_count: u64,
     /// Baseline error the scan's own forward pass measured, finalised under the
-    /// cost the way the scorer reports it: the MSE mean for `MSE` (or no cost),
+    /// cost the way the scorer reports it: the MSE mean for `MSE`,
     /// its square root for `RMSE`. Comparable with the scorer's baseline error.
     pub baseline_error: f64,
     /// Authoritative baseline error the scorer reported, for the gap check.
     pub scored_baseline_error: f64,
     /// Growth cost inferred from the authoritative baseline.
     pub growth_cost: f64,
-    /// The scorer's cost name the predictions were computed under (`None`
-    /// reads as MSE). Predicted Δerror depends on it, so a cache must match it.
+    /// The scorer's cost name the predictions were computed under. A scan
+    /// refuses a scorer that reports none ([`ScanError::CostNotReported`]), so
+    /// only a pre-v5 cache can hold `None`, and it is never read. Predicted
+    /// Δerror depends on it, so a cache must match it.
     #[serde(default)]
     pub cost_name: Option<String>,
     /// The authoritative baseline complexity penalty the growth cost was
@@ -269,10 +282,10 @@ pub struct ScanOutcome {
     /// Visits the scan could not model; they stay on the sweep path.
     pub unmodeled: Vec<String>,
     /// The subset of [`Self::unmodeled`] routed there with the reason
-    /// `cascade`: the applied prune would make core's cleanup fold a hidden
-    /// target left with no inward edge into a constant, a behaviour rewrite the
-    /// scan does not model. A cut that only strands a source is predicted
-    /// unless core's build refuses it, and a refused one is listed here too.
+    /// `cascade`: a cut that strands a source or a hidden target, whose core
+    /// build is refused or does a rewrite the scan does not model (a fold of a
+    /// neuron the cut does not strand, or an `IF` rewrite; see [`core_after`]).
+    /// A stranding cut core builds as modelled is predicted, not listed here.
     #[serde(default)]
     pub cascade_unmodeled: Vec<String>,
     /// Back-test against recorded single-synapse verdicts.
@@ -967,8 +980,13 @@ fn penalty_of(value: f64) -> Result<f64, ScanError> {
 ///
 /// Core keeps its per-squash table private, so the figure is read from core's
 /// own [`compute_score_components`] over a one-neuron probe; Ockham holds no
-/// copy of the table.
+/// copy of the table. Core's scoring charges a name it cannot parse nothing,
+/// so the name is parsed first and an unknown one is a [`ScanError::Score`],
+/// never a zero penalty.
 fn core_squash_penalty(squash: Option<&str>) -> Result<f64, ScanError> {
+    if let Some(name) = squash {
+        parse_squash_name(name).map_err(|e| ScanError::Score(format!("squash {name:?}: {e}")))?;
+    }
     let probe = CreatureExport {
         input: 1,
         output: 1,
@@ -990,10 +1008,10 @@ fn core_squash_penalty(squash: Option<&str>) -> Result<f64, ScanError> {
 }
 
 /// One cut's direct structural change, in the terms core's complexity formula
-/// reads (Issue #321). A cut that strands a target is never built into a model
-/// ([`strands_target`]). A cut that strands only a source takes its post-cut
-/// components from core instead ([`resolve_source_cuts`]), so this delta is
-/// the direct change for every other cut.
+/// reads (Issue #321). A cut that strands a target ([`stranded_targets`]) or a
+/// source ([`strands_source`]) takes its post-cut components from core instead
+/// ([`resolve_cascade_cuts`]), so this delta is the direct change for every
+/// other cut.
 #[derive(Debug, Clone, Copy, Default)]
 struct StructureDelta {
     /// Change in the hidden-and-constant neuron count.
@@ -1070,20 +1088,31 @@ fn hidden_neuron(view: &CompiledView, idx: u32) -> bool {
     !view.is_input[i] && !view.is_output[i] && !view.is_constant[i]
 }
 
-/// Whether removing the compiled rows `removed` leaves a hidden target with no
-/// inward edge (Issue #321).
+/// The hidden targets that removing the compiled rows `removed` leaves with no
+/// inward edge (Issue #321), in compiled-row order without repeats.
 ///
-/// Core's cleanup folds such a neuron into a constant. That rewrites its
-/// behaviour, which the propagator does not model, so the cut is not predicted
-/// and goes to the sampled sweep. `ablated` is the neuron the cut itself removes
-/// or turns into a constant; it is never counted as stranded.
-fn strands_target(view: &CompiledView, ablated: Option<u32>, removed: &[u32]) -> bool {
-    removed.iter().any(|&k| {
+/// Core's cleanup folds each such neuron: the value it computes from no inward
+/// edge (its squashed bias, after any bias fold the cut makes) moves into its
+/// outward weights, or the neuron becomes a constant at that value. Either way
+/// every reader sees the value the direct cut's propagation already gives the
+/// target, so the propagated Δerror stands (to f32 rounding of the moved
+/// terms), and only the complexity differs: such a cut takes core's own
+/// post-cut components ([`resolve_cascade_cuts`]), and the build is refused if
+/// core folds anything else. `ablated` is the neuron the cut itself removes or
+/// turns into a constant; it is never counted as stranded.
+fn stranded_targets(view: &CompiledView, ablated: Option<u32>, removed: &[u32]) -> Vec<u32> {
+    let mut stranded: Vec<u32> = Vec::new();
+    for &k in removed {
         let t = view.edges[k as usize].to;
-        Some(t) != ablated
+        if Some(t) != ablated
+            && !stranded.contains(&t)
             && hidden_neuron(view, t)
             && view.incoming_rows(t).iter().all(|r| removed.contains(r))
-    })
+        {
+            stranded.push(t);
+        }
+    }
+    stranded
 }
 
 /// Whether removing the compiled rows `removed` leaves a hidden or constant
@@ -1093,7 +1122,7 @@ fn strands_target(view: &CompiledView, ablated: Option<u32>, removed: &[u32]) ->
 /// feeders may follow. Only dead structure goes: no live neuron reads any of
 /// it, so every output is unchanged and the direct cut's propagation stays
 /// exact. The complexity does change, so such a cut takes core's own post-cut
-/// components ([`resolve_source_cuts`]). `ablated` is never counted as stranded.
+/// components ([`resolve_cascade_cuts`]). `ablated` is never counted as stranded.
 /// Inputs and outputs are never cleanup's to move.
 fn strands_source(view: &CompiledView, ablated: Option<u32>, removed: &[u32]) -> bool {
     removed.iter().any(|&k| {
@@ -1110,23 +1139,27 @@ fn strands_source(view: &CompiledView, ablated: Option<u32>, removed: &[u32]) ->
 /// that [`build_cuts`] returns.
 type BuiltCuts = (Vec<CutModel>, Vec<String>, Vec<String>);
 
-/// A source-stranding cut whose post-cut components core still has to build
+/// A stranding cut whose post-cut components core still has to build
 /// (Issue #321).
-struct PendingSource {
+struct PendingCascade {
     /// Position of the cut in the cut list.
     index: usize,
     /// Visit key the sweep proposes the cut under.
     uuid: String,
     /// The kind core must build for the scan's model to hold.
     kind: CandidateKind,
+    /// The hidden targets the cut leaves with no inward edge
+    /// ([`stranded_targets`]): the only neurons core may fold.
+    folds: Vec<String>,
 }
 
-/// Core's post-cut components for one source-stranding cut (Issue #321).
+/// Core's post-cut components for one stranding cut (Issue #321).
 ///
 /// Returns `Ok(None)` when the prediction must be refused, which is when:
 /// - the sweep refuses the cut (`propose` fails; the sweep reports why),
 /// - the sweep proposes a different kind of candidate,
-/// - core folds a neuron,
+/// - core folds a neuron other than a target the cut strands (a stranded
+///   target's fold keeps the value the propagator already gives it),
 /// - core downgrades an `IF`, or flattens one statically, or restores a role on
 ///   one, which the propagator does not model.
 ///
@@ -1135,7 +1168,7 @@ fn core_after(
     creature: &CreatureExport,
     stats: &ActivationStats,
     merges: &MergeIndex,
-    pending: &PendingSource,
+    pending: &PendingCascade,
 ) -> Result<Option<ScoreComponents>, ScanError> {
     let Ok(proposed) = propose(creature, stats, merges, &pending.uuid) else {
         return Ok(None);
@@ -1144,10 +1177,7 @@ fn core_after(
         return Ok(None);
     }
     if let Some(detail) = &proposed.prune
-        && (!detail.folded_neurons.is_empty()
-            || !detail.downgraded_if_neurons.is_empty()
-            || !detail.static_if_neurons.is_empty()
-            || !detail.restored_if_roles.is_empty())
+        && rewrites_beyond_the_model(detail, &pending.folds)
     {
         return Ok(None);
     }
@@ -1156,24 +1186,34 @@ fn core_after(
         .map_err(|e| ScanError::Score(format!("visit {}: {e}", pending.uuid)))
 }
 
-/// Take core's post-cut components for every source-stranding cut (Issue #321).
+/// `true` when core's prune `detail` rewrites something the propagator does not
+/// model: it folds a neuron other than one of `folds` (the targets the cut
+/// strands), or downgrades, statically flattens or restores a role on an `IF`.
+fn rewrites_beyond_the_model(detail: &crate::prune::PruneDetail, folds: &[String]) -> bool {
+    detail.folded_neurons.iter().any(|n| !folds.contains(n))
+        || !detail.downgraded_if_neurons.is_empty()
+        || !detail.static_if_neurons.is_empty()
+        || !detail.restored_if_roles.is_empty()
+}
+
+/// Take core's post-cut components for every stranding cut (Issue #321).
 ///
 /// The builds are expensive on a production creature, so they run in parallel;
 /// the results are applied in build order, so the output never depends on
 /// scheduling. A cut core cannot build as predicted moves from `cuts` to
-/// `unmodeled` and `cascade`, the same routing as a target stranding.
+/// `unmodeled` and `cascade`.
 ///
 /// Each build checks `cancel` and `deadline` before it starts, so a run that is
 /// cancelled or past its deadline stops within one build per thread. The clock
 /// is `Sync`, so the deadline is checked inside the parallel map too. The first
 /// error in build order is returned.
 #[allow(clippy::too_many_arguments)]
-fn resolve_source_cuts(
+fn resolve_cascade_cuts(
     creature: &CreatureExport,
     stats: &ActivationStats,
     merges: &MergeIndex,
     cuts: &mut Vec<CutModel>,
-    pending: &[PendingSource],
+    pending: &[PendingCascade],
     unmodeled: &mut Vec<String>,
     cascade: &mut Vec<String>,
     cancel: &CancelToken,
@@ -1222,11 +1262,12 @@ fn resolve_source_cuts(
 /// incumbent's score components, which every cut's post-cut components move.
 ///
 /// Returns the cut models, the visits left unmodelled, and the subset of those
-/// left because the cut would cascade ([`strands_target`]).
+/// left because core's build of a stranding cut does a rewrite the propagator
+/// does not model ([`core_after`]).
 ///
-/// A cut that strands only a source keeps its direct model, and its post-cut
+/// A cut that strands a target or a source keeps its direct model, and its post-cut
 /// components are replaced with core's own once every build is in
-/// ([`resolve_source_cuts`]), which fails with [`ScanError::Cancelled`] or
+/// ([`resolve_cascade_cuts`]), which fails with [`ScanError::Cancelled`] or
 /// [`ScanError::Deadline`] when `cancel` or `deadline` trips first.
 #[allow(clippy::too_many_arguments)]
 fn build_cuts(
@@ -1242,7 +1283,7 @@ fn build_cuts(
     let mut cuts = Vec::new();
     let mut unmodeled = Vec::new();
     let mut cascade = Vec::new();
-    let mut pending: Vec<PendingSource> = Vec::new();
+    let mut pending: Vec<PendingCascade> = Vec::new();
     let base_values = creature.synapses.len() + creature.neurons.len();
     let mut base_value_sum = 0.0f64;
     for w in creature
@@ -1266,16 +1307,16 @@ fn build_cuts(
             continue;
         };
         let edge = view.edges[row as usize];
-        if strands_target(view, None, &[row]) {
-            cascade.push(key.clone());
-            unmodeled.push(key);
-            continue;
-        }
-        if strands_source(view, None, &[row]) {
-            pending.push(PendingSource {
+        let folds = stranded_targets(view, None, &[row]);
+        if !folds.is_empty() || strands_source(view, None, &[row]) {
+            pending.push(PendingCascade {
                 index: cuts.len(),
                 uuid: key.clone(),
                 kind: CandidateKind::Synapse,
+                folds: folds
+                    .iter()
+                    .map(|&t| view.uuid[t as usize].clone())
+                    .collect(),
             });
         }
         let j = edge.to;
@@ -1397,13 +1438,9 @@ fn build_cuts(
                 .chain(view.incoming_rows(n_idx))
                 .collect()
         };
-        if strands_target(view, Some(n_idx), &removed) {
-            cascade.push(uuid.clone());
-            unmodeled.push(uuid.clone());
-            continue;
-        }
-        if strands_source(view, Some(n_idx), &removed) {
-            pending.push(PendingSource {
+        let folds = stranded_targets(view, Some(n_idx), &removed);
+        if !folds.is_empty() || strands_source(view, Some(n_idx), &removed) {
+            pending.push(PendingCascade {
                 index: cuts.len(),
                 uuid: uuid.clone(),
                 kind: if substitute {
@@ -1411,6 +1448,10 @@ fn build_cuts(
                 } else {
                     CandidateKind::Ablation
                 },
+                folds: folds
+                    .iter()
+                    .map(|&t| view.uuid[t as usize].clone())
+                    .collect(),
             });
         }
 
@@ -1495,7 +1536,7 @@ fn build_cuts(
         });
     }
 
-    resolve_source_cuts(
+    resolve_cascade_cuts(
         creature,
         stats,
         merges,
@@ -1683,8 +1724,9 @@ pub fn scan_feasibility(
 ) -> Result<ScanOutcome, ScanError> {
     let started = clock.now();
     match cost_name {
-        None | Some("MSE") | Some("RMSE") => {}
+        Some("MSE") | Some("RMSE") => {}
         Some(other) => return Err(ScanError::UnsupportedCost(other.to_string())),
+        None => return Err(ScanError::CostNotReported),
     }
     if block_records == 0 {
         return Err(ScanError::Corpus("--scan-block-records must be > 0".into()));
@@ -2058,7 +2100,7 @@ mod tests {
         .expect("the razor proposes the prune");
         let actual_delta = mean_error(&proposed.creature, tmp.path(), &corpus) - baseline;
         assert!(
-            (pred.delta_error - actual_delta).abs() < 1e-5,
+            (pred.delta_error - actual_delta).abs() < 1e-7,
             "predicted {} vs applied {actual_delta}",
             pred.delta_error
         );
@@ -2172,7 +2214,7 @@ mod tests {
         let candidate_error = mean_error(&built.creature, tmp.path(), &corpus);
         let actual_delta = candidate_error - baseline;
         assert!(
-            (pred.delta_error - actual_delta).abs() < 1e-5,
+            (pred.delta_error - actual_delta).abs() < 1e-7,
             "predicted {} vs applied {actual_delta}",
             pred.delta_error
         );
@@ -2228,11 +2270,83 @@ mod tests {
     }
 
     #[test]
+    fn a_scorer_that_reports_no_cost_fails_loudly() {
+        // No cost name is never read as MSE: an RMSE scorer that left it out
+        // would get MSE-scaled predictions.
+        let tmp = tempfile::tempdir().unwrap();
+        let creature = identity_fixture();
+        let corpus = tiny_corpus(tmp.path(), &[(-1.0, 0.0), (0.0, 0.5), (1.0, 1.0)]);
+        let stats = measure(&creature, tmp.path(), &corpus);
+        let err = scan_feasibility(
+            &ManualClock::new(),
+            &creature,
+            "checksum",
+            &stats,
+            MergeIndex::empty(),
+            tmp.path(),
+            &corpus,
+            0.1,
+            1e-8,
+            None,
+            8,
+            &[],
+            &CancelToken::new(),
+            None,
+        )
+        .unwrap_err();
+        assert_eq!(err, ScanError::CostNotReported);
+        assert!(err.to_string().contains("no cost function"), "{err}");
+    }
+
+    #[test]
+    fn core_may_fold_only_the_targets_the_cut_strands() {
+        let folds = vec!["h_t".to_string()];
+        let mut detail = crate::prune::PruneDetail::default();
+        assert!(!rewrites_beyond_the_model(&detail, &folds));
+        // Folding the stranded target is what the propagator models.
+        detail.folded_neurons = vec!["h_t".into()];
+        assert!(!rewrites_beyond_the_model(&detail, &folds));
+        // Any other fold is a rewrite the scan does not predict.
+        detail.folded_neurons = vec!["h_t".into(), "h_other".into()];
+        assert!(rewrites_beyond_the_model(&detail, &folds));
+        detail.folded_neurons = vec!["h_t".into()];
+        assert!(rewrites_beyond_the_model(&detail, &[]));
+        // An `IF` downgrade is refused even beside a modelled fold.
+        detail.downgraded_if_neurons = vec!["h_if".into()];
+        assert!(rewrites_beyond_the_model(&detail, &folds));
+    }
+
+    #[test]
+    fn an_unknown_synapse_type_code_is_refused_not_defaulted() {
+        // Core's own codes are 0 to 3; any other is refused (the caller turns
+        // the `None` into `ScanError::Compile`), never read as `Standard`.
+        assert_eq!(synapse_type_of(0), Some(SynapseType::Standard));
+        assert_eq!(synapse_type_of(1), Some(SynapseType::Condition));
+        assert_eq!(synapse_type_of(2), Some(SynapseType::Negative));
+        assert_eq!(synapse_type_of(3), Some(SynapseType::Positive));
+        for code in [4u8, 7, 255] {
+            assert_eq!(synapse_type_of(code), None, "code {code}");
+        }
+    }
+
+    #[test]
+    fn a_penalty_core_cannot_compute_fails_with_a_score_error() {
+        // A non-finite magnitude and an unknown squash name are `Score` errors,
+        // never a zero penalty.
+        let err = penalty_of(f64::NAN).unwrap_err();
+        assert!(matches!(err, ScanError::Score(_)), "{err}");
+        assert!(err.to_string().contains("magnitude"), "{err}");
+        let err = core_squash_penalty(Some("NOT_A_SQUASH")).unwrap_err();
+        assert!(matches!(err, ScanError::Score(_)), "{err}");
+        assert!(err.to_string().contains("NOT_A_SQUASH"), "{err}");
+    }
+
+    #[test]
     fn a_prune_model_matches_the_core_prune_per_record() {
         let tmp = tempfile::tempdir().unwrap();
         // h keeps a second inward edge from input-1, so cutting input-0→h
-        // leaves it an inward edge and strands nothing (core folds a hidden
-        // neuron left with no inward edge, which the scan routes to the sweep).
+        // leaves it an inward edge and strands nothing (a hidden neuron left
+        // with no inward edge is folded by core and takes core's complexity).
         let creature = creature(
             2,
             1,
@@ -2274,7 +2388,7 @@ mod tests {
         let candidate_error = mean_error(&built.creature, tmp.path(), &corpus);
         let actual_delta = candidate_error - baseline;
         assert!(
-            (pred.delta_error - actual_delta).abs() < 1e-5,
+            (pred.delta_error - actual_delta).abs() < 1e-7,
             "predicted {} vs applied {actual_delta}",
             pred.delta_error
         );
@@ -2313,7 +2427,7 @@ mod tests {
         // record 1 moves from 2 to 3, so Δmse = (3-2)² = 1 over 2 records.
         let expected = 0.5;
         assert!(
-            (pred.delta_error - expected).abs() < 1e-6,
+            (pred.delta_error - expected).abs() < 1e-7,
             "{} vs {expected}",
             pred.delta_error
         );
@@ -2361,7 +2475,7 @@ mod tests {
         let candidate_error = mean_error(&proposed.creature, tmp.path(), &corpus);
         let actual_delta = candidate_error - baseline;
         assert!(
-            (pred.delta_error - actual_delta).abs() < 1e-5,
+            (pred.delta_error - actual_delta).abs() < 1e-7,
             "predicted {} vs applied {actual_delta}",
             pred.delta_error
         );
@@ -2393,7 +2507,7 @@ mod tests {
         let pred = outcome.prediction(&synapse_key("c", "h")).expect("scanned");
         assert_eq!(pred.model, ScanModel::FoldableConstant);
         // The fold is exact: the prediction is f32 rounding noise.
-        assert!(pred.delta_error.abs() < 1e-5, "{pred:?}");
+        assert!(pred.delta_error.abs() < 1e-7, "{pred:?}");
         assert_eq!(pred.growth_units_delta, -0.1);
     }
 
@@ -2450,7 +2564,7 @@ mod tests {
         );
         let actual_delta = mean_error(&proposed.creature, tmp.path(), &corpus) - baseline;
         assert!(
-            (pred.delta_error - actual_delta).abs() < 1e-5,
+            (pred.delta_error - actual_delta).abs() < 1e-7,
             "predicted {} vs applied {actual_delta}",
             pred.delta_error
         );
@@ -2467,11 +2581,12 @@ mod tests {
     }
 
     #[test]
-    fn a_cut_that_strands_its_target_stays_unmodeled() {
+    fn a_cut_that_strands_its_target_is_predicted_with_cores_fold() {
         let tmp = tempfile::tempdir().unwrap();
         // h_t's only inward edge is input-0→h_t. Cutting it leaves h_t with
-        // nothing to sum, so core folds it into a constant: a rewrite the
-        // propagator does not model, so the cut goes to the sweep.
+        // nothing to sum, so core folds it at tanh(0.5 + w·μ), the value the
+        // propagator already gives it. Only the complexity changes, and the
+        // scan takes it from core's build.
         let creature = creature(
             1,
             1,
@@ -2485,27 +2600,67 @@ mod tests {
                 synapse("input-0", "output-0", 0.5),
             ],
         );
-        let corpus = tiny_corpus(tmp.path(), &[(-1.0, 0.0), (1.0, 1.0)]);
+        let corpus = tiny_corpus(tmp.path(), &[(-1.0, 0.0), (1.0, 1.0), (0.25, 0.5)]);
         let stats = measure(&creature, tmp.path(), &corpus);
-        let outcome = run_scan(&creature, tmp.path(), &corpus, &stats);
+        let baseline = mean_error(&creature, tmp.path(), &corpus);
+        let outcome = run_scan_at_growth(&creature, tmp.path(), &corpus, &stats);
 
         let stranding = synapse_key("input-0", "h_t");
         assert!(
-            outcome.unmodeled.contains(&stranding),
+            !outcome.unmodeled.contains(&stranding),
             "{:?}",
             outcome.unmodeled
         );
         assert!(
-            outcome.cascade_unmodeled.contains(&stranding),
-            "reason `cascade` missing: {:?}",
+            outcome.cascade_unmodeled.is_empty(),
+            "{:?}",
             outcome.cascade_unmodeled
         );
-        assert!(outcome.prediction(&stranding).is_none());
+        let pred = outcome
+            .prediction(&stranding)
+            .expect("the target-stranding cut is predicted");
+
+        let proposed = crate::sweep::propose(
+            &creature,
+            &stats,
+            crate::signature::MergeIndex::empty(),
+            &stranding,
+        )
+        .expect("the razor proposes the prune");
+        // Core really folds h_t: it is no longer a hidden neuron.
+        let detail = proposed.prune.as_ref().expect("a prune candidate");
+        assert_eq!(detail.folded_neurons, vec!["h_t".to_string()]);
+        assert!(
+            proposed
+                .creature
+                .neurons
+                .iter()
+                .all(|n| n.uuid != "h_t" || n.neuron_type == "constant"),
+            "h_t is folded away"
+        );
+
+        // Calibration: the predicted Δerror is the applied candidate's to f32
+        // accumulation noise, well under 1e-7.
+        let actual_delta = mean_error(&proposed.creature, tmp.path(), &corpus) - baseline;
+        assert!(
+            (pred.delta_error - actual_delta).abs() < 1e-7,
+            "predicted {} vs applied {actual_delta}",
+            pred.delta_error
+        );
+        // Δcomplexity is core's own figure for the applied candidate.
+        let before = compute_score_components(&creature).unwrap();
+        let after = compute_score_components(&proposed.creature).unwrap();
+        let core_delta = complexity_penalty(&after, outcome.growth_cost)
+            - complexity_penalty(&before, outcome.growth_cost);
+        let predicted_delta = -pred.delta_score - pred.delta_error;
+        assert!(
+            (predicted_delta - core_delta).abs() < 1e-12,
+            "predicted Δcomplexity {predicted_delta} vs core {core_delta}"
+        );
 
         // The sibling cut strands nothing and stays predicted.
         let sibling = synapse_key("input-0", "output-0");
         assert!(outcome.prediction(&sibling).is_some());
-        assert!(!outcome.cascade_unmodeled.contains(&sibling));
     }
 
     #[test]
@@ -2547,7 +2702,7 @@ mod tests {
         .expect("the razor proposes the prune");
         let actual_delta = mean_error(&proposed.creature, tmp.path(), &corpus) - baseline;
         assert!(
-            (pred.delta_error - actual_delta).abs() < 1e-5,
+            (pred.delta_error - actual_delta).abs() < 1e-7,
             "predicted {} vs applied {actual_delta}",
             pred.delta_error
         );

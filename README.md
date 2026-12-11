@@ -229,21 +229,24 @@ A cut whose core prune leaves a hidden or constant source with no outward
 edge is still predicted: core's cleanup then removes only dead structure, so
 the output change is the direct cut's, and the scan takes the post-cut
 complexity from the candidate core actually builds for the cut (built in
-parallel). If core refuses the cut, proposes a different kind of candidate,
-folds a neuron, or rewrites an `IF` (a static flatten or a restored role), the
-cut is unmodeled instead; a core failure to score the built candidate fails the
-scan.
+parallel). A cut that leaves a hidden target with no inward edge is predicted
+the same way: core folds that target at the value it computes from no inward
+edge (its squashed bias, after the cut's bias fold), which is the value the
+propagator already gives it, so only the complexity is taken from core. If core
+refuses the cut, proposes a different kind of candidate, folds any neuron other
+than a target the cut strands, or rewrites an `IF` (a static flatten or a
+restored role), the cut is unmodeled instead (`cascade_unmodeled` in the
+cache); a core failure to score the built candidate fails the scan.
 
 Cuts the scan does not predict are listed as unmodeled and left to the sampled
-sweep: a cut that leaves a hidden target with no inward edge (core folds it
-into a constant; `cascade_unmodeled` in the cache, together with the refused
-builds above), neurons with a correlated-merge proposal, and neurons with no
-outgoing edge.
+sweep: the refused builds above, neurons with a correlated-merge proposal, and
+neurons with no outgoing edge.
 
 The scan fails loudly rather than estimating anything it cannot compute
 exactly: an unsupported aggregate squash (`HYPOT`, `HYPOTv2`, or any future aggregate
 it does not model), a
-recurrent creature, or a scorer cost other than `MSE`/`RMSE` ends the run with
+recurrent creature, a scorer cost other than `MSE`/`RMSE`, or a scorer that
+reports no cost at all ends the run with
 a clear error. `--scan=false` runs the screen-only control. There is no
 gradient anywhere in this path: `neat_core::derivative::apply_derivative`'s
 zero for aggregates is never consulted. A scan that reaches the run deadline
