@@ -1121,6 +1121,7 @@ mod tests {
             evidence.add(
                 &crate::learnings::Learning {
                     version: crate::learnings::LEARNINGS_FORMAT_VERSION,
+                    scan_block_records: None,
                     uuid: uuid.into(),
                     kind: "ablation".into(),
                     outcome: crate::learnings::Outcome::Accepted,

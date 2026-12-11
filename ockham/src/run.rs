@@ -1267,6 +1267,10 @@ fn ockham_loop(
     let mut scan_covered: HashSet<String> = HashSet::new();
     let mut scan_checksum: Option<String> = None;
     let mut last_scan_ms: Option<u64> = None;
+    // The block size the records below name (Issue #321 attribution): `Some`
+    // exactly when the scan runs, so every screen and verdict filed carries
+    // the value GRQ rotated in for this run.
+    let scan_block_records = config.scan.then_some(config.scan_block_records);
     // Predicted-vs-scored rows this run produced, filed at the end.
     let mut scan_calibration: Vec<serde_json::Value> = Vec::new();
     let mut sweep = fresh_sweep(
@@ -1704,7 +1708,13 @@ fn ockham_loop(
                                 // of a replayed win: one that has stopped paying
                                 // files a negative delta here and stops being
                                 // replayed (Issue #57).
-                                file_full_outcome(store, &mut known, &probe, &probe_full);
+                                file_full_outcome(
+                                    store,
+                                    &mut known,
+                                    &probe,
+                                    &probe_full,
+                                    scan_block_records,
+                                );
                                 if let Some(win) = probe_full.winner {
                                     last_accept = Some(apply_local_win(
                                         config,
@@ -1761,7 +1771,7 @@ fn ockham_loop(
                             }
                         }
                     }
-                    file_full_outcome(store, &mut known, &sampled, &full);
+                    file_full_outcome(store, &mut known, &sampled, &full, scan_block_records);
                     if let Some(win) = full.winner {
                         last_accept = Some(apply_local_win(
                             config,
@@ -2194,6 +2204,7 @@ fn ockham_loop(
                     &visits,
                     &journal_path,
                     batch_idx,
+                    scan_block_records,
                 )?;
             }
             batch_idx += 1;
@@ -2322,6 +2333,7 @@ fn ockham_loop(
                         &coverage,
                         &journal_path,
                         batch_idx,
+                        scan_block_records,
                     )?;
                     if let Some(log) = &candidate_log {
                         // A group loser's delta belongs to the whole
@@ -2365,6 +2377,7 @@ fn ockham_loop(
                             &visits,
                             &journal_path,
                             batch_idx,
+                            scan_block_records,
                         )?;
                     }
                     if consecutive_fail >= config.max_consecutive_scorer_failures {
@@ -2393,6 +2406,7 @@ fn ockham_loop(
                 &coverage,
                 &journal_path,
                 batch_idx,
+                scan_block_records,
             )?;
             candidates
                 .into_iter()
@@ -2561,7 +2575,7 @@ fn ockham_loop(
                         &full,
                     );
                 }
-                file_full_outcome(store, &mut known, &sampled, &full);
+                file_full_outcome(store, &mut known, &sampled, &full, scan_block_records);
                 update_pool(&mut pool, &sampled, &full, config.min_improvement);
                 if let Some(win) = full.winner {
                     last_accept = Some(apply_local_win(
@@ -3350,7 +3364,12 @@ fn run_feasibility_scan(
         .map(|p| ScreenTry::estimated(&p.uuid))
         .collect();
     let before = screens.len();
-    crate::learnings::file_screens(store, &tries, screens);
+    crate::learnings::file_screens(
+        store,
+        &tries,
+        screens,
+        config.scan.then_some(config.scan_block_records),
+    );
     for filed in &screens[before..] {
         progress.observe(&filed.uuid);
     }
@@ -3369,6 +3388,7 @@ fn run_feasibility_scan(
             unmodeled: outcome.unmodeled.len(),
             promising,
             records: outcome.record_count,
+            block_records: config.scan_block_records,
             ms: outcome.ms,
             baseline_error: outcome.baseline_error,
             back_test_rows: outcome.back_test.matched,
@@ -3396,9 +3416,10 @@ fn file_batch_screens(
     coverage: &[ScreenTry<'_>],
     journal_path: &std::path::Path,
     batch: u64,
+    scan_block_records: Option<usize>,
 ) -> Result<(), String> {
     let before = screens.len();
-    let n = file_screens(store, coverage, screens);
+    let n = file_screens(store, coverage, screens, scan_block_records);
     for filed in &screens[before..] {
         progress.observe(&filed.uuid);
     }
@@ -3420,6 +3441,7 @@ fn file_full_outcome(
     known: &mut Vec<crate::learnings::Learning>,
     sampled: &[SampledWinner],
     full: &FullOutcome,
+    scan_block_records: Option<usize>,
 ) {
     // A winning **group** confers nothing on a member's own verdict
     // (Issue #108): the neuron was judged alone in this very cohort, and its
@@ -3508,7 +3530,7 @@ fn file_full_outcome(
             }
         }
     }
-    let n = file_verdicts(store, &verdicts, known);
+    let n = file_verdicts(store, &verdicts, known, scan_block_records);
     if n > 0 {
         log::detail(&format!("learnings: filed {n} full-corpus verdict(s)"));
     }
@@ -3827,6 +3849,13 @@ mod tests {
                 .all(|r| r.kind == crate::scan::SCREEN_KIND_ESTIMATED),
             "{records:?}"
         );
+        // Attribution (GRQ scan-block rotation): every record names the block
+        // size the scan ran with, and the journal's scan record does too.
+        assert!(
+            records.iter().all(|r| r.scan_block_records == Some(64)),
+            "{records:?}"
+        );
+        assert!(journal.contains("\"block_records\":64"), "{journal}");
         // The journal's coverage record carries the scan stage of the funnel:
         // every eligible visit was estimated, and the full-rescan ETA is the
         // scan's own one-pass figure. (The rendered `scan:` / `est/h` lines in
@@ -3926,6 +3955,30 @@ mod tests {
 
     /// Issue #321: a second run over the same creature, corpus and stats
     /// sample reuses the cached predictions instead of re-scanning.
+    /// A run with `--scan=false` files records that carry no block size: the
+    /// field is `None`, so fleet records stay attributable without inventing a
+    /// scan that never ran.
+    #[test]
+    fn a_scan_off_run_files_no_block_size() {
+        let tmp = tempfile::tempdir().unwrap();
+        let learnings_dir = tmp.path().join("learnings");
+        let cfg = OckhamConfig {
+            scan: false,
+            max_experiments: Some(1),
+            learnings_dir: Some(learnings_dir.clone()),
+            learnings_host: Some("t".into()),
+            ..config(tmp.path())
+        };
+        establish_run(&cfg, &ScriptedScorer::ok(0.9, 0.1)).unwrap();
+        let store = screens_store(&learnings_dir, &cfg.training_data);
+        for record in store.load_screens().unwrap() {
+            assert_eq!(
+                record.scan_block_records, None,
+                "a scan-off record must not name a block size: {record:?}"
+            );
+        }
+    }
+
     #[test]
     fn a_scan_cache_is_reused_by_the_next_run() {
         let tmp = tempfile::tempdir().unwrap();
@@ -4906,6 +4959,7 @@ mod tests {
             store
                 .append(&crate::learnings::Learning {
                     version: crate::learnings::LEARNINGS_FORMAT_VERSION,
+                    scan_block_records: None,
                     uuid: uuid.into(),
                     kind: "identity".into(),
                     outcome: Outcome::Accepted,
@@ -4992,6 +5046,7 @@ mod tests {
             store
                 .append(&crate::learnings::Learning {
                     version: crate::learnings::LEARNINGS_FORMAT_VERSION,
+                    scan_block_records: None,
                     uuid: uuid.into(),
                     kind: "ablation".into(),
                     outcome: Outcome::Rejected,
@@ -5103,6 +5158,7 @@ mod tests {
             store
                 .append(&crate::learnings::Learning {
                     version: crate::learnings::LEARNINGS_FORMAT_VERSION,
+                    scan_block_records: None,
                     uuid: uuid.into(),
                     kind: "group".into(),
                     outcome: Outcome::Accepted,
@@ -5115,6 +5171,7 @@ mod tests {
             store
                 .append(&crate::learnings::Learning {
                     version: crate::learnings::LEARNINGS_FORMAT_VERSION,
+                    scan_block_records: None,
                     uuid: uuid.into(),
                     kind: "ablation".into(),
                     outcome: Outcome::Rejected,
@@ -5177,6 +5234,7 @@ mod tests {
             store
                 .append(&crate::learnings::Learning {
                     version: crate::learnings::LEARNINGS_FORMAT_VERSION,
+                    scan_block_records: None,
                     uuid: uuid.into(),
                     kind: "group".into(),
                     outcome: Outcome::Accepted,
@@ -5329,6 +5387,7 @@ mod tests {
         store
             .append(&crate::learnings::Learning {
                 version: crate::learnings::LEARNINGS_FORMAT_VERSION,
+                scan_block_records: None,
                 uuid: "h_a".into(),
                 kind: "identity".into(),
                 outcome: Outcome::Accepted,
@@ -5746,6 +5805,7 @@ mod tests {
                 .append_screen(&Screened {
                     blocked_reason: Default::default(),
                     version: crate::learnings::SCREENS_FORMAT_VERSION,
+                    scan_block_records: None,
                     uuid: key,
                     kind: "synapse".into(),
                     outcome: ScreenOutcomeKind::Loser,
@@ -5768,6 +5828,7 @@ mod tests {
                 .append_screen(&Screened {
                     blocked_reason: Default::default(),
                     version: crate::learnings::SCREENS_FORMAT_VERSION,
+                    scan_block_records: None,
                     uuid: (*uuid).into(),
                     kind: "identity".into(),
                     outcome: ScreenOutcomeKind::Loser,
@@ -5880,6 +5941,7 @@ mod tests {
         store
             .append(&crate::learnings::Learning {
                 version: crate::learnings::LEARNINGS_FORMAT_VERSION,
+                scan_block_records: None,
                 uuid: uuid.into(),
                 kind: "identity".into(),
                 outcome,
@@ -6226,6 +6288,7 @@ mod tests {
         store
             .append(&crate::learnings::Learning {
                 version: crate::learnings::LEARNINGS_FORMAT_VERSION,
+                scan_block_records: None,
                 uuid: edge.clone(),
                 kind: "synapse".into(),
                 outcome: Outcome::Accepted,
@@ -6293,6 +6356,7 @@ mod tests {
             store
                 .append(&crate::learnings::Learning {
                     version: crate::learnings::LEARNINGS_FORMAT_VERSION,
+                    scan_block_records: None,
                     uuid: crate::sweep::synapse_key(from, "d"),
                     kind: "synapse".into(),
                     outcome: Outcome::Accepted,
@@ -7420,6 +7484,7 @@ mod tests {
             old.append_screen(&Screened {
                 blocked_reason: Default::default(),
                 version: crate::learnings::SCREENS_VISIT_FORMAT_VERSION,
+                scan_block_records: None,
                 uuid: uuid.into(),
                 kind: kind.into(),
                 outcome: ScreenOutcomeKind::Loser,
@@ -7502,6 +7567,7 @@ mod tests {
             store
                 .append_screen(&crate::learnings::Screened {
                     version: crate::learnings::SCREENS_FORMAT_VERSION,
+                    scan_block_records: None,
                     uuid: crate::sweep::synapse_key(&syn.from_uuid, &syn.to_uuid),
                     kind: crate::learnings::SCREEN_KIND_SKIPPED.into(),
                     outcome: crate::learnings::ScreenOutcomeKind::Loser,
@@ -7965,6 +8031,7 @@ mod tests {
         store
             .append(&crate::learnings::Learning {
                 version: crate::learnings::LEARNINGS_FORMAT_VERSION,
+                scan_block_records: None,
                 uuid: "h_a".into(),
                 kind: "identity".into(),
                 outcome: Outcome::Rejected,
@@ -8730,7 +8797,7 @@ mod tests {
         });
 
         let mut known = Vec::new();
-        file_full_outcome(None, &mut known, &sampled, &full);
+        file_full_outcome(None, &mut known, &sampled, &full, None);
         let solo_verdict = known
             .iter()
             .find(|l| l.uuid == "h_a" && l.group.is_none())
@@ -8791,7 +8858,7 @@ mod tests {
             checksum: "c".into(),
             creature: hidden_creature(&["h_a", "h_b"]),
         });
-        file_full_outcome(None, &mut known, &[], &full);
+        file_full_outcome(None, &mut known, &[], &full, None);
         let filed = known
             .iter()
             .find(|l| l.uuid == key)
@@ -8960,6 +9027,7 @@ mod tests {
             store
                 .append(&crate::learnings::Learning {
                     version: crate::learnings::LEARNINGS_FORMAT_VERSION,
+                    scan_block_records: None,
                     uuid: (*uuid).into(),
                     kind: "identity".into(),
                     outcome: *outcome,
@@ -9965,6 +10033,7 @@ mod tests {
             .map(|(uuid, unix_secs)| Screened {
                 blocked_reason: Default::default(),
                 version: crate::learnings::SCREENS_FORMAT_VERSION,
+                scan_block_records: None,
                 uuid: uuid.into(),
                 kind: "identity".into(),
                 outcome: ScreenOutcomeKind::Loser,
@@ -10041,6 +10110,7 @@ mod tests {
                 .append_screen(&Screened {
                     blocked_reason: Default::default(),
                     version: crate::learnings::SCREENS_FORMAT_VERSION,
+                    scan_block_records: None,
                     uuid: uuid.clone(),
                     kind: "identity".into(),
                     outcome: ScreenOutcomeKind::Loser,
@@ -10273,7 +10343,7 @@ mod tests {
         // And filed, the blocked record answers `blocked_category()` with the
         // reason the visit reported.
         let mut filed = Vec::new();
-        file_screens(None, &[blocked, known], &mut filed);
+        file_screens(None, &[blocked, known], &mut filed, None);
         assert_eq!(
             filed[0].blocked_category(),
             Some(BlockedReason::ValidationFailed)
@@ -11206,6 +11276,7 @@ mod tests {
                 .append_screen(&Screened {
                     blocked_reason: Default::default(),
                     version: crate::learnings::SCREENS_FORMAT_VERSION,
+                    scan_block_records: None,
                     uuid: visit,
                     kind: "identity".into(),
                     outcome: ScreenOutcomeKind::Loser,
@@ -11301,6 +11372,7 @@ mod tests {
             store
                 .append(&crate::learnings::Learning {
                     version: crate::learnings::LEARNINGS_FORMAT_VERSION,
+                    scan_block_records: None,
                     uuid: crate::sweep::synapse_key(from, "d"),
                     kind: "synapse".into(),
                     outcome: Outcome::Accepted,
@@ -11474,6 +11546,7 @@ mod tests {
                 corpus_identity: "corpus-old".into(),
                 learning: crate::learnings::Learning {
                     version: crate::learnings::LEARNINGS_FORMAT_VERSION,
+                    scan_block_records: None,
                     uuid: (*uuid).into(),
                     kind: "ablation".into(),
                     outcome: Outcome::Accepted,

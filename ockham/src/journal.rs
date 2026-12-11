@@ -100,6 +100,10 @@ pub enum Event {
         promising: usize,
         /// Records the scan read.
         records: u64,
+        /// The activation-cache block size the scan ran with
+        /// (`--scan-block-records`, Issue #321 attribution).
+        #[serde(default)]
+        block_records: usize,
         /// Scan wall time (ms).
         ms: u64,
         /// Baseline error the scan's own forward pass measured.

@@ -286,6 +286,14 @@ not a portable patch, so a replayed verdict is only useful while that UUID is
 still on the incumbent — the crate's own store does that filtering, and GRQ
 changes nothing about it.
 
+**Records name the scan configuration they were measured under** (Issue #321).
+When the exact feasibility scan runs, every screen record and every verdict
+carries `scanBlockRecords` — the `--scan-block-records` value the scan ran
+with — and a run with `--scan=false` files the field absent. GRQ rotates the
+knob across runs (`GRQ_OCKHAM_SCAN_BLOCK_RECORDS`, or a sampled share of runs
+at a smaller block), so the field is what keeps the fleet's records
+attributable to the working-set size that produced them.
+
 **A visit that scored nothing is written at screen-record version 3** (#93).
 Version 2 records are candidates the scorer screened. A pre-#93 binary accepts
 only versions 1 and 2 and *skips* anything else, which is deliberate: it has no

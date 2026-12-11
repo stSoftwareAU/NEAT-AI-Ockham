@@ -3088,6 +3088,7 @@ mod tests {
             unix_secs: 10,
             host: "t".into(),
             full_delta: None,
+            scan_block_records: None,
             group: None,
         }];
         let avoid = known_failures(&known, &creature, ReplayConfig::default(), 20, 1e-6);
