@@ -3999,9 +3999,11 @@ mod tests {
     }
 
     /// A clock that cancels the run's token on its `at`-th read. The run's
-    /// reads before its first pass are fixed, and the fifth is the read just
-    /// before the feasibility scan (line ~1907), so `at: 5` cancels the run
-    /// immediately ahead of the scan rather than at the top of the loop.
+    /// reads before its first pass are fixed, and the ninth is the read just
+    /// before the feasibility scan (line ~1918), so `at: 9` cancels the run
+    /// immediately ahead of the scan rather than at the top of the loop. The
+    /// first loop pass replays and ends without scanning, so the scan is
+    /// reached on the second pass.
     struct CancelOnNthRead {
         inner: ManualClock,
         token: CancelToken,
@@ -4048,7 +4050,7 @@ mod tests {
         let clock = CancelOnNthRead {
             inner: ManualClock::new(),
             token: token.clone(),
-            at: 5,
+            at: 9,
             reads: std::sync::atomic::AtomicUsize::new(0),
         };
         let run = establish_run_with_token(&cfg, &ScriptedScorer::ok(0.9, 0.1), &clock, &token)

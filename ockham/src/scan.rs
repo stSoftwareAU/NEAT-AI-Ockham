@@ -1031,24 +1031,25 @@ fn after_cut(
 /// Whether removing the compiled rows `removed` would make core's cleanup remove
 /// or rewrite structure the scan does not price (Issue #321).
 ///
-/// Core's cleanup removes a hidden neuron left with no outward edge, along with
-/// its inward edges, so its own feeders may follow; and it folds a hidden
-/// neuron left with no inward edge into a constant. Either changes the neuron
-/// count and so the complexity, which the per-cut model does not carry, so such
-/// a cut is not predicted. `ablated` is the neuron the cut itself removes or
-/// turns into a constant; it is never counted as stranded. Inputs and outputs
-/// are never cleanup's to move. Constant sources are not checked here: a
-/// constant's fold keeps its prediction, and a constant core removes for having
-/// no outward edge is a known gap in the complexity model.
+/// Core's cleanup removes a hidden or constant neuron left with no outward
+/// edge, along with its inward edges, so its own feeders may follow; and it
+/// folds a hidden neuron left with no inward edge into a constant. Either
+/// changes the neuron count and so the complexity, which the per-cut model does
+/// not carry, so such a cut is not predicted. `ablated` is the neuron the cut
+/// itself removes or turns into a constant; it is never counted as stranded.
+/// Inputs and outputs are never cleanup's to move. A constant that loses its
+/// last outward edge is removed too, so a cut that strands a constant source is
+/// routed here; a constant's fold on its own keeps its prediction.
 fn cascades(view: &CompiledView, ablated: Option<u32>, removed: &[u32]) -> bool {
     let hidden = |idx: u32| {
         let i = idx as usize;
         !view.is_input[i] && !view.is_output[i] && !view.is_constant[i]
     };
+    let constant = |idx: u32| view.is_constant[idx as usize];
     let stranded_source = removed.iter().any(|&k| {
         let s = view.edges[k as usize].from;
         Some(s) != ablated
-            && hidden(s)
+            && (hidden(s) || constant(s))
             && view.outgoing[s as usize]
                 .iter()
                 .all(|r| removed.contains(r))
@@ -2091,6 +2092,39 @@ mod tests {
     #[test]
     fn a_constant_source_folds_exactly_and_is_classified() {
         let tmp = tempfile::tempdir().unwrap();
+        // `c` keeps a second outward edge (to the output), so cutting `c→h`
+        // strands nothing and the cut stays predicted.
+        let creature = creature(
+            1,
+            1,
+            vec![
+                neuron("constant", "c", 1.5, None),
+                neuron("hidden", "h", 0.0, Some("IDENTITY")),
+                neuron("output", "output-0", 0.0, Some("IDENTITY")),
+            ],
+            vec![
+                synapse("c", "h", 2.0),
+                synapse("c", "output-0", 0.5),
+                synapse("input-0", "h", 1.0),
+                synapse("h", "output-0", 1.0),
+            ],
+        );
+        let corpus = tiny_corpus(tmp.path(), &[(-1.0, -1.0), (1.0, 1.0)]);
+        let stats = measure(&creature, tmp.path(), &corpus);
+        let outcome = run_scan(&creature, tmp.path(), &corpus, &stats);
+        let pred = outcome.prediction(&synapse_key("c", "h")).expect("scanned");
+        assert_eq!(pred.model, ScanModel::FoldableConstant);
+        // The fold is exact: the prediction is f32 rounding noise.
+        assert!(pred.delta_error.abs() < 1e-5, "{pred:?}");
+        assert_eq!(pred.growth_units_delta, -0.1);
+    }
+
+    #[test]
+    fn a_cut_that_strands_its_constant_source_is_unmodeled_not_predicted() {
+        let tmp = tempfile::tempdir().unwrap();
+        // `c`'s only outward edge is c→h. Cutting it leaves the constant with
+        // nothing to feed, so core's cleanup removes it, which the direct
+        // structural delta does not price. The cut must go to the sweep instead.
         let creature = creature(
             1,
             1,
@@ -2108,11 +2142,19 @@ mod tests {
         let corpus = tiny_corpus(tmp.path(), &[(-1.0, -1.0), (1.0, 1.0)]);
         let stats = measure(&creature, tmp.path(), &corpus);
         let outcome = run_scan(&creature, tmp.path(), &corpus, &stats);
-        let pred = outcome.prediction(&synapse_key("c", "h")).expect("scanned");
-        assert_eq!(pred.model, ScanModel::FoldableConstant);
-        // The fold is exact: the prediction is f32 rounding noise.
-        assert!(pred.delta_error.abs() < 1e-5, "{pred:?}");
-        assert_eq!(pred.growth_units_delta, -0.1);
+
+        let stranding = synapse_key("c", "h");
+        assert!(
+            outcome.unmodeled.contains(&stranding),
+            "{:?}",
+            outcome.unmodeled
+        );
+        assert!(
+            outcome.cascade_unmodeled.contains(&stranding),
+            "reason `cascade` missing: {:?}",
+            outcome.cascade_unmodeled
+        );
+        assert!(outcome.prediction(&stranding).is_none());
     }
 
     #[test]
