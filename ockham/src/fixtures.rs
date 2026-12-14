@@ -3,6 +3,7 @@
 use neat_core::{CreatureExport, NeuronExport, SynapseExport};
 
 /// Listed neuron constructor used by fixtures and structural tests.
+#[allow(clippy::needless_update)]
 pub fn neuron(neuron_type: &str, uuid: &str, bias: f64, squash: Option<&str>) -> NeuronExport {
     NeuronExport {
         id: None,
@@ -10,20 +11,24 @@ pub fn neuron(neuron_type: &str, uuid: &str, bias: f64, squash: Option<&str>) ->
         uuid: uuid.into(),
         bias,
         squash: squash.map(str::to_string),
+        ..Default::default()
     }
 }
 
 /// Ordinary (untyped) synapse constructor.
+#[allow(clippy::needless_update)]
 pub fn synapse(from_uuid: &str, to_uuid: &str, weight: f64) -> SynapseExport {
     SynapseExport {
         from_uuid: from_uuid.into(),
         to_uuid: to_uuid.into(),
         weight,
         synapse_type: None,
+        ..Default::default()
     }
 }
 
 /// Typed synapse constructor (`positive` / `negative` / `condition`).
+#[allow(clippy::needless_update)]
 pub fn typed_synapse(
     from_uuid: &str,
     to_uuid: &str,
@@ -35,6 +40,7 @@ pub fn typed_synapse(
         to_uuid: to_uuid.into(),
         weight,
         synapse_type: Some(synapse_type.into()),
+        ..Default::default()
     }
 }
 
@@ -102,6 +108,7 @@ pub fn wide_creature(inputs: usize, hidden: usize, squash: &str) -> CreatureExpo
 
 /// Minimal forward-only creature: each output is the identity of `input-j`
 /// (or `input-0` when there are fewer inputs than outputs).
+#[allow(clippy::needless_update)]
 pub fn identity_creature(inputs: usize, outputs: usize) -> CreatureExport {
     assert!(inputs >= 1 && outputs >= 1);
     let neurons = (0..outputs)
@@ -111,6 +118,7 @@ pub fn identity_creature(inputs: usize, outputs: usize) -> CreatureExport {
             uuid: format!("output-{j}"),
             bias: 0.0,
             squash: Some("IDENTITY".into()),
+            ..Default::default()
         })
         .collect();
     let synapses = (0..outputs)
@@ -119,6 +127,7 @@ pub fn identity_creature(inputs: usize, outputs: usize) -> CreatureExport {
             to_uuid: format!("output-{j}"),
             weight: 1.0,
             synapse_type: None,
+            ..Default::default()
         })
         .collect();
     CreatureExport {

@@ -985,6 +985,7 @@ fn penalty_of(value: f64) -> Result<f64, ScanError> {
 /// copy of the table. Core's scoring charges a name it cannot parse nothing,
 /// so the name is parsed first and an unknown one is a [`ScanError::Score`],
 /// never a zero penalty.
+#[allow(clippy::needless_update)]
 fn core_squash_penalty(squash: Option<&str>) -> Result<f64, ScanError> {
     if let Some(name) = squash {
         parse_squash_name(name).map_err(|e| ScanError::Score(format!("squash {name:?}: {e}")))?;
@@ -998,6 +999,7 @@ fn core_squash_penalty(squash: Option<&str>) -> Result<f64, ScanError> {
             uuid: "probe".into(),
             bias: 0.0,
             squash: squash.map(str::to_string),
+            ..Default::default()
         }],
         synapses: Vec::new(),
         semantic_version: None,
