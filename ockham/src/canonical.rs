@@ -646,8 +646,9 @@ mod tests {
 
     #[test]
     fn a_relay_behind_a_listed_identity_source_folds_to_a_fixed_point() {
-        // `h1` (input-fed with weight 2.0, kept) → `r1` → `r2` → output: the
-        // relays fold one per call, so the adapter must loop.
+        // `h1` (input-fed with weight 2.0, kept) → `r1` → `r2` → output: both
+        // relays fold in one core pass, and the adapter loops again to see the
+        // no-op that proves the fixed point.
         let incumbent = creature(
             1,
             1,
@@ -666,7 +667,10 @@ mod tests {
         );
         let done = canonicalise(&incumbent).unwrap();
         assert_eq!(done.report.after.hidden_neurons, 1);
-        assert!(done.report.passes >= 3, "{}", done.report.passes);
+        assert_eq!(
+            done.report.passes, 2,
+            "one folding pass, then the no-op that proves the fixed point"
+        );
         assert_eq!(done.report.removed_neurons.len(), 2);
         let last = done.creature.synapses.last().unwrap();
         assert_eq!(
