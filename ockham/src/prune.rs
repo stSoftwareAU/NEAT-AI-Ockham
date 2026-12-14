@@ -404,6 +404,15 @@ fn reason_for(error: &PruneError) -> BlockedReason {
         // cleanup failure is a rewrite-engine defect, not a normal outcome
         // (`docs/pruning-ownership.md`).
         PruneError::Cleanup(_) => BlockedReason::ValidationFailed,
+        // Core's frozen-family refusals (Issue #964, core PR #966) and any
+        // variant a future core adds: not an activation or validation
+        // category this crate fills, so they are counted under Other until
+        // Ockham pins a core that carries them and these arms can be named
+        // explicitly. The catch-all is what keeps this match compiling
+        // against both the pinned release and the candidate core; against
+        // the pinned release it is deliberately unreachable.
+        #[allow(unreachable_patterns)]
+        _ => BlockedReason::Other,
     }
 }
 
