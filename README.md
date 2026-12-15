@@ -763,6 +763,9 @@ fires and removes the untaken branch and whatever only fed it; Ockham only
 supplies the proof. Core's own cleanup cannot see the corpus, so it treats an
 observation as varying. An `IF` whose condition reads a neuron later in the
 creature's order (a back edge, read from the previous tick) is never decided.
+An `IF` that core refuses to flatten because it would break frozen topology
+(Issue #328) is left in place and named in the rejected list of
+`exact-cleanup.json`; the other decided `IF`s are still flattened.
 
 The rule is reported as `corpusDecidedIf` in `exact-cleanup.json` and in the run
 log, and the result passes the same adoption guard as the rest of the pre-pass:
@@ -804,6 +807,29 @@ modelled scorer work, and the saving is structure the sweep never has to
 propose. The pass repeats core's compaction until it reports a no-op, so it
 grows with the creature: budget for a fraction of a second on a large forest,
 once per run.
+
+#### Frozen neurons and synapses (Issue #328)
+
+A creature's `frozen: true` marks are read through NEAT-AI-core's
+`CreatureExport` and written back with every creature Ockham writes. The load
+round-trip check refuses a write that would drop a mark.
+
+NEAT-AI-core refuses every rewrite Ockham asks for that would remove a frozen
+neuron, change its type or squash, add, remove or retarget a synapse on it, or
+change a frozen synapse's weight (`check_frozen_topology`, NEAT-AI-core#964).
+Such a visit is filed as blocked with the code `frozen` (see
+`docs/blocked-reasons.md`).
+
+Before a local win is published to `best.json`, and before the exact-cleanup
+pre-pass result is adopted, Ockham checks it against the creature it came from
+with the same rule, plus its own rule that a frozen neuron's bias is unchanged.
+A breach on a local win fails the run loudly. A breach in the exact-cleanup
+pre-pass discards the compacted creature instead: core's `simplifyLargeWeights`
+can rescale a frozen neuron's bias, which core's own check admits, so Ockham
+keeps the original, names the breach in `exact-cleanup.json`'s rejected list,
+and carries on to the sweep.
+
+Ockham has no refit lever, so it never changes a frozen weight or bias.
 
 ## Correlated-neuron merging
 

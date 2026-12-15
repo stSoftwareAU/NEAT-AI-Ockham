@@ -2,7 +2,9 @@
 
 `blocked` counts the visits the sweep has made and could propose no cut for. It
 has never meant *not pruneable forever*: it means the current proposal mechanism
-does not know how to test that visit safely. Since Issue #137 a **synapse
+does not know how to test that visit safely. The one exception is `frozen`: a
+frozen neuron or synapse is the creature's own mark, so its visit stays blocked
+for as long as the mark does (Issue #328). Since Issue #137 a **synapse
 visit** is counted here beside a hidden neuron, because synapse visits are in
 the coverage population — a typed edge is visited, blocked, and therefore
 checked.
@@ -20,6 +22,7 @@ in `screens/<host>.jsonl`, and every reporting surface counts by it.
 | `missing-activation` | A statistic that is present but not a usable number — a non-finite mean, a negative variance, a proxy that does not hold up. NEAT-AI-core refuses such a request outright, and Ockham's own rewrites refuse one the same way (a merge whose fitted relation is non-finite, a constant substitution or an ablation with a non-finite mean). Since Issue #199 an **absent** statistic is no longer one of these: an unmeasured neuron, and an edge whose source resolves to no fold value, go to core carrying no statistics at all, are pruned uncompensated under `no-statistics` and are screened as ordinary scored candidates. | No — but a sweep visit should not reach it either. NEAT-AI-core clamps every activation to a finite range, so a record carrying this code names a corrupt statistic to fix rather than a category to build a path for. |
 | `validation-failed` | A candidate was built and NEAT-AI-core `creature.validate()` rejected it. | No — failing closed is the point. |
 | `no-output-path` | The neuron feeds nothing, so no candidate could be built around it. | Not reachable on a valid incumbent (rule 18). |
+| `frozen` | The cut would break a frozen neuron or synapse the creature carries (NEAT-AI-core#964), so the structure is left in place (Issue #328). Frozen structure is never pruned, and the mark is the creature's own: this is not a missing mechanism. | No — frozen structure is never pruned, by design. |
 | `other` | An explicit reason outside the codes above, including a code written by a newer binary than the one reading it. Since #109 a merge that failed its own growth-unit invariant is counted here: it is a fault to report, not a category to build a path for. Since #192 the same is true of a request naming structure the incumbent does not carry — an unknown neuron, a protected one, an edge that is not there — and of a shape one particular transform does not model (a typed edge out of an IDENTITY collapse, a merge that would run backwards) where the neuron itself is still prunable. Since #200 an aggregate target or an aggregate source one of the alternate rungs will not rewrite is reported here too, with the skip's own message in the detail: the rung refuses, the core prune takes the visit, and the message is a finding about that transform rather than a category. | Case by case. |
 | `unrecorded` | The record was filed before #103 and carries no reason. | Unknown — it is counted separately rather than guessed at. |
 
@@ -32,9 +35,9 @@ visits (#137).
 
 Since #138 the run walks the edge half of the pool as well as the neuron half,
 so these codes are the ones an operator will actually see against a visit key
-rather than a neuron UUID. Four of the codes above are in scope for a synapse
-visit and no others — and two of those four are now retired, so what an edge
-can still report is `missing-activation` and `validation-failed`:
+rather than a neuron UUID. Five of the codes above are in scope for a synapse
+visit and no others — and two of those five are now retired, so what an edge
+can still report is `missing-activation`, `validation-failed` and `frozen`:
 
 | Code | When a synapse visit reports it |
 |---|---|
@@ -42,6 +45,7 @@ can still report is `missing-activation` and `validation-failed`:
 | `unsafe-topology` | Never. Retired by Issue #192 — see the table above. A request naming an edge the incumbent does not carry is a defect, counted under `other`. |
 | `aggregate-squash` | Never. Retired by Issue #200 — see the table above. An aggregate destination refuses neither an **edge** cut nor a neuron one: since Issue #182 the shared engine removes the term and the scorer judges the result; since Issue #196 it *compensates* a destination the cut leaves with **no inward edge** — a zero-edge `MINIMUM` or `MAXIMUM` evaluates to its bias, so the term folds there like any point-wise one — and since Issue #197 it converts one left holding a single inward edge to `IDENTITY` or `ABSOLUTE`. A destination that keeps more than one inward edge is named on the core report as uncompensated, not blocked. `IF` is never folded, whatever it is left with. |
 | `validation-failed` | The cleanup could not repair the cut into a valid canonical form, or the creature it returned failed Ockham's own validation. Following a *supported* core prune that is a rewrite-engine defect, not a normal outcome — see [pruning-ownership.md](pruning-ownership.md). |
+| `frozen` | The edge is frozen, or one of its endpoint neurons is. Core refuses the cut and the synapse stays in place. Since Issue #328 this is the creature's own mark, not a validation failure. |
 
 Since Issue #182 an edge out of an implicit `input-N`, and a typed role into an
 `IF`, are **ordinary candidates**: the shared engine names an edge by its
@@ -300,6 +304,10 @@ unmeasured visit is a scored candidate, see
   edge (rule 18), so a validated incumbent never holds one. The code exists so a
   transform that would leave one refuses rather than emitting a candidate that
   cannot validate.
+- **`frozen`** — the cut would break a frozen neuron or synapse (NEAT-AI-core
+  #964). This is not a missing path: frozen structure is never pruned, and the
+  mark is the creature's own (Issue #328), so the visit is left in place and
+  counted here rather than under `validation-failed`.
 
 ## The fixture gate: zero blocked, and a kind on every record (Issue #202)
 

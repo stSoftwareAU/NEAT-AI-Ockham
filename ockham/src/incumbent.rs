@@ -174,7 +174,8 @@ fn close(a: f64, b: f64) -> bool {
     a == b || (a - b).abs() <= 1e-12 * a.abs().max(b.abs())
 }
 
-/// Structural equality with a 1e-12 relative tolerance on weights and biases.
+/// Structural equality with a 1e-12 relative tolerance on weights and biases,
+/// and the `frozen` mark compared exactly on every neuron and synapse.
 pub fn creatures_equivalent(a: &CreatureExport, b: &CreatureExport) -> Result<(), String> {
     if a.input != b.input
         || a.output != b.output
@@ -191,6 +192,7 @@ pub fn creatures_equivalent(a: &CreatureExport, b: &CreatureExport) -> Result<()
             || x.neuron_type != y.neuron_type
             || x.squash != y.squash
             || !close(x.bias, y.bias)
+            || x.frozen != y.frozen
         {
             return Err(format!("neuron `{}` differs", x.uuid));
         }
@@ -200,8 +202,29 @@ pub fn creatures_equivalent(a: &CreatureExport, b: &CreatureExport) -> Result<()
             || x.to_uuid != y.to_uuid
             || x.synapse_type != y.synapse_type
             || !close(x.weight, y.weight)
+            || x.frozen != y.frozen
         {
             return Err(format!("synapse `{}`→`{}` differs", x.from_uuid, x.to_uuid));
+        }
+    }
+    Ok(())
+}
+
+/// Refuse a candidate that moves a frozen part of `before` (Issue #328).
+///
+/// Core owns the topology rule. Ockham has no refit, so a frozen bias must not
+/// move either, and core does not check biases.
+pub fn guard_frozen(before: &CreatureExport, after: &CreatureExport) -> Result<(), String> {
+    neat_core::check_frozen_topology(before, after).map_err(|e| format!("frozen topology: {e}"))?;
+    for n in before.neurons.iter().filter(|n| n.is_frozen()) {
+        let Some(m) = after.neurons.iter().find(|m| m.uuid == n.uuid) else {
+            return Err(format!("frozen neuron `{}` is missing", n.uuid));
+        };
+        if m.bias.to_bits() != n.bias.to_bits() {
+            return Err(format!(
+                "frozen neuron `{}` bias moved from {} to {}",
+                n.uuid, n.bias, m.bias
+            ));
         }
     }
     Ok(())
@@ -307,7 +330,80 @@ pub fn now_unix() -> u64 {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::fixtures::{identity_creature_json, recurrent_flagged_creature_json};
+    use crate::fixtures::{
+        creature, hidden_identity_creature, identity_creature_json, neuron,
+        recurrent_flagged_creature_json,
+    };
+
+    /// Set the frozen mark on the neuron named `uuid`.
+    fn freeze_neuron(c: &mut CreatureExport, uuid: &str) {
+        c.neurons
+            .iter_mut()
+            .find(|n| n.uuid == uuid)
+            .unwrap()
+            .frozen = Some(true);
+    }
+
+    /// Set the frozen mark on the synapse `from → to`.
+    fn freeze_synapse(c: &mut CreatureExport, from: &str, to: &str) {
+        c.synapses
+            .iter_mut()
+            .find(|s| s.from_uuid == from && s.to_uuid == to)
+            .unwrap()
+            .frozen = Some(true);
+    }
+
+    #[test]
+    fn frozen_mark_on_a_neuron_is_compared() {
+        let a = hidden_identity_creature(0.0, 1.0);
+        let mut b = a.clone();
+        freeze_neuron(&mut b, "h1");
+        let err = creatures_equivalent(&a, &b).unwrap_err();
+        assert!(err.contains("neuron `h1` differs"), "{err}");
+    }
+
+    #[test]
+    fn frozen_mark_on_a_synapse_is_compared() {
+        let a = hidden_identity_creature(0.0, 1.0);
+        let mut b = a.clone();
+        freeze_synapse(&mut b, "input-0", "h1");
+        let err = creatures_equivalent(&a, &b).unwrap_err();
+        assert!(err.contains("synapse `input-0`→`h1` differs"), "{err}");
+    }
+
+    #[test]
+    fn equal_frozen_marks_are_equivalent() {
+        let mut a = hidden_identity_creature(0.0, 1.0);
+        freeze_neuron(&mut a, "h1");
+        freeze_synapse(&mut a, "input-0", "h1");
+        let b = a.clone();
+        assert_eq!(creatures_equivalent(&a, &b), Ok(()));
+    }
+
+    #[test]
+    fn frozen_marks_survive_load_and_write() {
+        let tmp = tempfile::tempdir().unwrap();
+        let src = tmp.path().join("creature.json");
+        let text = r#"{"input":1,"output":1,"neurons":[{"type":"hidden","uuid":"h1","bias":0.0,"squash":"IDENTITY","frozen":true},{"type":"output","uuid":"output-0","bias":0.0,"squash":"IDENTITY"}],"synapses":[{"fromUUID":"input-0","toUUID":"h1","weight":1.0,"frozen":true},{"fromUUID":"h1","toUUID":"output-0","weight":1.0}],"semanticVersion":"4.0.0","forwardOnly":true}"#;
+        std::fs::write(&src, text).unwrap();
+        let inc = load_incumbent(&src).unwrap();
+        let h1 = inc
+            .creature
+            .neurons
+            .iter()
+            .find(|n| n.uuid == "h1")
+            .unwrap();
+        assert_eq!(h1.frozen, Some(true));
+        let syn = inc
+            .creature
+            .synapses
+            .iter()
+            .find(|s| s.from_uuid == "input-0")
+            .unwrap();
+        assert_eq!(syn.frozen, Some(true));
+        let json = creature_to_json(&inc.creature).unwrap();
+        assert_eq!(json.matches(r#""frozen":true"#).count(), 2, "{json}");
+    }
 
     #[test]
     fn source_is_untouched_and_copy_matches() {
@@ -340,6 +436,74 @@ mod tests {
         let err = load_incumbent(&src).unwrap_err();
         assert!(matches!(err, IncumbentError::NotForwardOnly), "{err}");
         assert_eq!(std::fs::read_to_string(&src).unwrap(), text);
+    }
+
+    #[test]
+    fn guard_frozen_accepts_an_unchanged_creature() {
+        let mut a = hidden_identity_creature(0.5, 1.0);
+        freeze_neuron(&mut a, "h1");
+        freeze_synapse(&mut a, "input-0", "h1");
+        assert_eq!(guard_frozen(&a, &a.clone()), Ok(()));
+    }
+
+    #[test]
+    fn guard_frozen_accepts_removing_a_plain_neuron() {
+        let a = hidden_identity_creature(0.5, 1.0);
+        let b = creature(
+            1,
+            1,
+            vec![neuron("output", "output-0", 0.0, Some("IDENTITY"))],
+            vec![],
+        );
+        assert_eq!(guard_frozen(&a, &b), Ok(()));
+    }
+
+    #[test]
+    fn guard_frozen_refuses_removing_a_frozen_neuron() {
+        let mut a = hidden_identity_creature(0.5, 1.0);
+        freeze_neuron(&mut a, "h1");
+        let b = creature(
+            1,
+            1,
+            vec![neuron("output", "output-0", 0.0, Some("IDENTITY"))],
+            vec![],
+        );
+        let err = guard_frozen(&a, &b).unwrap_err();
+        assert!(err.starts_with("frozen topology:"), "{err}");
+        assert!(err.contains("h1"), "{err}");
+    }
+
+    #[test]
+    fn guard_frozen_refuses_a_moved_frozen_bias() {
+        let mut a = hidden_identity_creature(0.5, 1.0);
+        freeze_neuron(&mut a, "h1");
+        let mut b = a.clone();
+        b.neurons.iter_mut().find(|n| n.uuid == "h1").unwrap().bias = 0.75;
+        let err = guard_frozen(&a, &b).unwrap_err();
+        assert!(err.contains("h1"), "{err}");
+        assert!(err.contains("0.5") && err.contains("0.75"), "{err}");
+    }
+
+    #[test]
+    fn guard_frozen_allows_a_moved_plain_bias() {
+        let a = hidden_identity_creature(0.5, 1.0);
+        let mut b = a.clone();
+        b.neurons.iter_mut().find(|n| n.uuid == "h1").unwrap().bias = 0.75;
+        assert_eq!(guard_frozen(&a, &b), Ok(()));
+    }
+
+    #[test]
+    fn guard_frozen_refuses_a_moved_frozen_weight() {
+        let mut a = hidden_identity_creature(0.5, 1.0);
+        freeze_synapse(&mut a, "input-0", "h1");
+        let mut b = a.clone();
+        b.synapses
+            .iter_mut()
+            .find(|s| s.from_uuid == "input-0")
+            .unwrap()
+            .weight = 0.75;
+        let err = guard_frozen(&a, &b).unwrap_err();
+        assert!(err.starts_with("frozen topology:"), "{err}");
     }
 
     #[test]

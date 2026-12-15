@@ -408,7 +408,20 @@ fn exact_cleanup_pre_pass(
     };
     let original = score(incumbent)?;
     let mut adopted = None;
-    if report.changed {
+    // Before the compacted creature is scored for adoption (Issue #328). Core
+    // may hand back a rewrite that breaks a frozen mark it does not check (its
+    // `simplifyLargeWeights` rescales a frozen neuron's bias), so a breach
+    // discards the rewrite and keeps the original, like a lower score does.
+    let frozen_breach = report
+        .changed
+        .then(|| crate::incumbent::guard_frozen(&incumbent.creature, &done.creature).err())
+        .flatten();
+    if let Some(breach) = frozen_breach {
+        let reason =
+            format!("compacted creature breaks a frozen mark: {breach}; keeping the original");
+        log::warn(&format!("exact cleanup: {reason}"));
+        report.retain_original(reason);
+    } else if report.changed {
         let candidate = Incumbent::from_creature(done.creature, "ockham-canonical")
             .map_err(|e| e.to_string())?;
         // The compacted score wrote `baseline.json` last (or failed part-way),
@@ -3640,6 +3653,9 @@ fn apply_local_win(
     screens: Option<&[Screened]>,
     opening_hidden: usize,
 ) -> Result<StampedAccept, String> {
+    // First, so a refused win journals, stamps, and publishes nothing (Issue #328).
+    crate::incumbent::guard_frozen(&incumbent.creature, &win.creature)
+        .map_err(|e| format!("refusing local win: {e}"))?;
     let last = win.candidate.kind;
     let cuts = win.candidate.uuids.len();
     // A replayed neighbourhood is stamped as the group it is, not as a bundle
@@ -4996,6 +5012,140 @@ mod tests {
         assert!(best.contains("replay-bundle"), "{best}");
         assert!(!best.contains("h_a"), "{best}");
         assert!(!best.contains("h_b"), "{best}");
+    }
+
+    /// A frozen hidden neuron and its synapses survive an accepting run, while
+    /// its unfrozen sibling is pruned (Issue #328).
+    #[test]
+    fn frozen_hidden_neuron_survives_an_accepting_run() {
+        let tmp = tempfile::tempdir().unwrap();
+        let (creature, train) = two_hidden_paths(tmp.path());
+        let mut c =
+            neat_core::parse_creature_json(&std::fs::read_to_string(&creature).unwrap()).unwrap();
+        for n in c.neurons.iter_mut().filter(|n| n.uuid == "h_a") {
+            n.frozen = Some(true);
+        }
+        for s in c
+            .synapses
+            .iter_mut()
+            .filter(|s| s.from_uuid == "h_a" || s.to_uuid == "h_a")
+        {
+            s.frozen = Some(true);
+        }
+        std::fs::write(&creature, neat_core::creature_to_json_pretty(&c).unwrap()).unwrap();
+        let cfg = OckhamConfig {
+            creature,
+            training_data: train,
+            output_dir: tmp.path().join("out"),
+            timeout: Duration::from_secs(30),
+            max_experiments: Some(8),
+            seed: Some(1),
+            candidates: 8,
+            ..test_defaults()
+        };
+        let scorer = ScriptedScorer {
+            baseline_score: 0.50,
+            candidate_score: Some(0.80),
+            ..ScriptedScorer::ok(0.50, 0.50)
+        };
+        let run = establish_run(&cfg, &scorer).unwrap();
+        assert!(run.accepts >= 1, "accepts={}", run.accepts);
+        let best: serde_json::Value = serde_json::from_str(
+            &std::fs::read_to_string(cfg.output_dir.join("best.json")).unwrap(),
+        )
+        .unwrap();
+        let neurons = best["neurons"].as_array().unwrap();
+        assert!(neurons.iter().all(|n| n["uuid"] != "h_b"), "{best}");
+        let h_a = neurons
+            .iter()
+            .find(|n| n["uuid"] == "h_a")
+            .unwrap_or_else(|| panic!("h_a was removed: {best}"));
+        assert_eq!(h_a["frozen"], true, "{best}");
+        assert_eq!(h_a["type"], "hidden", "{best}");
+        assert_eq!(h_a["squash"], "IDENTITY", "{best}");
+        assert_eq!(h_a["bias"].as_f64(), Some(0.0), "{best}");
+        let synapses = best["synapses"].as_array().unwrap();
+        let touching: Vec<_> = c
+            .synapses
+            .iter()
+            .filter(|s| s.from_uuid == "h_a" || s.to_uuid == "h_a")
+            .collect();
+        assert_eq!(touching.len(), 2);
+        for s in touching {
+            let kept = synapses
+                .iter()
+                .find(|v| {
+                    v["fromUUID"] == s.from_uuid.as_str() && v["toUUID"] == s.to_uuid.as_str()
+                })
+                .unwrap_or_else(|| panic!("{} -> {} removed: {best}", s.from_uuid, s.to_uuid));
+            assert_eq!(kept["weight"].as_f64(), Some(s.weight), "{best}");
+            assert_eq!(kept["frozen"], true, "{best}");
+        }
+    }
+
+    /// Core's `simplifyLargeWeights` rescales a frozen ABSOLUTE neuron's bias,
+    /// which core's frozen check admits. The pre-pass keeps the original and
+    /// the run carries on, rather than failing (Issue #328).
+    #[test]
+    fn a_compaction_that_moves_a_frozen_bias_keeps_the_original_and_the_run_goes_on() {
+        use crate::fixtures::{neuron, synapse};
+        let tmp = tempfile::tempdir().unwrap();
+        let mut h = neuron("hidden", "h", 1.0e6, Some("ABSOLUTE"));
+        h.frozen = Some(true);
+        let c = crate::fixtures::creature(
+            1,
+            1,
+            vec![h, neuron("output", "output-0", 0.0, Some("IDENTITY"))],
+            vec![
+                synapse("input-0", "h", 1.0e6),
+                synapse("h", "output-0", 1.0e-6),
+            ],
+        );
+        let creature = tmp.path().join("creature.json");
+        std::fs::write(&creature, neat_core::creature_to_json_pretty(&c).unwrap()).unwrap();
+        let train = tmp.path().join("train");
+        std::fs::create_dir(&train).unwrap();
+        write_bin_file(
+            &train.join("0.bin"),
+            &[(vec![1.0f32], vec![1.0f32]), (vec![2.0], vec![2.0])],
+        )
+        .unwrap();
+        let cfg = cleanup_config(creature, train, tmp.path().join("out"), true);
+
+        let run = establish_run(&cfg, &ScriptedScorer::ok(0.9, 0.1)).unwrap();
+
+        let report = run.exact_cleanup.expect("the pre-pass reports");
+        assert!(!report.changed, "{}", report.summary());
+        assert_eq!(report.rejected.len(), 1, "{:?}", report.rejected);
+        assert!(
+            report.rejected[0].contains("frozen neuron `h` bias moved from 1000000 to"),
+            "{:?}",
+            report.rejected
+        );
+        let filed: crate::canonical::CleanupReport = serde_json::from_str(
+            &std::fs::read_to_string(cfg.output_dir.join(EXACT_CLEANUP_FILE)).unwrap(),
+        )
+        .unwrap();
+        assert_eq!(filed, report);
+        let best: serde_json::Value = serde_json::from_str(
+            &std::fs::read_to_string(cfg.output_dir.join("best.json")).unwrap(),
+        )
+        .unwrap();
+        let kept = best["neurons"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .find(|n| n["uuid"] == "h")
+            .unwrap_or_else(|| panic!("h was removed: {best}"));
+        assert_eq!(kept["bias"].as_f64(), Some(1.0e6), "{best}");
+        assert_eq!(kept["frozen"], true, "{best}");
+        let weights: Vec<_> = best["synapses"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .map(|s| s["weight"].as_f64().unwrap())
+            .collect();
+        assert_eq!(weights, vec![1.0e6, 1.0e-6], "{best}");
     }
 
     /// `input-0 → a1 → a2 → output-0`, beside a lone `z → output-0`, on disk

@@ -40,7 +40,7 @@ use std::fmt;
 
 use neat_core::CreatureExport;
 
-use crate::ablation::{RemovedNeuron, StructureSnapshot, core_cleanup};
+use crate::ablation::{CleanupRefusal, RemovedNeuron, StructureSnapshot, core_cleanup};
 use crate::blocked::BlockedReason;
 use crate::fixtures::sort_synapses_canonically;
 use crate::incumbent::validate_creature;
@@ -62,6 +62,8 @@ pub enum SubstitutionSkip {
     /// The neuron feeds nothing, so a constant in its place would be dead
     /// weight NEAT-AI-core rejects (rule 16).
     NoOutgoing(String),
+    /// The substitution would break a frozen neuron or synapse (Issue #328).
+    Frozen(String),
     /// Final candidate failed `creature.validate()`.
     Invalid(String),
 }
@@ -76,7 +78,17 @@ impl SubstitutionSkip {
             Self::UnknownNeuron(_) | Self::NotHidden { .. } => BlockedReason::Other,
             Self::NonFiniteMean(_) => BlockedReason::MissingActivation,
             Self::NoOutgoing(_) => BlockedReason::NoOutputPath,
+            Self::Frozen(_) => BlockedReason::Frozen,
             Self::Invalid(_) => BlockedReason::ValidationFailed,
+        }
+    }
+}
+
+impl From<CleanupRefusal> for SubstitutionSkip {
+    fn from(refusal: CleanupRefusal) -> Self {
+        match refusal {
+            CleanupRefusal::Frozen(m) => Self::Frozen(m),
+            CleanupRefusal::Refused(m) => Self::Invalid(m),
         }
     }
 }
@@ -92,6 +104,7 @@ impl fmt::Display for SubstitutionSkip {
             Self::NoOutgoing(u) => {
                 write!(f, "`{u}` feeds nothing; a constant there is dead weight")
             }
+            Self::Frozen(m) => write!(f, "frozen, left in place: {m}"),
             Self::Invalid(m) => write!(f, "candidate failed creature.validate(): {m}"),
         }
     }
@@ -145,10 +158,16 @@ pub fn substitute_constant(
     }
 
     let before = StructureSnapshot::of(incumbent);
-    let mut working = neat_core::substitute_constant_target(incumbent, uuid, mean)
-        .map_err(|error| SubstitutionSkip::Invalid(error.to_string()))?;
+    let mut working = neat_core::substitute_constant_target(incumbent, uuid, mean).map_err(
+        |error| match error {
+            frozen @ neat_core::TargetTransformError::FrozenTopology(_) => {
+                SubstitutionSkip::Frozen(frozen.to_string())
+            }
+            other => SubstitutionSkip::Invalid(other.to_string()),
+        },
+    )?;
 
-    let removed_neurons = core_cleanup(&mut working).map_err(SubstitutionSkip::Invalid)?;
+    let removed_neurons = core_cleanup(&mut working)?;
     sort_synapses_canonically(&mut working);
     validate_creature(&working).map_err(|e| SubstitutionSkip::Invalid(e.to_string()))?;
 
@@ -337,6 +356,27 @@ mod tests {
             "h_src fed only h_max, so it cascades away: {types:?}"
         );
         validate_creature(&result.creature).unwrap();
+    }
+
+    /// A frozen neuron is the creature's own structure (Issue #328): the
+    /// substitution that would replace it is refused as `frozen`, and the
+    /// unmarked neuron substitutes.
+    #[test]
+    fn a_frozen_neuron_is_not_substituted_and_is_filed_as_frozen() {
+        let mut incumbent = constant_source_fixture();
+        incumbent
+            .neurons
+            .iter_mut()
+            .find(|n| n.uuid == "h_src")
+            .unwrap()
+            .frozen = Some(true);
+        let skip = substitute_constant(&incumbent, "h_src", 1.5)
+            .expect_err("a frozen neuron is not replaced");
+        assert!(matches!(skip, SubstitutionSkip::Frozen(_)), "{skip}");
+        assert_eq!(skip.blocked_reason(), BlockedReason::Frozen, "{skip}");
+
+        let free = constant_source_fixture();
+        substitute_constant(&free, "h_src", 1.5).expect("the unmarked neuron substitutes");
     }
 
     #[test]
