@@ -37,8 +37,8 @@ use std::collections::{BTreeMap, HashMap, HashSet};
 use std::fmt;
 
 use neat_core::{
-    CompactMode, CompactOptions, CompactOutcome, CreatureExport, StaticIfRewrite, SynapseType,
-    compact_creature,
+    CompactMode, CompactOptions, CompactOutcome, CorpusIfError, CreatureExport, StaticIfRewrite,
+    SynapseType, compact_creature,
 };
 use serde::{Deserialize, Serialize};
 
@@ -405,9 +405,15 @@ pub fn canonicalise(incumbent: &CreatureExport) -> Result<Canonicalisation, Clea
 /// unchanged. A result that would grow the structure is discarded: `done` is
 /// kept and the reason is recorded in [`CleanupReport::rejected`].
 ///
+/// A frozen refusal (Issue #328) is not an error. A decided IF that core refuses
+/// because flattening it would break frozen topology is left in place and named
+/// in [`CleanupReport::rejected`]; the others are still flattened. If none can
+/// be, `done` is kept.
+///
 /// # Errors
 ///
-/// Fails when core refuses the proof or the flattened creature is invalid.
+/// Fails when core refuses the proof for any other reason, or the flattened
+/// creature is invalid.
 pub fn flatten_corpus_decided(
     done: Canonicalisation,
     incumbent: &CreatureExport,
@@ -416,8 +422,53 @@ pub fn flatten_corpus_decided(
     if decided.is_empty() {
         return Ok(done);
     }
-    let outcome = neat_core::flatten_corpus_decided_ifs(&done.creature, decided, false)
-        .map_err(|e| CleanupError::CorpusIf(e.to_string()))?;
+    let mut done = done;
+    let (kept, outcome) =
+        match neat_core::flatten_corpus_decided_ifs(&done.creature, decided, false) {
+            Ok(outcome) => (decided.to_vec(), outcome),
+            Err(CorpusIfError::FrozenTopology(_)) => {
+                // Core refused the batch as a whole, so ask about each IF alone.
+                let mut kept = Vec::new();
+                for d in decided {
+                    match neat_core::flatten_corpus_decided_ifs(
+                        &done.creature,
+                        std::slice::from_ref(d),
+                        false,
+                    ) {
+                        Ok(_) => kept.push(d.clone()),
+                        Err(CorpusIfError::FrozenTopology(e)) => {
+                            done.report.rejected.push(format!(
+                                "corpus-decided IF {} was left in place because flattening \
+                                 it would break frozen topology: {e}",
+                                d.uuid
+                            ));
+                        }
+                        Err(other) => return Err(CleanupError::CorpusIf(other.to_string())),
+                    }
+                }
+                let flattened = if kept.is_empty() {
+                    None
+                } else {
+                    match neat_core::flatten_corpus_decided_ifs(&done.creature, &kept, false) {
+                        Ok(outcome) => Some(outcome),
+                        Err(CorpusIfError::FrozenTopology(_)) => None,
+                        Err(other) => return Err(CleanupError::CorpusIf(other.to_string())),
+                    }
+                };
+                match flattened {
+                    Some(outcome) => (kept, outcome),
+                    None => {
+                        done.report.rejected.push(
+                            "no corpus-decided IF could be flattened without breaking frozen \
+                             topology; kept the canonical result"
+                                .to_string(),
+                        );
+                        return Ok(done);
+                    }
+                }
+            }
+            Err(other) => return Err(CleanupError::CorpusIf(other.to_string())),
+        };
     let mut working = outcome.creature;
     working.memetic = None;
     sort_synapses_canonically(&mut working);
@@ -425,7 +476,6 @@ pub fn flatten_corpus_decided(
         CleanupError::CorpusIf(format!("flattened creature failed validation: {e}"))
     })?;
     let after = StructureSnapshot::of(&working);
-    let mut done = done;
     if after.growth_units > done.report.after.growth_units {
         done.report.rejected.push(format!(
             "corpus-decided IF flatten grew the structure ({:.1} → {:.1} growth units); \
@@ -468,7 +518,7 @@ pub fn flatten_corpus_decided(
     let synapses_removed = done.creature.synapses.len() as i64 - working.synapses.len() as i64;
     report.rules.push(RuleTally {
         rule: CORPUS_IF_RULE.to_string(),
-        applications: decided.len(),
+        applications: kept.len(),
         neurons_removed,
         synapses_removed,
         growth_units_saved: rule_growth_units(hidden_removed, synapses_removed),
@@ -579,7 +629,9 @@ fn removed_synapses(
 mod tests {
     use super::*;
     use crate::fixtures::{creature, neuron, synapse, typed_synapse};
-    use neat_core::{CompactRule, StaticIfRewrite, SynapseType, compile_creature};
+    use neat_core::{
+        CompactRule, StaticIfRewrite, SynapseType, check_frozen_topology, compile_creature,
+    };
 
     /// `input-0 →(2) h1 →(3) h2 →(1) output-0`, all IDENTITY.
     fn identity_chain() -> CreatureExport {
@@ -1446,5 +1498,132 @@ mod tests {
             CleanupError::CorpusIf(m) => assert!(m.contains("h_pos"), "{m}"),
             other => panic!("expected CorpusIf, got {other:?}"),
         }
+    }
+
+    /// Two decided IFs: `m` (arms `h_pos` / `h_neg`) and `n` (arms `g_pos` / `g_neg`).
+    fn two_if_creature() -> CreatureExport {
+        creature(
+            2,
+            1,
+            vec![
+                neuron("hidden", "h_pos", 0.0, Some("IDENTITY")),
+                neuron("hidden", "h_neg", 0.0, Some("TANH")),
+                neuron("hidden", "m", 0.0, Some("IF")),
+                neuron("hidden", "g_pos", 0.0, Some("IDENTITY")),
+                neuron("hidden", "g_neg", 0.0, Some("TANH")),
+                neuron("hidden", "n", 0.0, Some("IF")),
+                neuron("output", "output-0", 0.0, Some("IDENTITY")),
+            ],
+            vec![
+                synapse("input-1", "h_pos", 1.0),
+                synapse("input-1", "h_neg", 1.0),
+                typed_synapse("input-0", "m", 1.0, "condition"),
+                typed_synapse("h_pos", "m", 1.0, "positive"),
+                typed_synapse("h_neg", "m", 1.0, "negative"),
+                synapse("m", "output-0", 1.0),
+                synapse("input-1", "g_pos", 1.0),
+                synapse("input-1", "g_neg", 1.0),
+                typed_synapse("input-0", "n", 1.0, "condition"),
+                typed_synapse("g_pos", "n", 1.0, "positive"),
+                typed_synapse("g_neg", "n", 1.0, "negative"),
+                synapse("n", "output-0", 1.0),
+            ],
+        )
+    }
+
+    fn freeze_neuron(creature: &mut CreatureExport, uuid: &str) {
+        let n = creature
+            .neurons
+            .iter_mut()
+            .find(|n| n.uuid == uuid)
+            .expect("neuron to freeze");
+        n.frozen = Some(true);
+    }
+
+    #[test]
+    fn a_frozen_decided_if_is_left_in_place_and_the_other_is_still_flattened() {
+        let mut incumbent = two_if_creature();
+        freeze_neuron(&mut incumbent, "m");
+        sort_synapses_canonically(&mut incumbent);
+        let decided = vec![
+            StaticIfRewrite {
+                uuid: "m".into(),
+                branch: SynapseType::Positive,
+            },
+            StaticIfRewrite {
+                uuid: "n".into(),
+                branch: SynapseType::Positive,
+            },
+        ];
+        let done = flatten_corpus_decided(canonicalise(&incumbent).unwrap(), &incumbent, &decided)
+            .expect("a frozen refusal is not an error");
+        validate_creature(&done.creature).expect("valid");
+        // The frozen IF keeps its squash, its synapses and its frozen mark.
+        let m = done
+            .creature
+            .neurons
+            .iter()
+            .find(|n| n.uuid == "m")
+            .expect("frozen IF left in place");
+        assert_eq!(m.squash.as_deref(), Some("IF"));
+        assert_eq!(m.frozen, Some(true));
+        for (from, to) in [
+            ("input-0", "m"),
+            ("h_pos", "m"),
+            ("h_neg", "m"),
+            ("m", "output-0"),
+        ] {
+            assert!(
+                done.creature
+                    .synapses
+                    .iter()
+                    .any(|s| s.from_uuid == from && s.to_uuid == to),
+                "{from} -> {to} missing"
+            );
+        }
+        // The other decided IF is flattened: gone, or no longer an IF.
+        assert!(
+            done.creature
+                .neurons
+                .iter()
+                .all(|x| x.uuid != "n" || x.squash.as_deref() != Some("IF")),
+            "n still an IF"
+        );
+        assert!(!has_neuron(&done.creature, "g_neg"));
+        let tally = done
+            .report
+            .rules
+            .iter()
+            .find(|t| t.rule == CORPUS_IF_RULE)
+            .expect("corpusDecidedIf tally");
+        assert_eq!(tally.applications, 1, "only the flattened IF is counted");
+        assert!(
+            done.report
+                .rejected
+                .iter()
+                .any(|r| r.contains("corpus-decided IF m ")),
+            "frozen IF not named in rejected: {:?}",
+            done.report.rejected
+        );
+        check_frozen_topology(&incumbent, &done.creature).expect("frozen topology kept");
+    }
+
+    #[test]
+    fn a_lone_frozen_decided_if_keeps_the_canonical_result_and_records_it() {
+        let mut incumbent = corpus_if_creature();
+        freeze_neuron(&mut incumbent, "m");
+        let canonical = canonicalise(&incumbent).unwrap();
+        let done = flatten_corpus_decided(canonical.clone(), &incumbent, &positive_m())
+            .expect("a frozen refusal is not an error");
+        assert_eq!(done.creature, canonical.creature);
+        assert!(done.report.rules.iter().all(|t| t.rule != CORPUS_IF_RULE));
+        assert!(
+            done.report
+                .rejected
+                .iter()
+                .any(|r| r.contains("corpus-decided IF m ")),
+            "frozen IF not named in rejected: {:?}",
+            done.report.rejected
+        );
     }
 }
