@@ -463,8 +463,8 @@ mod tests {
     #[test]
     fn every_skip_names_the_structure_it_is_about() {
         let skip = AblationSkip::AggregateTarget {
-            uuid: "h_mean".into(),
-            squash: "MEAN".into(),
+            uuid: "h_max".into(),
+            squash: "MAXIMUM".into(),
         };
         // The message still names the aggregate; the *code* is `other` since
         // Issue #200, because core converts, folds or approximates that target
@@ -472,7 +472,7 @@ mod tests {
         assert_eq!(skip.blocked_reason(), BlockedReason::Other);
         assert_eq!(
             skip.to_string(),
-            "aggregate target `h_mean` (`MEAN`); skipped"
+            "aggregate target `h_max` (`MAXIMUM`); skipped"
         );
         let skip = AblationSkip::UnknownNeuron("nope".into());
         assert_eq!(skip.blocked_reason(), BlockedReason::Other);

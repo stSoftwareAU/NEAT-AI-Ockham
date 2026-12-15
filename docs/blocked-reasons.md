@@ -15,7 +15,7 @@ in `screens/<host>.jsonl`, and every reporting surface counts by it.
 
 | Code | What it means | Can the razor build a candidate? |
 |---|---|---|
-| `aggregate-squash` | **Retired (Issue #200) — no current binary files it.** It meant "the neuron, or something a bias fold would touch, uses an aggregate squash (`IF`, `MEAN`, `MINIMUM`, …) that does not sum its inputs", and on a forest-heavy creature it was the dominant category. There is no such refusal left: NEAT-AI-core **converts** an aggregate target a cut leaves holding one inward edge to `IDENTITY`/`ABSOLUTE` (#197), **folds** one left holding none into its bias (#196), and otherwise **drops** the term and labels the candidate `Approximate`, naming the target on `uncompensated`. The aggregate refusals Ockham keeps — the ablation's aggregate neuron, aggregate target and unknown squash, the exact collapse's aggregate target, the merge's aggregate target — are alternate rungs whose refusal falls through to the core prune, so each is a finding about that transform, counted under `other`. The code is still **read**, so fleet history deserialises; a **blocked** record carrying it is dropped at load, because the visit deserves to be tried again. | Yes — it is an ordinary candidate now. |
+| `aggregate-squash` | **Retired (Issue #200) — no current binary files it.** It meant "the neuron, or something a bias fold would touch, uses an aggregate squash (`IF`, `MINIMUM`, `MAXIMUM`, …) that does not sum its inputs", and on a forest-heavy creature it was the dominant category. There is no such refusal left: NEAT-AI-core **converts** an aggregate target a cut leaves holding one inward edge to `IDENTITY`/`ABSOLUTE` (#197), **folds** one left holding none into its bias (#196), and otherwise **drops** the term and labels the candidate `Approximate`, naming the target on `uncompensated`. The aggregate refusals Ockham keeps — the ablation's aggregate neuron, aggregate target and unknown squash, the exact collapse's aggregate target, the merge's aggregate target — are alternate rungs whose refusal falls through to the core prune, so each is a finding about that transform, counted under `other`. The code is still **read**, so fleet history deserialises; a **blocked** record carrying it is dropped at load, because the visit deserves to be tried again. | Yes — it is an ordinary candidate now. |
 | `unsafe-topology` | **Retired (Issue #192) — no current binary files it.** It meant "the transform cannot treat the neuron as an ordinary hidden unit", and on a real creature it was almost the whole blocked population: an edge out of an implicit `input-N`, and a typed role into an `IF`, were refused outright by Ockham's own rewrite. There is no such thing. Every hidden neuron the incumbent carries and every edge it lists is a target the shared NEAT-AI-core engine builds (#182), so what stops a visit is a request naming structure the incumbent does not carry — a defect, counted under `other`. Since Issue #199 an unmeasured visit is not one either: it is pruned uncompensated rather than blocked. The code is still **read**, so fleet history deserialises; a **blocked** record carrying it is dropped at load, because it was filed by a razor that no longer exists and the visit deserves to be tried again. | Yes — it is an ordinary candidate now. |
 | `missing-activation` | A statistic that is present but not a usable number — a non-finite mean, a negative variance, a proxy that does not hold up. NEAT-AI-core refuses such a request outright, and Ockham's own rewrites refuse one the same way (a merge whose fitted relation is non-finite, a constant substitution or an ablation with a non-finite mean). Since Issue #199 an **absent** statistic is no longer one of these: an unmeasured neuron, and an edge whose source resolves to no fold value, go to core carrying no statistics at all, are pruned uncompensated under `no-statistics` and are screened as ordinary scored candidates. | No — but a sweep visit should not reach it either. NEAT-AI-core clamps every activation to a finite range, so a record carrying this code names a corrupt statistic to fix rather than a category to build a path for. |
 | `validation-failed` | A candidate was built and NEAT-AI-core `creature.validate()` rejected it. | No — failing closed is the point. |
@@ -40,7 +40,7 @@ can still report is `missing-activation` and `validation-failed`:
 |---|---|
 | `missing-activation` | Never in normal operation. Since Issue #199 a source that resolves to no fold value — an unmeasured hidden source, an unparsable constant, an output as a source — no longer stops the visit: the request goes to core with no statistic, the edge is cut, and the target core could not compensate is named `no-statistics` on the candidate's own report. The resolver filters a non-finite mean to nothing for exactly that reason, so an edge visit reaches this code only if a statistic that got past it is unusable. |
 | `unsafe-topology` | Never. Retired by Issue #192 — see the table above. A request naming an edge the incumbent does not carry is a defect, counted under `other`. |
-| `aggregate-squash` | Never. Retired by Issue #200 — see the table above. An aggregate destination refuses neither an **edge** cut nor a neuron one: since Issue #182 the shared engine removes the term and the scorer judges the result; since Issue #196 it *compensates* a destination the cut leaves with **no inward edge** — a zero-edge `MINIMUM`, `MAXIMUM`, `MEAN` or `MINIMUM` evaluates to its bias, so the term folds there like any point-wise one — and since Issue #197 it converts one left holding a single inward edge to `IDENTITY` or `ABSOLUTE`. A destination that keeps more than one inward edge is named on the core report as uncompensated, not blocked. `IF` is never folded, whatever it is left with. |
+| `aggregate-squash` | Never. Retired by Issue #200 — see the table above. An aggregate destination refuses neither an **edge** cut nor a neuron one: since Issue #182 the shared engine removes the term and the scorer judges the result; since Issue #196 it *compensates* a destination the cut leaves with **no inward edge** — a zero-edge `MINIMUM` or `MAXIMUM` evaluates to its bias, so the term folds there like any point-wise one — and since Issue #197 it converts one left holding a single inward edge to `IDENTITY` or `ABSOLUTE`. A destination that keeps more than one inward edge is named on the core report as uncompensated, not blocked. `IF` is never folded, whatever it is left with. |
 | `validation-failed` | The cleanup could not repair the cut into a valid canonical form, or the creature it returned failed Ockham's own validation. Following a *supported* core prune that is a rewrite-engine defect, not a normal outcome — see [pruning-ownership.md](pruning-ownership.md). |
 
 Since Issue #182 an edge out of an implicit `input-N`, and a typed role into an
@@ -113,8 +113,8 @@ Refusing the **compensation** was right; refusing the **visit** was not. Core
 now answers every aggregate case:
 
 - a target the cut leaves holding **one** inward edge is converted to
-  `IDENTITY` or `ABSOLUTE`, which is what a one-term `MEAN`, `MINIMUM`,
-  `MAXIMUM` or `MINIMUM` is (#197);
+  `IDENTITY` or `ABSOLUTE`, which is what a one-term `MINIMUM` or `MAXIMUM`
+  is (#197);
 - a target left holding **none** evaluates to its bias, so the removed term
   folds there like a point-wise one (#196);
 - anything else drops the term, names the target on `PruneResult::uncompensated`
@@ -197,8 +197,8 @@ into an existing one.
 - its **outgoing** synapses still carry the constant to every target, and
   NEAT-AI-core's canonical cleanup (Issue #295) then normalises the constant to
   bias 1 and moves the mean into those weights, so `mean × weight` reaches each
-  target unchanged. Aggregate targets such as `MEAN` keep the same arity where
-  the edge remains.
+  target unchanged. Aggregate targets such as `MAXIMUM` keep the same arity
+  where the edge remains.
 
 Where the constant is an `IF`'s **condition**, the creature now decides it, so
 core rewrites that `IF` exactly into an `IDENTITY` over the branch the mean
@@ -208,8 +208,8 @@ condition edge go with the other branch.
 The claim being made is the razor's usual one — *this neuron's output is close
 enough to its mean* — and core's downstream rewrites are exact given it. It is not, however,
 a *weaker* claim than the bias fold: folding a mean into a summing target is
-linear, whereas pinning a `MEAN`, `MINIMUM` or `IF` **condition** input to its
-mean can change which branch the target takes. That is why this is a proposal
+linear, whereas pinning a `MINIMUM`, `MAXIMUM` or `IF` **condition** input to
+its mean can change which branch the target takes. That is why this is a proposal
 and not a simplification: the sampled screen and the full-corpus scorer are what
 decide whether the approximation held. Where the neuron really is constant, the
 substitution is exact.
@@ -315,7 +315,7 @@ and — the positive half — that every screen record carries no
 visited nothing would prove nothing, so the width comes from the fixture itself
 and `checked == checkable` is asserted beside the zero.
 
-The families covered are the aggregate `MEAN` creature of Issue #93,
+The families covered are the aggregate (`MAXIMUM`) creature of Issue #93,
 `fixtures::wide_creature` with an aggregate squash and point-wise,
 `fixtures::hidden_identity_creature`, `fixtures::shortcut_edge_creature`,
 `fixtures::identity_creature`, and `fixtures::if_minimum_creature` — added for

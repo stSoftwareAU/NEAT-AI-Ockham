@@ -317,7 +317,7 @@ mod tests {
                 {"type":"hidden","uuid":"h1","bias":0,"squash":"IDENTITY",
                  "tags":[{"name":"discovered","value":"ReLU6"}]},
                 {"type":"hidden","uuid":"h2","bias":0,"squash":"IDENTITY",
-                 "tags":[{"name":"discovered","value":"MEAN"},{"name":"design","value":"grq"}]},
+                 "tags":[{"name":"discovered","value":"MAXIMUM"},{"name":"design","value":"grq"}]},
                 {"type":"output","uuid":"output-0","bias":0,"squash":"IDENTITY"}
             ],
             "synapses":[{"fromUUID":"input-0","toUUID":"h1","weight":1},
@@ -358,7 +358,7 @@ mod tests {
         assert_eq!(
             survivor["tags"],
             serde_json::json!([
-                {"name":"discovered","value":"MEAN"},
+                {"name":"discovered","value":"MAXIMUM"},
                 {"name":"design","value":"grq"}
             ]),
             "the surviving tags must be written back byte-for-byte"

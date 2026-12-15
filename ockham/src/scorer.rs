@@ -487,11 +487,11 @@ mod tests {
 
     #[test]
     fn cohort_note_reads_a_fallback_line() {
-        let stderr = "[cohort] fallback to directory mode: creature c003 has a MEAN neuron\n";
+        let stderr = "[cohort] fallback to directory mode: creature c003 is recurrent\n";
         assert_eq!(
             cohort_note(stderr),
             Some(CohortNote::Fallback {
-                reason: "creature c003 has a MEAN neuron".to_string(),
+                reason: "creature c003 is recurrent".to_string(),
             })
         );
     }

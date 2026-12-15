@@ -1091,7 +1091,7 @@ mod tests {
         // topological cascade on the creature.
         creature
             .neurons
-            .push(neuron("hidden", "agg", 0.0, Some("MEAN")));
+            .push(neuron("hidden", "agg", 0.0, Some("MAXIMUM")));
         creature.synapses.push(synapse("hub", "agg", 1.0));
         creature.synapses.push(synapse("agg", "output-1", 1.0));
         crate::fixtures::sort_synapses_canonically(&mut creature);

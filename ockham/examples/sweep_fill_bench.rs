@@ -36,7 +36,7 @@ fn forest_creature(inputs: usize, hidden: usize, hubs: usize) -> CreatureExport 
         }
     }
     for hub in 0..hubs {
-        neurons.push(neuron("hidden", &format!("agg{hub}"), 0.0, Some("MEAN")));
+        neurons.push(neuron("hidden", &format!("agg{hub}"), 0.0, Some("MAXIMUM")));
         synapses.push(synapse(&format!("agg{hub}"), "output-0", 0.1));
     }
     neurons.push(neuron("output", "output-0", 0.0, Some("IDENTITY")));

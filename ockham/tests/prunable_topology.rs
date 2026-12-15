@@ -23,7 +23,7 @@ use neat_core::CreatureExport;
 /// Every shape the retired code used to cover, on one valid creature.
 ///
 /// `h_cond` is an IDENTITY feeding a `condition` role — the typed-synapse case;
-/// `h_if` is the `IF` that reads it; `h_mean` is an aggregate target that
+/// `h_if` is the `IF` that reads it; `h_max` is an aggregate target that
 /// cannot absorb a bias fold; `constant-0` and the implicit `input-0` are the
 /// non-hidden sources whose outgoing edges used to be refused outright.
 fn adversarial() -> CreatureExport {
@@ -35,7 +35,7 @@ fn adversarial() -> CreatureExport {
             neuron("hidden", "h_cond", 0.0, Some("IDENTITY")),
             neuron("hidden", "h_arm", 0.0, Some("TANH")),
             neuron("hidden", "h_if", 0.0, Some("IF")),
-            neuron("hidden", "h_mean", 0.0, Some("MEAN")),
+            neuron("hidden", "h_max", 0.0, Some("MAXIMUM")),
             neuron("output", "output-0", 0.0, Some("IDENTITY")),
         ],
         vec![
@@ -44,9 +44,9 @@ fn adversarial() -> CreatureExport {
             typed_synapse("h_cond", "h_if", 1.0, "condition"),
             typed_synapse("h_arm", "h_if", 1.0, "positive"),
             typed_synapse("constant-0", "h_if", -1.0, "negative"),
-            synapse("h_if", "h_mean", 1.0),
-            synapse("input-0", "h_mean", 1.0),
-            synapse("h_mean", "output-0", 1.0),
+            synapse("h_if", "h_max", 1.0),
+            synapse("input-0", "h_max", 1.0),
+            synapse("h_max", "output-0", 1.0),
         ],
     )
 }
@@ -62,7 +62,7 @@ fn every_hidden_neuron_is_a_pruning_candidate() {
         .filter(|n| n.neuron_type == "hidden")
         .map(|n| n.uuid.as_str())
         .collect();
-    assert_eq!(hidden, vec!["h_cond", "h_arm", "h_if", "h_mean"]);
+    assert_eq!(hidden, vec!["h_cond", "h_arm", "h_if", "h_max"]);
     for uuid in hidden {
         let built = prune_hidden_neuron(&incumbent, uuid, Some(0.25), None)
             .unwrap_or_else(|e| panic!("`{uuid}` must be prunable, got: {e}"));
@@ -133,7 +133,7 @@ fn no_transform_refusal_reports_a_retired_code() {
             "ablation:aggregate-neuron",
             AblationSkip::AggregateNeuron {
                 uuid: uuid(),
-                squash: "MEAN".into(),
+                squash: "MAXIMUM".into(),
             }
             .blocked_reason(),
         ),
@@ -162,7 +162,7 @@ fn no_transform_refusal_reports_a_retired_code() {
             "ablation:aggregate-target",
             AblationSkip::AggregateTarget {
                 uuid: uuid(),
-                squash: "MEAN".into(),
+                squash: "MAXIMUM".into(),
             }
             .blocked_reason(),
         ),
@@ -215,7 +215,7 @@ fn no_transform_refusal_reports_a_retired_code() {
             "collapse:aggregate-target",
             CollapseSkip::AggregateTarget {
                 uuid: uuid(),
-                squash: "MEAN".into(),
+                squash: "MAXIMUM".into(),
             }
             .blocked_reason(),
         ),
@@ -273,7 +273,7 @@ fn no_transform_refusal_reports_a_retired_code() {
             "merge:aggregate-target",
             MergeSkip::AggregateTarget {
                 uuid: uuid(),
-                squash: "MEAN".into(),
+                squash: "MAXIMUM".into(),
             }
             .blocked_reason(),
         ),
