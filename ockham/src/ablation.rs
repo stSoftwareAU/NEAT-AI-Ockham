@@ -246,6 +246,24 @@ impl fmt::Display for AblationSkip {
     }
 }
 
+/// Why [`core_cleanup`] refused a creature. Both variants carry the full message.
+#[derive(Debug, Clone, PartialEq)]
+pub(crate) enum CleanupRefusal {
+    /// Core would break a frozen neuron or synapse (Issue #328): the creature's
+    /// own mark, not a rewrite-engine defect.
+    Frozen(String),
+    /// Any other refusal, or a removed neuron this adapter cannot type.
+    Refused(String),
+}
+
+impl fmt::Display for CleanupRefusal {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        match self {
+            Self::Frozen(m) | Self::Refused(m) => f.write_str(m),
+        }
+    }
+}
+
 /// Run core's canonical cleanup over `working` and report what it did.
 ///
 /// `splice_identity: false` keeps candidate selection Ockham's: the cleanup
@@ -255,13 +273,20 @@ impl fmt::Display for AblationSkip {
 /// Fails loud: a creature core refuses, or a removed neuron this adapter cannot
 /// type, is an `Err` and leaves `working` unchanged. Records come back removed,
 /// then folded, then merged.
-pub(crate) fn core_cleanup(working: &mut CreatureExport) -> Result<Vec<RemovedNeuron>, String> {
+pub(crate) fn core_cleanup(
+    working: &mut CreatureExport,
+) -> Result<Vec<RemovedNeuron>, CleanupRefusal> {
     let options = CleanupOptions {
         if_repair: IfRepair::Rewrite,
         splice_identity: false,
     };
-    let outcome = cleanup_creature_with(working, options)
-        .map_err(|e| format!("core cleanup refused the creature: {e}"))?;
+    let outcome = cleanup_creature_with(working, options).map_err(|e| {
+        let message = format!("core cleanup refused the creature: {e}");
+        match e {
+            neat_core::CleanupError::FrozenTopology(_) => CleanupRefusal::Frozen(message),
+            _ => CleanupRefusal::Refused(message),
+        }
+    })?;
     let mut records = Vec::with_capacity(
         outcome.removed_neurons.len()
             + outcome.folded_neurons.len()
@@ -274,7 +299,9 @@ pub(crate) fn core_cleanup(working: &mut CreatureExport) -> Result<Vec<RemovedNe
             .find(|n| &n.uuid == uuid)
             .map(|n| n.neuron_type.clone())
             .ok_or_else(|| {
-                format!("core cleanup removed `{uuid}`, which the creature does not list")
+                CleanupRefusal::Refused(format!(
+                    "core cleanup removed `{uuid}`, which the creature does not list"
+                ))
             })?;
         records.push(RemovedNeuron {
             uuid: uuid.clone(),
@@ -453,7 +480,7 @@ mod tests {
         working.synapses.push(synapse("h_keep", "ghost", 1.0));
         let before = working.clone();
         let err = core_cleanup(&mut working).unwrap_err();
-        assert!(err.contains("ghost"), "{err}");
+        assert!(err.to_string().contains("ghost"), "{err}");
         assert_eq!(
             working, before,
             "a refused cleanup leaves the creature as it was"

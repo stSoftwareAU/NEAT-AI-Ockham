@@ -23,7 +23,7 @@ use std::fmt;
 use neat_core::{CreatureExport, SquashType, SynapseExport, parse_squash_name};
 use serde::Serialize;
 
-use crate::ablation::{StructureSnapshot, TransformClass, core_cleanup};
+use crate::ablation::{CleanupRefusal, StructureSnapshot, TransformClass, core_cleanup};
 use crate::blocked::BlockedReason;
 use crate::fixtures::sort_synapses_canonically;
 use crate::incumbent::validate_creature;
@@ -82,6 +82,8 @@ pub enum CollapseSkip {
         /// Growth units after.
         after: f64,
     },
+    /// The collapse would break a frozen neuron or synapse (Issue #328).
+    Frozen(String),
     /// Final candidate failed `creature.validate()`.
     Invalid(String),
 }
@@ -107,6 +109,7 @@ impl CollapseSkip {
             | Self::NotHidden { .. }
             | Self::TypedSynapse { .. }
             | Self::SelfLoop { .. } => BlockedReason::Other,
+            Self::Frozen(_) => BlockedReason::Frozen,
             Self::Invalid(_) => BlockedReason::ValidationFailed,
             // An IDENTITY that costs more to collapse than to keep, and a
             // neuron that was never IDENTITY, are both explicit findings
@@ -144,7 +147,17 @@ impl fmt::Display for CollapseSkip {
                 f,
                 "IDENTITY collapse raises growth units {before} → {after}; skipped"
             ),
+            Self::Frozen(m) => write!(f, "frozen, left in place: {m}"),
             Self::Invalid(m) => write!(f, "candidate failed creature.validate(): {m}"),
+        }
+    }
+}
+
+impl From<CleanupRefusal> for CollapseSkip {
+    fn from(refusal: CleanupRefusal) -> Self {
+        match refusal {
+            CleanupRefusal::Frozen(m) => Self::Frozen(m),
+            CleanupRefusal::Refused(m) => Self::Invalid(m),
         }
     }
 }
@@ -276,6 +289,9 @@ pub fn collapse_identity(
                 to_uuid,
                 synapse_type: "existing-typed".into(),
             },
+            frozen @ neat_core::IdentityTargetError::FrozenTopology(_) => {
+                CollapseSkip::Frozen(frozen.to_string())
+            }
             other => CollapseSkip::Invalid(other.to_string()),
         })?;
     let mut working = collapsed.creature;
@@ -292,7 +308,7 @@ pub fn collapse_identity(
         })
         .collect();
 
-    core_cleanup(&mut working).map_err(CollapseSkip::Invalid)?;
+    core_cleanup(&mut working)?;
     // The canonical zero finalisation (Issue #304): a bypass product `a·b` can
     // cancel or underflow to an exact ±0.0 edge that contributes nothing; the
     // scorer must not be asked to judge redundant structure, so core's
@@ -308,7 +324,7 @@ pub fn collapse_identity(
     // A pruned edge can strand its source with nothing left to read it; the
     // cleanup fixed point (the shared #894 recursive compaction) removes that
     // dead structure rather than leaving an invalid creature behind.
-    core_cleanup(&mut working).map_err(CollapseSkip::Invalid)?;
+    core_cleanup(&mut working)?;
     sort_synapses_canonically(&mut working);
 
     let after = StructureSnapshot::of(&working);
@@ -720,6 +736,34 @@ mod tests {
         // Idempotence: a second finalisation pass removes nothing.
         let again = neat_core::prune_zero_weight_synapses(&result.creature);
         assert_eq!(again.removed_zero_synapses, 0);
+    }
+
+    /// A frozen IDENTITY neuron is the creature's own structure (Issue #328):
+    /// the collapse that would delete it is refused as `frozen`, and the
+    /// unmarked neuron collapses.
+    #[test]
+    fn a_frozen_identity_neuron_is_left_in_place_and_filed_as_frozen() {
+        let mut incumbent = one_in_one_out(0.0, 2.0, 1.0);
+        incumbent
+            .neurons
+            .iter_mut()
+            .find(|n| n.uuid == "h1")
+            .unwrap()
+            .frozen = Some(true);
+        let skip = collapse_identity(&incumbent, "h1", CollapseOptions::default())
+            .expect_err("a frozen neuron is not collapsed");
+        assert!(matches!(skip, CollapseSkip::Frozen(_)), "{skip}");
+        assert_eq!(skip.blocked_reason(), BlockedReason::Frozen, "{skip}");
+
+        let mut free = incumbent.clone();
+        free.neurons
+            .iter_mut()
+            .find(|n| n.uuid == "h1")
+            .unwrap()
+            .frozen = None;
+        let collapsed = collapse_identity(&free, "h1", CollapseOptions::default())
+            .expect("the unmarked neuron collapses");
+        assert!(collapsed.creature.neurons.iter().all(|n| n.uuid != "h1"));
     }
 
     #[test]

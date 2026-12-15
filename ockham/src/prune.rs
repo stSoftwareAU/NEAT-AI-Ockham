@@ -400,19 +400,16 @@ fn reason_for(error: &PruneError) -> BlockedReason {
         | PruneError::UnknownSynapse { .. }
         | PruneError::Protected { .. }
         | PruneError::UnknownNeuronType { .. } => BlockedReason::Other,
+        // Core's frozen-family refusals (Issue #964): the creature's own mark,
+        // left in place rather than filed as a fault (Issue #328).
+        PruneError::Frozen { .. }
+        | PruneError::FrozenSynapse { .. }
+        | PruneError::FrozenTopology(_)
+        | PruneError::Cleanup(neat_core::CleanupError::FrozenTopology(_)) => BlockedReason::Frozen,
         // Core promised a canonical validated creature or none at all, so a
         // cleanup failure is a rewrite-engine defect, not a normal outcome
         // (`docs/pruning-ownership.md`).
         PruneError::Cleanup(_) => BlockedReason::ValidationFailed,
-        // Core's frozen-family refusals (Issue #964, core PR #966) and any
-        // variant a future core adds: not an activation or validation
-        // category this crate fills, so they are counted under Other until
-        // Ockham pins a core that carries them and these arms can be named
-        // explicitly. The catch-all is what keeps this match compiling
-        // against both the pinned release and the candidate core; against
-        // the pinned release it is deliberately unreachable.
-        #[allow(unreachable_patterns)]
-        _ => BlockedReason::Other,
     }
 }
 
@@ -1462,6 +1459,61 @@ mod tests {
         let infinite =
             prune_hidden_neuron(&incumbent, "h1", Some(f64::INFINITY), None).unwrap_err();
         assert_eq!(infinite.blocked_reason(), BlockedReason::MissingActivation);
+    }
+
+    /// A `frozen` mark is the creature's own (Issue #328): a cut that would
+    /// delete the marked neuron is left in place and filed as `frozen`, not as
+    /// a validation fault. With the mark removed the same cut is core's to make.
+    #[test]
+    fn a_frozen_neuron_is_left_in_place_and_filed_as_frozen() {
+        let mut incumbent = two_hidden();
+        incumbent
+            .neurons
+            .iter_mut()
+            .find(|n| n.uuid == "h_a")
+            .unwrap()
+            .frozen = Some(true);
+        let refused = prune_hidden_neuron(&incumbent, "h_a", Some(0.5), None)
+            .expect_err("a frozen neuron is not removed");
+        assert_eq!(refused.blocked_reason(), BlockedReason::Frozen, "{refused}");
+
+        let mut free = incumbent.clone();
+        free.neurons
+            .iter_mut()
+            .find(|n| n.uuid == "h_a")
+            .unwrap()
+            .frozen = None;
+        let pruned = prune_hidden_neuron(&free, "h_a", Some(0.5), None)
+            .expect("the unmarked neuron is core's to remove");
+        assert!(pruned.creature.neurons.iter().all(|n| n.uuid != "h_a"));
+    }
+
+    /// The same for an edge: the synapse the cut names is marked, so both the
+    /// compensated and the uncompensated cut refuse it as `frozen`.
+    #[test]
+    fn a_frozen_synapse_is_left_in_place_and_filed_as_frozen() {
+        let mut incumbent = two_hidden();
+        incumbent
+            .synapses
+            .iter_mut()
+            .find(|s| s.from_uuid == "h_a" && s.to_uuid == "output-0")
+            .unwrap()
+            .frozen = Some(true);
+        let refused = prune_edge(&incumbent, "h_a", "output-0", Some(0.5), None)
+            .expect_err("a frozen synapse is not cut");
+        assert_eq!(refused.blocked_reason(), BlockedReason::Frozen, "{refused}");
+        let refused = prune_edge_uncompensated(&incumbent, "h_a", "output-0")
+            .expect_err("a frozen synapse is not cut uncompensated");
+        assert_eq!(refused.blocked_reason(), BlockedReason::Frozen, "{refused}");
+
+        let mut free = incumbent.clone();
+        free.synapses
+            .iter_mut()
+            .find(|s| s.from_uuid == "h_a" && s.to_uuid == "output-0")
+            .unwrap()
+            .frozen = None;
+        prune_edge_uncompensated(&free, "h_a", "output-0")
+            .expect("the unmarked synapse is core's to cut");
     }
 
     #[test]

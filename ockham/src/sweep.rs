@@ -2848,6 +2848,55 @@ mod tests {
         assert_eq!(named.reason, "no-statistics");
     }
 
+    /// A frozen neuron is the creature's own structure (Issue #328). Both the
+    /// prune and the constant substitution refuse to remove it, so the visit is
+    /// blocked as `frozen` rather than as a validation failure. Unmarked, the
+    /// same visit is a candidate.
+    #[test]
+    fn a_frozen_hidden_neuron_is_blocked_as_frozen_not_as_a_validation_failure() {
+        let mut creature = creature(
+            1,
+            1,
+            vec![
+                neuron("hidden", "h_t", 0.0, Some("TANH")),
+                neuron("hidden", "h_keep", 0.0, Some("IDENTITY")),
+                neuron("output", "output-0", 0.0, Some("IDENTITY")),
+            ],
+            vec![
+                synapse("input-0", "h_t", 1.0),
+                synapse("h_t", "output-0", 1.0),
+                synapse("input-0", "h_keep", 1.0),
+                synapse("h_keep", "output-0", 1.0),
+            ],
+        );
+        creature
+            .neurons
+            .iter_mut()
+            .find(|n| n.uuid == "h_t")
+            .unwrap()
+            .frozen = Some(true);
+        validate_creature(&creature).unwrap();
+        let stats = stats_with_inputs(&creature);
+        assert!(
+            stats.by_uuid("h_t").is_some(),
+            "the substitution rung needs a measured mean"
+        );
+
+        let blocked = propose(&creature, &stats, MergeIndex::empty(), "h_t")
+            .expect_err("a frozen neuron is not proposed");
+        assert_eq!(blocked.reason, BlockedReason::Frozen, "{blocked}");
+
+        creature
+            .neurons
+            .iter_mut()
+            .find(|n| n.uuid == "h_t")
+            .unwrap()
+            .frozen = None;
+        let proposed = propose(&creature, &stats, MergeIndex::empty(), "h_t")
+            .expect("the unmarked neuron is a candidate");
+        validate_creature(&proposed.creature).unwrap();
+    }
+
     /// Issue #199: the same for a hidden neuron. `h_t` is `TANH`, so there is
     /// no exact collapse to take, `MergeIndex::empty()` offers no partner, and
     /// the constant-substitution rung needs a mean it does not have — every

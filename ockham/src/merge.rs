@@ -55,7 +55,9 @@ use std::fmt;
 use neat_core::{CreatureExport, SynapseExport, parse_squash_name};
 use serde::Serialize;
 
-use crate::ablation::{RemovedNeuron, StructureSnapshot, TransformClass, core_cleanup};
+use crate::ablation::{
+    CleanupRefusal, RemovedNeuron, StructureSnapshot, TransformClass, core_cleanup,
+};
 use crate::blocked::BlockedReason;
 use crate::fixtures::sort_synapses_canonically;
 use crate::incumbent::validate_creature;
@@ -131,6 +133,8 @@ pub enum MergeSkip {
         /// Growth units after.
         after: f64,
     },
+    /// The merge would break a frozen neuron or synapse (Issue #328).
+    Frozen(String),
     /// Final candidate failed `creature.validate()`.
     Invalid(String),
 }
@@ -155,6 +159,7 @@ impl MergeSkip {
             | Self::TypedSynapse { .. }
             | Self::SelfLoop { .. }
             | Self::NotForward { .. } => BlockedReason::Other,
+            Self::Frozen(_) => BlockedReason::Frozen,
             Self::Invalid(_) => BlockedReason::ValidationFailed,
             // A merge that grew the creature broke the structural invariant
             // above; nothing the razor could have built a path for.
@@ -202,7 +207,17 @@ impl fmt::Display for MergeSkip {
                 f,
                 "merge does not lower growth units {before} → {after}; skipped"
             ),
+            Self::Frozen(m) => write!(f, "frozen, left in place: {m}"),
             Self::Invalid(m) => write!(f, "candidate failed creature.validate(): {m}"),
+        }
+    }
+}
+
+impl From<CleanupRefusal> for MergeSkip {
+    fn from(refusal: CleanupRefusal) -> Self {
+        match refusal {
+            CleanupRefusal::Frozen(m) => Self::Frozen(m),
+            CleanupRefusal::Refused(m) => Self::Invalid(m),
         }
     }
 }
@@ -346,7 +361,12 @@ pub fn merge_correlated(
         relation.scale,
         relation.offset,
     )
-    .map_err(|error| MergeSkip::Invalid(error.to_string()))?;
+    .map_err(|error| match error {
+        frozen @ neat_core::TargetTransformError::FrozenTopology(_) => {
+            MergeSkip::Frozen(frozen.to_string())
+        }
+        other => MergeSkip::Invalid(other.to_string()),
+    })?;
     let mut working = merged.creature;
     let bias_updates = merged.bias_updates;
     let absorbed = merged
@@ -367,7 +387,7 @@ pub fn merge_correlated(
     }];
     // Core's cleanup folds into weights, not target biases, so `bias_updates`
     // carries only the compensation above; the neurons it removes are recorded.
-    removed_neurons.extend(core_cleanup(&mut working).map_err(MergeSkip::Invalid)?);
+    removed_neurons.extend(core_cleanup(&mut working)?);
     // The canonical zero finalisation (Issue #304): the absorbed weight can
     // cancel to an exact ±0.0 edge (`w + share == 0`, or an underflow) that
     // contributes nothing; the scorer must not be asked to judge redundant
@@ -383,7 +403,7 @@ pub fn merge_correlated(
     // A pruned edge can strand its source with nothing left to read it; the
     // cleanup fixed point (the shared #894 recursive compaction) removes that
     // dead structure rather than leaving an invalid creature behind.
-    removed_neurons.extend(core_cleanup(&mut working).map_err(MergeSkip::Invalid)?);
+    removed_neurons.extend(core_cleanup(&mut working)?);
     sort_synapses_canonically(&mut working);
 
     let after = StructureSnapshot::of(&working);
@@ -689,6 +709,33 @@ mod tests {
 
     /// A survivor that sits after the target would make the rewritten edge run
     /// backwards through a forward-only creature.
+    /// A frozen neuron is the creature's own structure (Issue #328): the merge
+    /// that would fold it into its partner is refused as `frozen`, and the
+    /// unmarked duplicate merges.
+    #[test]
+    fn a_frozen_neuron_is_not_merged_away_and_is_filed_as_frozen() {
+        let mut incumbent = twin_creature("IDENTITY");
+        incumbent
+            .neurons
+            .iter_mut()
+            .find(|n| n.uuid == "h_b")
+            .unwrap()
+            .frozen = Some(true);
+        let skip = merge_correlated(&incumbent, "h_a", "h_b", LinearRelation::IDENTICAL)
+            .expect_err("a frozen neuron is not merged away");
+        assert!(matches!(skip, MergeSkip::Frozen(_)), "{skip}");
+        assert_eq!(skip.blocked_reason(), BlockedReason::Frozen, "{skip}");
+
+        let mut free = incumbent.clone();
+        free.neurons
+            .iter_mut()
+            .find(|n| n.uuid == "h_b")
+            .unwrap()
+            .frozen = None;
+        merge_correlated(&free, "h_a", "h_b", LinearRelation::IDENTICAL)
+            .expect("the unmarked duplicate merges");
+    }
+
     #[test]
     fn a_survivor_that_does_not_precede_the_target_is_refused() {
         let incumbent = creature(

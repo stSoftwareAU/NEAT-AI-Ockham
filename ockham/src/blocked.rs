@@ -12,7 +12,9 @@
 //!
 //! `blocked` still never means *not pruneable forever*. It means the current
 //! proposal mechanism does not know how to test this neuron safely, and the
-//! code says which mechanism is missing.
+//! code says which mechanism is missing. The one exception is
+//! [`BlockedReason::Frozen`]: a frozen neuron is the creature's own mark, so it
+//! stays blocked for as long as the mark does (Issue #328).
 //!
 //! The codes are **strings on the record**, never a serialised enum: the fleet
 //! runs mixed versions against one shared store, and an unknown code read by an
@@ -85,6 +87,13 @@ pub enum BlockedReason {
     /// progress leaves one, rather than emitting a candidate that cannot
     /// validate.
     NoOutputPath,
+    /// The cut would break a frozen neuron or synapse the creature carries.
+    ///
+    /// Not a missing mechanism: frozen structure is never pruned, and the mark
+    /// is the creature's own (Issue #328). NEAT-AI-core refuses every rewrite
+    /// that would delete or re-wire a frozen neuron or synapse (NEAT-AI-core#964),
+    /// and the visit is left in place rather than filed as a fault.
+    Frozen,
     /// An explicit reason outside the codes above, including a code written by
     /// a newer binary than the one reading it.
     Other,
@@ -97,12 +106,13 @@ pub enum BlockedReason {
 
 impl BlockedReason {
     /// Every code, in the fixed order reporting falls back to.
-    pub const ALL: [BlockedReason; 7] = [
+    pub const ALL: [BlockedReason; 8] = [
         Self::AggregateSquash,
         Self::MissingActivation,
         Self::UnsafeTopology,
         Self::ValidationFailed,
         Self::NoOutputPath,
+        Self::Frozen,
         Self::Other,
         Self::Unrecorded,
     ];
@@ -115,6 +125,7 @@ impl BlockedReason {
             Self::UnsafeTopology => "unsafe-topology",
             Self::ValidationFailed => "validation-failed",
             Self::NoOutputPath => "no-output-path",
+            Self::Frozen => "frozen",
             Self::Other => "other",
             Self::Unrecorded => "unrecorded",
         }
@@ -130,6 +141,9 @@ impl BlockedReason {
             Self::UnsafeTopology => "topology cannot be compensated safely",
             Self::ValidationFailed => "the candidate failed creature.validate()",
             Self::NoOutputPath => "no outgoing contribution path, and no valid exact removal",
+            Self::Frozen => {
+                "the cut would break a frozen neuron or synapse (NEAT-AI-core#964); left in place"
+            }
             Self::Other => "an explicit reason outside the known codes",
             Self::Unrecorded => "filed before blocked reasons were recorded (#103)",
         }
@@ -195,6 +209,8 @@ pub struct BlockedBreakdown {
     pub validation_failed: usize,
     /// Blocked with no outgoing contribution path and no valid exact removal.
     pub no_output_path: usize,
+    /// Blocked because the cut would break a frozen neuron or synapse.
+    pub frozen: usize,
     /// Blocked for an explicit reason outside the known codes.
     pub other: usize,
     /// Blocked by a record filed before reasons were recorded.
@@ -215,6 +231,7 @@ impl BlockedBreakdown {
             BlockedReason::UnsafeTopology => self.unsafe_topology,
             BlockedReason::ValidationFailed => self.validation_failed,
             BlockedReason::NoOutputPath => self.no_output_path,
+            BlockedReason::Frozen => self.frozen,
             BlockedReason::Other => self.other,
             BlockedReason::Unrecorded => self.unrecorded,
         }
@@ -283,6 +300,7 @@ impl BlockedBreakdown {
             BlockedReason::UnsafeTopology => &mut self.unsafe_topology,
             BlockedReason::ValidationFailed => &mut self.validation_failed,
             BlockedReason::NoOutputPath => &mut self.no_output_path,
+            BlockedReason::Frozen => &mut self.frozen,
             BlockedReason::Other => &mut self.other,
             BlockedReason::Unrecorded => &mut self.unrecorded,
         }
@@ -418,6 +436,7 @@ mod tests {
             "unsafeTopology",
             "validationFailed",
             "noOutputPath",
+            "frozen",
             "other",
             "unrecorded",
         ] {
@@ -426,6 +445,20 @@ mod tests {
         assert!(json.contains("\"noOutputPath\":2"), "{json}");
         let back: BlockedBreakdown = serde_json::from_str(&json).unwrap();
         assert_eq!(back.no_output_path, 2);
+    }
+
+    /// `frozen` is the creature's own mark (Issue #328), a code a binary files
+    /// and no retirement touches, so it must survive every wire form.
+    #[test]
+    fn the_frozen_code_is_listed_and_round_trips() {
+        assert!(BlockedReason::ALL.contains(&BlockedReason::Frozen));
+        assert_eq!(BlockedReason::Frozen.code(), "frozen");
+        assert_eq!(BlockedReason::from_code("frozen"), BlockedReason::Frozen);
+        assert!(!BlockedReason::Frozen.is_retired());
+        let json = serde_json::to_string(&BlockedReason::Frozen).unwrap();
+        assert_eq!(json, "\"frozen\"");
+        let back: BlockedReason = serde_json::from_str(&json).unwrap();
+        assert_eq!(back, BlockedReason::Frozen);
     }
 
     /// A reason travels as its code, and a code from a newer binary is read
