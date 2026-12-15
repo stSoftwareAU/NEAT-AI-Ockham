@@ -33,22 +33,22 @@ const CREATURE: &str = r#"{
   ]
 }"#;
 
-/// Two hidden neurons feeding a `MEAN`, which does not sum its inputs — the
+/// Two hidden neurons feeding a `MAXIMUM`, which does not sum its inputs — the
 /// shape `aggregate-squash` was filed against before Issue #200.
 const AGGREGATE_CREATURE: &str = r#"{
   "input":1,"output":1,"forwardOnly":true,
   "neurons":[
     {"type":"hidden","uuid":"h-1","bias":0.1,"squash":"LOGISTIC"},
     {"type":"hidden","uuid":"h-2","bias":0.1,"squash":"TANH"},
-    {"type":"hidden","uuid":"h-mean","bias":0.0,"squash":"MEAN"},
+    {"type":"hidden","uuid":"h-max","bias":0.0,"squash":"MAXIMUM"},
     {"type":"output","uuid":"output-0","bias":0.25,"squash":"IDENTITY"}
   ],
   "synapses":[
     {"weight":1.0,"fromUUID":"input-0","toUUID":"h-1"},
     {"weight":1.0,"fromUUID":"input-0","toUUID":"h-2"},
-    {"weight":1.0,"fromUUID":"h-1","toUUID":"h-mean"},
-    {"weight":1.0,"fromUUID":"h-2","toUUID":"h-mean"},
-    {"weight":0.2,"fromUUID":"h-mean","toUUID":"output-0"}
+    {"weight":1.0,"fromUUID":"h-1","toUUID":"h-max"},
+    {"weight":1.0,"fromUUID":"h-2","toUUID":"h-max"},
+    {"weight":0.2,"fromUUID":"h-max","toUUID":"output-0"}
   ]
 }"#;
 
@@ -143,7 +143,7 @@ fn an_aggregate_target_prunes_to_a_valid_creature_rather_than_refusing() {
     let stats = PruneStats::mean(0.5);
     for uuid in ["h-1", "h-2"] {
         let result = prune_neuron(&creature, uuid, Some(&stats))
-            .unwrap_or_else(|e| panic!("`{uuid}` feeds a MEAN and must still prune, got {e:?}"));
+            .unwrap_or_else(|e| panic!("`{uuid}` feeds a MAXIMUM and must still prune, got {e:?}"));
         validate_creature_topology(&result.creature)
             .unwrap_or_else(|e| panic!("`{uuid}` produced an invalid candidate: {e}"));
         assert!(

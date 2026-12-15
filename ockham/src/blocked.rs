@@ -31,7 +31,7 @@ pub enum BlockedReason {
     /// **Retired (Issue #200).** No current binary files this code.
     ///
     /// It meant "the neuron, or something the fold would touch, uses an
-    /// aggregate squash" — `IF`, `MEAN`, `MINIMUM`, … do not sum their inputs,
+    /// aggregate squash" — `IF`, `MINIMUM`, `MAXIMUM`, … do not sum their inputs,
     /// so a mean-activation fold into a downstream bias was refused outright,
     /// and on a forest-heavy creature that was the dominant category.
     ///

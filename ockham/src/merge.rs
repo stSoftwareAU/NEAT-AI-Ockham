@@ -35,7 +35,7 @@
 //!
 //! - a **typed** outgoing synapse carries a role a plain weighted edge cannot
 //!   stand in for;
-//! - an **aggregate** target (`IF`, `MEAN`, `MINIMUM`, …) does not sum its
+//! - an **aggregate** target (`IF`, `MINIMUM`, `MAXIMUM`, …) does not sum its
 //!   inputs, so folding two edges into one changes what it computes;
 //! - a survivor that does not already precede the target would make the
 //!   rewritten edge run backwards through a forward-only creature.
@@ -373,7 +373,7 @@ pub fn merge_correlated(
     // contributes nothing; the scorer must not be asked to judge redundant
     // structure, so core's role-aware zero prune (released #893) removes it
     // once per completed edit. Genuinely required roles and zero terms that
-    // count (a MEAN denominator) survive untouched — the shared rule, not a
+    // count (a MINIMUM or MAXIMUM term) survive untouched — the shared rule, not a
     // local one.
     let zero_prune = neat_core::prune_zero_weight_synapses(&working);
     let removed_zero_edges = zero_prune.removed_zero_synapses;

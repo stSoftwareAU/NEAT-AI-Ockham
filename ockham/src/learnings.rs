@@ -194,7 +194,7 @@ pub const SCREENS_VISIT_FORMAT_VERSION: u32 = 3;
 /// [`Screened::kind`] of a visit no candidate could be proposed for (#93).
 ///
 /// The razor cannot ablate a neuron that feeds an aggregate squash (`IF`,
-/// `MEAN`, `MINIMUM`, …) or that carries a typed synapse, and on a
+/// `MINIMUM`, `MAXIMUM`, …) or that carries a typed synapse, and on a
 /// forest-heavy creature that is most of the hidden neurons. The visit is real
 /// coverage; nothing was scored, so it never claims a screen.
 ///
@@ -1937,11 +1937,11 @@ mod tests {
             ..screen(uuid, ScreenOutcomeKind::Loser, 4)
         };
         store
-            .append_screen(&blocked("h_mean", BlockedReason::AggregateSquash))
+            .append_screen(&blocked("h_max", BlockedReason::AggregateSquash))
             .unwrap();
         store
             .append_screen(&blocked(
-                &crate::sweep::synapse_key("h_src", "h_mean"),
+                &crate::sweep::synapse_key("h_src", "h_max"),
                 BlockedReason::AggregateSquash,
             ))
             .unwrap();
@@ -1965,13 +1965,13 @@ mod tests {
             1,
             vec![
                 neuron("hidden", "h_src", 0.0, Some("TANH")),
-                neuron("hidden", "h_mean", 0.0, Some("MEAN")),
+                neuron("hidden", "h_max", 0.0, Some("MAXIMUM")),
                 neuron("output", "output-0", 0.0, Some("IDENTITY")),
             ],
             vec![
                 synapse("input-0", "h_src", 1.0),
-                synapse("h_src", "h_mean", 1.0),
-                synapse("h_mean", "output-0", 1.0),
+                synapse("h_src", "h_max", 1.0),
+                synapse("h_max", "output-0", 1.0),
             ],
         );
         let cov =

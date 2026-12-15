@@ -7837,7 +7837,7 @@ mod tests {
 
     /// Creature the razor can only prune one third of.
     ///
-    /// `h_agg` is a `MEAN` aggregate, so it can never be ablated, and `h_fed`
+    /// `h_agg` is a `MAXIMUM` aggregate, so it can never be ablated, and `h_fed`
     /// feeds it, so it cannot be ablated either. Only `h_cut` is proposable —
     /// the shape of the production creature, where forests put an aggregate
     /// squash downstream of most hidden neurons (Issue #93).
@@ -7864,7 +7864,7 @@ mod tests {
             vec![
                 neuron("hidden", "h_cut", 0.0, Some("IDENTITY")),
                 neuron("hidden", "h_fed", 0.0, Some("TANH")),
-                neuron("hidden", "h_agg", 0.0, Some("MEAN")),
+                neuron("hidden", "h_agg", 0.0, Some("MAXIMUM")),
                 neuron("output", "output-0", 0.0, Some("IDENTITY")),
             ],
             vec![
@@ -11073,7 +11073,7 @@ mod tests {
         swept.assert_nothing_blocked("if_minimum_creature (unmeasured)");
     }
 
-    /// The forest-heavy shape of Issue #93: a `MEAN` aggregate, the neuron
+    /// The forest-heavy shape of Issue #93: a `MAXIMUM` aggregate, the neuron
     /// feeding it, and one ordinary neuron beside them.
     #[test]
     fn the_aggregate_blocked_paths_fixture_blocks_nothing() {
@@ -11104,10 +11104,10 @@ mod tests {
         let tmp = tempfile::tempdir().unwrap();
         let swept = sweep_fixture(
             tmp.path(),
-            &without_ranked_edges(crate::fixtures::wide_creature(2, 3, "MEAN")),
+            &without_ranked_edges(crate::fixtures::wide_creature(2, 3, "MAXIMUM")),
             Measurement::Measured,
         );
-        swept.assert_nothing_blocked("wide_creature (MEAN)");
+        swept.assert_nothing_blocked("wide_creature (MAXIMUM)");
     }
 
     /// `wide_creature` point-wise: the same topology, no aggregate anywhere.

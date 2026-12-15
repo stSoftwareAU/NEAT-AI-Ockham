@@ -923,20 +923,21 @@ mod tests {
     }
 
     fn ordinary_edge_into_aggregate() -> CreatureExport {
-        // `h_mean` averages its inward synapses, so no bias can stand in for one.
+        // `h_max` takes the greatest of its inward terms, so no bias can stand in
+        // for one.
         creature(
             1,
             1,
             vec![
                 neuron("hidden", "h_src", 0.0, Some("IDENTITY")),
-                neuron("hidden", "h_mean", 0.0, Some("MEAN")),
+                neuron("hidden", "h_max", 0.0, Some("MAXIMUM")),
                 neuron("output", "output-0", 0.0, Some("IDENTITY")),
             ],
             vec![
                 synapse("input-0", "h_src", 1.0),
-                synapse("input-0", "h_mean", 1.0),
-                synapse("h_src", "h_mean", 1.0),
-                synapse("h_mean", "output-0", 1.0),
+                synapse("input-0", "h_max", 1.0),
+                synapse("h_src", "h_max", 1.0),
+                synapse("h_max", "output-0", 1.0),
             ],
         )
     }
@@ -1166,13 +1167,13 @@ mod tests {
         let result = prune_hidden_neuron(&aggregate, "h_src", Some(0.5), None).unwrap();
         assert!(
             !result.fully_compensated(),
-            "a MEAN target cannot absorb a bias fold: {:?}",
+            "a MAXIMUM target cannot absorb a bias fold: {:?}",
             result.detail
         );
         let named = &result.detail.uncompensated[0];
-        assert_eq!(named.target_uuid, "h_mean");
+        assert_eq!(named.target_uuid, "h_max");
         assert_eq!(named.reason, "aggregate-target");
-        assert_eq!(named.squash, "MEAN");
+        assert_eq!(named.squash, "MAXIMUM");
         validate_creature(&result.creature).unwrap();
     }
 
@@ -1748,9 +1749,9 @@ mod tests {
     #[test]
     fn an_edge_into_an_aggregate_target_is_named_rather_than_folded() {
         let aggregate = ordinary_edge_into_aggregate();
-        let result = prune_edge(&aggregate, "h_src", "h_mean", Some(0.5), None).unwrap();
+        let result = prune_edge(&aggregate, "h_src", "h_max", Some(0.5), None).unwrap();
         assert!(!result.fully_compensated(), "{:?}", result.detail);
-        assert_eq!(result.detail.uncompensated[0].target_uuid, "h_mean");
+        assert_eq!(result.detail.uncompensated[0].target_uuid, "h_max");
         validate_creature(&result.creature).unwrap();
     }
 

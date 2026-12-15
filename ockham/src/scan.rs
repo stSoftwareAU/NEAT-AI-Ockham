@@ -30,7 +30,7 @@
 //!    span order and apply the real [`neat_core::squash::apply_squash`]; an
 //!    `IF` recomputes its condition and branch sums and re-selects the branch
 //!    (`condition_sum > 0.0`, exactly as the forward pass does); `MINIMUM` /
-//!    `MAXIMUM` / `MEAN` recompute over their inputs. Each changed neuron is
+//!    `MAXIMUM` recompute over their inputs. Each changed neuron is
 //!    recomputed once, in index order, so a neuron fed by two changed
 //!    predecessors is never counted twice. The cone stops as soon as a change
 //!    is exactly `0.0`.
@@ -40,10 +40,10 @@
 //!    authoritative baseline — the formula is never copied.
 //!
 //! Unsupported structure — a squash the propagator does not implement (the
-//! deprecated `HYPOT` / `HYPOTv2` and any other aggregate; `IF`, `MINIMUM`,
-//! `MAXIMUM` and `MEAN` are implemented), a recurrent (non-forward-only)
-//! creature, a cost function other than `MSE` / `RMSE` — fails the scan with a
-//! clear error rather than substituting an estimate.
+//! retired `MEAN`, the deprecated `HYPOT` / `HYPOTv2` and any other aggregate;
+//! `IF`, `MINIMUM` and `MAXIMUM` are implemented), a recurrent
+//! (non-forward-only) creature, a cost function other than `MSE` / `RMSE` —
+//! fails the scan with a clear error rather than substituting an estimate.
 
 use std::cmp::Reverse;
 use std::collections::{BinaryHeap, HashMap, HashSet};
@@ -109,7 +109,8 @@ pub const CALIBRATION_WARN_GAP: f64 = 1e-7;
 #[derive(Debug, Clone, PartialEq)]
 pub enum ScanError {
     /// The creature carries a squash the propagator does not implement
-    /// exactly (`HYPOT`, `HYPOTv2`, or another aggregate core adds later).
+    /// exactly (`MEAN`, retired by NEAT-AI-core #975, or another aggregate
+    /// outside `IF` / `MINIMUM` / `MAXIMUM`).
     UnsupportedSquash {
         /// The neuron carrying the unsupported squash.
         uuid: String,
@@ -541,13 +542,14 @@ impl CompiledView {
             let squash_type = parse_squash_name(neuron.squash.as_deref().unwrap_or("IDENTITY"))
                 .map_err(|e| ScanError::Compile(e.to_string()))?;
             // The propagator implements the ordinary squashes and the
-            // aggregates the creatures carry (IF, MINIMUM, MAXIMUM, MEAN);
-            // every other aggregate (the deprecated HYPOT pair, or a future
-            // core addition) is refused, never estimated.
+            // aggregates the creatures carry (IF, MINIMUM, MAXIMUM); every
+            // other aggregate (MEAN, retired by NEAT-AI-core #975, the
+            // deprecated HYPOT pair, or a future core addition) is refused,
+            // never estimated.
             if squash_type.is_aggregate()
                 && !matches!(
                     squash_type,
-                    SquashType::Minimum | SquashType::Maximum | SquashType::If | SquashType::Mean
+                    SquashType::Minimum | SquashType::Maximum | SquashType::If
                 )
             {
                 return Err(ScanError::UnsupportedSquash {
@@ -698,12 +700,12 @@ impl CompiledView {
         if !squash.is_aggregate() {
             return true;
         }
-        // MINIMUM / MAXIMUM / MEAN left with nothing read their bias alone (an
-        // empty aggregate yields the bias), so the fold stands in exactly. With
-        // an inward edge still present a fold is not exact: the aggregate would
-        // read the folded bias beside the surviving terms, and MEAN's divisor
-        // would change too, so the term is dropped instead. HYPOT* never reach
-        // here: the view refuses them.
+        // MINIMUM / MAXIMUM left with nothing read their bias alone (an empty
+        // aggregate yields the bias), so the fold stands in exactly. With an
+        // inward edge still present a fold is not exact: the aggregate would
+        // read the folded bias beside the surviving terms, so the term is
+        // dropped instead. Every other aggregate never reaches here: the view
+        // refuses it.
         let incoming = self.incoming_rows(j);
         incoming.len() == removed_rows.len() && incoming.iter().all(|k| removed_rows.contains(k))
     }
@@ -844,18 +846,6 @@ impl<'a> Propagator<'a> {
                 } else {
                     max_val + bias
                 };
-                apply_limit_range(squash, activation)
-            }
-            SquashType::Mean => {
-                let mut sum = 0.0f32;
-                let mut n = 0usize;
-                for k in start..end {
-                    if let Some(val) = edge_val(k) {
-                        sum += val;
-                        n += 1;
-                    }
-                }
-                let activation = if n == 0 { bias } else { sum / n as f32 + bias };
                 apply_limit_range(squash, activation)
             }
             SquashType::If => {
@@ -2065,15 +2055,38 @@ mod tests {
         )
     }
 
+    /// MEAN is retired family-wide (NEAT-AI-core #975). The pinned core still
+    /// parses the name, so the scan's own guard must refuse it — never
+    /// propagate it, never estimate it. A core from 0.43.0 refuses the name
+    /// itself, which surfaces as `Compile` (as HYPOT does), so either refusal
+    /// passes and the test survives the next pin bump.
+    #[test]
+    fn a_mean_neuron_is_refused_as_an_unsupported_squash() {
+        let creature = creature(
+            1,
+            1,
+            vec![
+                neuron("hidden", "h", 0.0, Some("MEAN")),
+                neuron("output", "output-0", 0.0, Some("IDENTITY")),
+            ],
+            vec![synapse("input-0", "h", 1.0), synapse("h", "output-0", 1.0)],
+        );
+        let err = CompiledView::build(&creature).unwrap_err();
+        assert!(
+            matches!(
+                &err,
+                ScanError::UnsupportedSquash { uuid, squash } if uuid == "h" && squash == "MEAN"
+            ) || matches!(&err, ScanError::Compile(_)),
+            "MEAN must be refused, got {err:?}"
+        );
+    }
+
     #[test]
     fn an_unknown_aggregate_fails_loudly() {
         // HYPOT is deprecated and neat-core's name parser refuses it outright,
-        // so this fails as Compile before the scan's own guard is reached.
-        // ScanError::UnsupportedSquash is therefore unreachable today: HYPOT and
-        // HYPOTv2 are the only aggregates outside the four the scan implements,
-        // and the parser rejects both. The arm stays as the fail-loud refusal
-        // for a future core aggregate the parser accepts but the propagator
-        // does not implement — never an estimate.
+        // so this fails as Compile before the scan's own guard is reached. The
+        // guard itself refuses an aggregate the parser accepts but the
+        // propagator does not implement (MEAN today) — never an estimate.
         let creature = creature(
             1,
             1,
@@ -2217,21 +2230,21 @@ mod tests {
     }
 
     #[test]
-    fn a_mean_target_drop_matches_the_core_prune() {
+    fn a_maximum_target_drop_matches_the_core_prune() {
         let tmp = tempfile::tempdir().unwrap();
         let creature = creature(
             1,
             1,
             vec![
                 neuron("hidden", "h_src", 0.0, Some("IDENTITY")),
-                neuron("hidden", "h_mean", 0.0, Some("MEAN")),
+                neuron("hidden", "h_max", 0.0, Some("MAXIMUM")),
                 neuron("output", "output-0", 0.0, Some("IDENTITY")),
             ],
             vec![
                 synapse("input-0", "h_src", 1.0),
-                synapse("h_src", "h_mean", 1.0),
-                synapse("input-0", "h_mean", 2.0),
-                synapse("h_mean", "output-0", 1.0),
+                synapse("h_src", "h_max", 1.0),
+                synapse("input-0", "h_max", 2.0),
+                synapse("h_max", "output-0", 1.0),
                 // h_src keeps a second outward edge, so the cut strands nothing
                 // and the second edge keeps it a direct prediction without core's
                 // cascade.
@@ -2243,15 +2256,15 @@ mod tests {
         let baseline = mean_error(&creature, tmp.path(), &corpus);
         let outcome = run_scan(&creature, tmp.path(), &corpus, &stats);
         let pred = outcome
-            .prediction(&synapse_key("h_src", "h_mean"))
+            .prediction(&synapse_key("h_src", "h_max"))
             .expect("scanned");
         assert_eq!(pred.model, ScanModel::Prune);
-        // The applied prune drops the term at the MEAN (an aggregate with an
-        // edge left); the prediction must match that creature per record.
+        // The applied prune drops the term at the MAXIMUM (an aggregate with
+        // an edge left); the prediction must match that creature per record.
         let built = crate::prune::prune_edge(
             &creature,
             "h_src",
-            "h_mean",
+            "h_max",
             stats.by_uuid("h_src").map(|s| s.mean),
             stats.by_uuid("h_src"),
         )

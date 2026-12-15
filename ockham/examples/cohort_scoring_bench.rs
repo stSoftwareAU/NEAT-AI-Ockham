@@ -73,7 +73,7 @@ const DEAD_WOOD_WEIGHT: f64 = 1e-4;
 
 const USAGE: &str = "usage: cohort_scoring_bench --scorer <path> [--scorer-arg <arg>]... \
 [--seeds N] [--candidates N] [--records N] [--sample-rate R] [--min-improvement X] \
-[--verify N] [--shape layered|forest-if|mean-fallback]... [--out <path>]";
+[--verify N] [--shape layered|forest-if]... [--out <path>]";
 
 /// Deterministic 64-bit linear congruential generator.
 struct Lcg(u64);
@@ -181,10 +181,9 @@ fn checked(creature: CreatureExport) -> CreatureExport {
 
 /// Layered dense-ish network: 32 inputs, two TANH layers of 96, two outputs.
 ///
-/// Every fifth hidden neuron (counting across both layers) is dead wood. With
-/// `mean` set, one MEAN neuron reads four layer-1 neurons and feeds `output-0`.
+/// Every fifth hidden neuron (counting across both layers) is dead wood.
 /// Every hidden neuron is given at least one outward edge so the fixture validates.
-fn layered(seed: u64, mean: bool) -> CreatureExport {
+fn layered(seed: u64) -> CreatureExport {
     const INPUTS: usize = 32;
     const HIDDEN_PER_LAYER: usize = 96;
     const OUTPUTS: usize = 2;
@@ -215,12 +214,6 @@ fn layered(seed: u64, mean: bool) -> CreatureExport {
         neurons.push(neuron("hidden", uuid, bias(&mut rng), Some("TANH")));
         wire_fan_in(&mut rng, &layer1, uuid, FAN_IN, &dead, &mut synapses);
     }
-    if mean {
-        // The scorer's cohort mode cannot host MEAN, so this shape charges the fallback.
-        neurons.push(neuron("hidden", "mean-0", 0.0, Some("MEAN")));
-        wire_fan_in(&mut rng, &layer1, "mean-0", 4, &dead, &mut synapses);
-        synapses.push(synapse("mean-0", "output-0", 0.2));
-    }
     for uuid in &outputs {
         neurons.push(neuron("output", uuid, 0.0, Some("IDENTITY")));
         wire_fan_in(&mut rng, &layer2, uuid, OUTPUT_FAN_IN, &dead, &mut synapses);
@@ -243,8 +236,8 @@ fn layered(seed: u64, mean: bool) -> CreatureExport {
     checked(creature(INPUTS, OUTPUTS, neurons, synapses))
 }
 
-/// Forest of shallow trees with IF gates and dead-wood leaves, and no MEAN
-/// collectors, so the cohort mode can host it.
+/// Forest of shallow trees with IF gates and dead-wood leaves, which the cohort
+/// mode can host.
 fn forest_if(seed: u64) -> CreatureExport {
     const INPUTS: usize = 16;
     const TREES: usize = 60;
@@ -286,22 +279,20 @@ fn forest_if(seed: u64) -> CreatureExport {
     checked(creature(INPUTS, 1, neurons, synapses))
 }
 
-/// The three synthetic shapes this benchmark generates.
+/// The two synthetic shapes this benchmark generates.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 enum Shape {
     Layered,
     ForestIf,
-    MeanFallback,
 }
 
 impl Shape {
-    const ALL: [Shape; 3] = [Shape::Layered, Shape::ForestIf, Shape::MeanFallback];
+    const ALL: [Shape; 2] = [Shape::Layered, Shape::ForestIf];
 
     fn name(self) -> &'static str {
         match self {
             Shape::Layered => "layered",
             Shape::ForestIf => "forest-if",
-            Shape::MeanFallback => "mean-fallback",
         }
     }
 
@@ -311,9 +302,8 @@ impl Shape {
 
     fn build(self, seed: u64) -> CreatureExport {
         match self {
-            Shape::Layered => layered(seed, false),
+            Shape::Layered => layered(seed),
             Shape::ForestIf => forest_if(seed),
-            Shape::MeanFallback => layered(seed, true),
         }
     }
 }

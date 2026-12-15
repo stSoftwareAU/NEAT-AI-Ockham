@@ -2532,21 +2532,21 @@ mod tests {
         )
     }
 
-    /// An ordinary edge into a `MEAN` neuron — no bias can stand in for it.
+    /// An ordinary edge into a `MAXIMUM` neuron — no bias can stand in for it.
     fn aggregate_target_creature() -> CreatureExport {
         creature(
             1,
             1,
             vec![
                 neuron("hidden", "h_src", 0.0, Some("IDENTITY")),
-                neuron("hidden", "h_mean", 0.0, Some("MEAN")),
+                neuron("hidden", "h_max", 0.0, Some("MAXIMUM")),
                 neuron("output", "output-0", 0.0, Some("IDENTITY")),
             ],
             vec![
                 synapse("input-0", "h_src", 1.0),
-                synapse("input-0", "h_mean", 1.0),
-                synapse("h_src", "h_mean", 1.0),
-                synapse("h_mean", "output-0", 1.0),
+                synapse("input-0", "h_max", 1.0),
+                synapse("h_src", "h_max", 1.0),
+                synapse("h_max", "output-0", 1.0),
             ],
         )
     }
@@ -2802,12 +2802,12 @@ mod tests {
             &aggregate,
             &aggregate_stats,
             MergeIndex::empty(),
-            &synapse_key("h_src", "h_mean"),
+            &synapse_key("h_src", "h_max"),
         )
         .expect("an aggregate target loses the term rather than refusing it");
         let detail = proposed.prune.expect("the core report travels with it");
         assert_eq!(detail.uncompensated.len(), 1, "{detail:?}");
-        assert_eq!(detail.uncompensated[0].target_uuid, "h_mean");
+        assert_eq!(detail.uncompensated[0].target_uuid, "h_max");
     }
 
     /// Issue #199: an edge whose source no finite statistic covers is handed

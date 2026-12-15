@@ -39,8 +39,7 @@ same, at extra cost:
 
 - a cost other than MSE or RMSE;
 - a recurrent creature (`forwardOnly: false`);
-- a neuron whose squash is an aggregate other than MINIMUM, MAXIMUM or IF (MEAN,
-  for example);
+- a neuron whose squash is an aggregate other than MINIMUM, MAXIMUM or IF;
 - a union larger than core's node limit.
 
 Cohort mode is CPU only.
@@ -70,7 +69,9 @@ Shapes:
   neuron dead wood.
 - `forest-if`: 60 shallow trees with IF gates (hostable).
 - `mean-fallback`: `layered` plus one MEAN neuron, so cohort mode falls back and
-  its cost is charged.
+  its cost is charged. This shape has since been removed from the bench, with
+  the `MEAN` squash itself (NEAT-AI-core issue #975); its rows below are kept as
+  the recorded result.
 
 Seeds 1 to 3, 100 candidates per batch, default sample rate, corpora of 20,000
 and 200,000 synthetic records. Scorer: NEAT-AI-scorer Develop `c6af5d9`, CPU,

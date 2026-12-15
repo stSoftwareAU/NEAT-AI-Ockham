@@ -297,8 +297,8 @@ pub fn collapse_identity(
     // cancel or underflow to an exact ±0.0 edge that contributes nothing; the
     // scorer must not be asked to judge redundant structure, so core's
     // role-aware zero prune (released #893) removes it once per completed
-    // edit. Genuinely required roles and zero terms that count (a MEAN
-    // denominator) survive untouched — that is the shared rule, not a local
+    // edit. Genuinely required roles and zero terms that count (a MINIMUM
+    // or MAXIMUM term) survive untouched — that is the shared rule, not a local
     // one.
     let zero_prune = neat_core::prune_zero_weight_synapses(&working);
     let removed_zero_edges = zero_prune.removed_zero_synapses;
@@ -580,14 +580,14 @@ mod tests {
             1,
             vec![
                 neuron("hidden", "h1", 0.0, Some("IDENTITY")),
-                neuron("hidden", "h_mean", 0.0, Some("MEAN")),
+                neuron("hidden", "h_max", 0.0, Some("MAXIMUM")),
                 neuron("output", "output-0", 0.0, Some("IDENTITY")),
             ],
             vec![
                 synapse("input-0", "h1", 1.0),
-                synapse("input-0", "h_mean", 1.0),
-                synapse("h1", "h_mean", 1.0),
-                synapse("h_mean", "output-0", 1.0),
+                synapse("input-0", "h_max", 1.0),
+                synapse("h1", "h_max", 1.0),
+                synapse("h_max", "output-0", 1.0),
             ],
         );
         let err = collapse_identity(&incumbent, "h1", CollapseOptions::default())
@@ -600,7 +600,7 @@ mod tests {
         );
         assert_eq!(
             err.to_string(),
-            "aggregate target `h_mean` (`MEAN`); skipped"
+            "aggregate target `h_max` (`MAXIMUM`); skipped"
         );
     }
 
@@ -682,41 +682,41 @@ mod tests {
         }
     }
 
-    /// Issue #304: a zero term that genuinely counts — a MEAN denominator — is
-    /// the shared rule's to keep, not the transform's to drop. The
+    /// Issue #304: a zero term that genuinely counts — a term a MINIMUM takes
+    /// its least over — is the shared rule's to keep, not the transform's to drop. The
     /// finalisation is idempotent: a second pass removes nothing more.
     #[test]
     fn required_zero_roles_survive_and_the_prune_is_idempotent() {
-        // h_relay collapses into the ordinary h_out; the MEAN sits on its own
-        // branch with one zero term, whose denominator it changes.
+        // h_relay collapses into the ordinary h_out; the MINIMUM sits on its
+        // own branch with one zero term, which it takes its least over.
         let parent = creature(
             1,
             1,
             vec![
                 neuron("hidden", "h_relay", 0.0, Some("IDENTITY")),
                 neuron("hidden", "h_out", 0.5, Some("IDENTITY")),
-                neuron("hidden", "h_mean", 0.0, Some("MEAN")),
+                neuron("hidden", "h_min", 0.0, Some("MINIMUM")),
                 neuron("output", "output-0", 0.0, Some("IDENTITY")),
             ],
             vec![
                 synapse("input-0", "h_relay", 1.0),
                 synapse("h_relay", "h_out", 2.0),
-                synapse("input-0", "h_mean", 0.0),
-                synapse("h_out", "h_mean", 1.0),
+                synapse("input-0", "h_min", 0.0),
+                synapse("h_out", "h_min", 1.0),
                 synapse("h_out", "output-0", 1.0),
-                synapse("h_mean", "output-0", 1.0),
+                synapse("h_min", "output-0", 1.0),
             ],
         );
         let result = collapse_identity(&parent, "h_relay", CollapseOptions::default())
             .expect("the collapse builds");
-        // The zero term into the MEAN survives.
-        let zero_into_mean = result
+        // The zero term into the MINIMUM survives.
+        let zero_into_min = result
             .creature
             .synapses
             .iter()
-            .filter(|syn| syn.to_uuid == "h_mean" && syn.weight == 0.0)
+            .filter(|syn| syn.to_uuid == "h_min" && syn.weight == 0.0)
             .count();
-        assert_eq!(zero_into_mean, 1, "{:?}", result.creature.synapses);
+        assert_eq!(zero_into_min, 1, "{:?}", result.creature.synapses);
         // Idempotence: a second finalisation pass removes nothing.
         let again = neat_core::prune_zero_weight_synapses(&result.creature);
         assert_eq!(again.removed_zero_synapses, 0);

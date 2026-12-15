@@ -3,7 +3,7 @@
 //! [`crate::prune::prune_hidden_neuron`] removes a hidden neuron and folds its
 //! mean activation into every downstream **bias**. That only stands in for the
 //! removal where the target sums its inputs: an aggregate target (`IF`,
-//! `MEAN`, `MINIMUM`, …) does not, so the core engine names it on
+//! `MINIMUM`, `MAXIMUM`, …) does not, so the core engine names it on
 //! [`crate::prune::PruneDetail::uncompensated`] and the candidate simply loses
 //! the term. That is the structure a forest-heavy creature is mostly made of.
 //!
@@ -23,7 +23,7 @@
 //!
 //! Two things follow, and they are why this is safe where the bias fold is not:
 //!
-//! - an aggregate target such as `MEAN` still reads a value on the same synapse
+//! - an aggregate target such as `MAXIMUM` still reads a value on the same synapse
 //!   where the edge remains, so it keeps the same arity;
 //! - where the constant is an `IF`'s **condition**, the creature now decides it,
 //!   so core rewrites that `IF` exactly into an `IDENTITY` over the branch the
@@ -199,14 +199,14 @@ mod tests {
             1,
             vec![
                 neuron("hidden", "h_src", 1.5, Some("IDENTITY")),
-                neuron("hidden", "h_mean", 0.0, Some("MEAN")),
+                neuron("hidden", "h_max", 0.0, Some("MAXIMUM")),
                 neuron("output", "output-0", 0.0, Some("IDENTITY")),
             ],
             vec![
                 synapse("input-0", "h_src", 0.0),
-                synapse("h_src", "h_mean", 1.0),
-                synapse("input-0", "h_mean", 1.0),
-                synapse("h_mean", "output-0", 1.0),
+                synapse("h_src", "h_max", 1.0),
+                synapse("input-0", "h_max", 1.0),
+                synapse("h_max", "output-0", 1.0),
             ],
         )
     }
@@ -324,7 +324,7 @@ mod tests {
     #[test]
     fn the_substituted_constant_is_ordered_ahead_of_every_hidden_neuron() {
         let incumbent = constant_source_fixture();
-        let result = substitute_constant(&incumbent, "h_mean", 0.5).expect("substitution");
+        let result = substitute_constant(&incumbent, "h_max", 0.5).expect("substitution");
         let types: Vec<&str> = result
             .creature
             .neurons
@@ -334,7 +334,7 @@ mod tests {
         assert_eq!(
             types,
             vec!["constant", "output"],
-            "h_src fed only h_mean, so it cascades away: {types:?}"
+            "h_src fed only h_max, so it cascades away: {types:?}"
         );
         validate_creature(&result.creature).unwrap();
     }

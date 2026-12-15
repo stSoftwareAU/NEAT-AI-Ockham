@@ -714,7 +714,7 @@ mod tests {
 
     #[test]
     fn a_cut_the_transform_would_refuse_is_estimated_as_saving_nothing() {
-        for (squash, typed) in [("MEAN", false), ("NOT_A_SQUASH", false), ("TANH", true)] {
+        for (squash, typed) in [("MAXIMUM", false), ("NOT_A_SQUASH", false), ("TANH", true)] {
             let fixture = fold_into(squash, typed);
             let got = estimate(&fixture, "src");
             assert!(got.blocked, "{squash} typed={typed}: {got:?}");
@@ -733,7 +733,7 @@ mod tests {
             1,
             1,
             vec![
-                neuron("hidden", "agg", 0.0, Some("MEAN")),
+                neuron("hidden", "agg", 0.0, Some("MAXIMUM")),
                 neuron("output", "output-0", 0.0, Some("IDENTITY")),
             ],
             vec![

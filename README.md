@@ -209,8 +209,8 @@ How it works:
 4. The perturbation propagates exactly, topologically, through only the
    neurons that changed — ordinary squashes recompute their weighted sum in
    compiled order, an `IF` re-selects its branch on `condition_sum > 0.0`
-   exactly as the forward pass does, `MINIMUM`/`MAXIMUM`/`MEAN` recompute over
-   their inputs — and stops as soon as a change is exactly `0.0`.
+   exactly as the forward pass does, `MINIMUM`/`MAXIMUM` recompute over their
+   inputs — and stops as soon as a change is exactly `0.0`.
 5. The per-record error change is `neat_core::loss::mse_record` on the new
    outputs minus `neat_core::loss::mse_record` on the old ones, accumulated in
    f64. The complexity change is `neat_core::score::complexity_penalty` over
@@ -251,14 +251,19 @@ sweep: the refused builds above, the builds skipped for time, neurons with a
 correlated-merge proposal, and neurons with no outgoing edge.
 
 The scan fails loudly rather than estimating anything it cannot compute
-exactly: an unsupported aggregate squash (`HYPOT`, `HYPOTv2`, or any future aggregate
-it does not model), a
+exactly: an unsupported aggregate squash (`MEAN`, `HYPOT`, `HYPOTv2`, or any
+future aggregate it does not model), a
 recurrent creature, a scorer cost other than `MSE`/`RMSE`, or a scorer that
 reports no cost at all ends the run with
 a clear error. `--scan=false` runs the screen-only control. There is no
 gradient anywhere in this path: `neat_core::derivative::apply_derivative`'s
 zero for aggregates is never consulted. A scan that reaches the run deadline
 or a cancel ends the run gracefully, as `timeout` or `cancelled`.
+
+`MEAN` is no longer supported by the scan. NEAT-AI-core retired the `MEAN`
+aggregate family-wide (NEAT-AI-core issue #975), so the scan implements only
+the `IF`, `MINIMUM` and `MAXIMUM` aggregates, and a creature carrying a `MEAN`
+neuron fails the scan as an unsupported squash.
 
 Calibration is reported, never tuned away. Every cut the scan proposes and the
 cohort full-scores is compared against its prediction in
@@ -613,8 +618,9 @@ cargo run --release --example synapse_sweep_bench
 ```
 
 On a forest-heavy creature — 799 hidden neurons, 1606 synapses, a typed `IF`
-gate every eighth tree and a `MEAN` collector every fifth — one full pass over
-the pool reports:
+gate every eighth tree and an aggregate collector every fifth — one full pass
+over the pool reports (recorded with `MEAN` collectors; the bench now builds
+`MAXIMUM` ones, since core retired `MEAN`):
 
 | Figure | Value |
 | --- | --- |
@@ -878,7 +884,7 @@ never proof.
 
 Unsupported topology is skipped, never guessed — a **typed** outgoing synapse
 carries a role a plain weighted edge cannot stand in for; an **aggregate**
-target (`IF`, `MEAN`, `MINIMUM`, …) does not sum its inputs; and a survivor that
+target (`IF`, `MINIMUM`, `MAXIMUM`, …) does not sum its inputs; and a survivor that
 does not already precede the target would make the rewritten edge run backwards
 through a forward-only creature.
 

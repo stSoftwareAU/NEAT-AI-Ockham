@@ -26,7 +26,7 @@ use neat_core::CreatureExport;
 ///
 /// `trees` roots, each feeding `fan` leaves, each leaf feeding the output —
 /// plus one typed `condition` edge per `typed_every`th tree and one aggregate
-/// `MEAN` collector per `aggregate_every`th, because a real creature's edges
+/// `MAXIMUM` collector per `aggregate_every`th, because a real creature's edges
 /// are not all cuttable and the refusal breakdown is half the measurement.
 fn forest(
     inputs: usize,
@@ -52,7 +52,7 @@ fn forest(
         // every edge to run from a lower index to a higher one.
         if aggregate {
             let collector = format!("m{t}");
-            neurons.push(neuron("hidden", &collector, 0.0, Some("MEAN")));
+            neurons.push(neuron("hidden", &collector, 0.0, Some("MAXIMUM")));
             synapses.push(synapse(&root, &collector, 0.4));
             for f in 0..fan {
                 synapses.push(synapse(&format!("l{t}_{f}"), &collector, 0.15));
