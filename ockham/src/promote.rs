@@ -773,57 +773,6 @@ fn confirm_ordinary(
     }
 }
 
-/// Score one canonical prebuilt proposal beside its immutable parent on the
-/// full corpus, using the same strict local-win rule as [`evaluate_full`].
-///
-/// This entry point supports opt-in research plans spanning several edge
-/// removals without representing them as a sampled neuron or edge visit.
-/// It returns the measured proposal and the authoritative winner, if any;
-/// it does not publish a creature or perform population re-entry.
-/// `dir` must be a new directory, keeping stale cohort entries out of scoring.
-///
-/// # Errors
-///
-/// Invalid creatures or threshold, an existing directory, IO faults, scorer
-/// failures, missing results and non-finite results are errors.
-pub fn evaluate_full_proposal(
-    scorer: &dyn DirectoryScorer,
-    training_dir: &Path,
-    incumbent: &CreatureExport,
-    proposal: &CreatureExport,
-    min_improvement: f64,
-    dir: &Path,
-) -> Result<(FullCandidate, Option<LocalWinner>), String> {
-    validate_creature(incumbent).map_err(|e| e.to_string())?;
-    validate_creature(proposal).map_err(|e| e.to_string())?;
-    if !min_improvement.is_finite() || min_improvement <= 0.0 {
-        return Err("proposal: min_improvement must be finite and positive".into());
-    }
-    std::fs::create_dir(dir).map_err(|e| format!("new proposal cohort: {e}"))?;
-    write_creature(dir, "baseline", incumbent)?;
-    write_creature(dir, "proposal", proposal)?;
-    let results = scorer
-        .score_directory(dir, training_dir, ScorerMode::Full)
-        .map_err(|e| e.to_string())?;
-    crate::scorer::check_finite(&results).map_err(|e| e.to_string())?;
-    let baseline = results
-        .get("baseline")
-        .ok_or("proposal: scorer returned no baseline")?;
-    let result = results
-        .get("proposal")
-        .ok_or("proposal: scorer returned no proposal")?;
-    let candidate = full_candidate(
-        "proposal".into(),
-        "proposal",
-        Vec::new(),
-        proposal,
-        result,
-        baseline.score,
-    );
-    let winner = local_winner(&candidate, proposal, min_improvement)?;
-    Ok((candidate, winner))
-}
-
 fn local_winner(
     candidate: &FullCandidate,
     creature: &CreatureExport,
