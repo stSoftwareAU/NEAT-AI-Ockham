@@ -377,7 +377,7 @@ mod tests {
         freeze_neuron(&mut a, "h1");
         freeze_synapse(&mut a, "input-0", "h1");
         let b = a.clone();
-        assert!(creatures_equivalent(&a, &b).is_ok());
+        assert_eq!(creatures_equivalent(&a, &b), Ok(()));
     }
 
     #[test]
@@ -443,7 +443,7 @@ mod tests {
         let mut a = hidden_identity_creature(0.5, 1.0);
         freeze_neuron(&mut a, "h1");
         freeze_synapse(&mut a, "input-0", "h1");
-        assert!(guard_frozen(&a, &a.clone()).is_ok());
+        assert_eq!(guard_frozen(&a, &a.clone()), Ok(()));
     }
 
     #[test]
@@ -455,7 +455,7 @@ mod tests {
             vec![neuron("output", "output-0", 0.0, Some("IDENTITY"))],
             vec![],
         );
-        assert!(guard_frozen(&a, &b).is_ok());
+        assert_eq!(guard_frozen(&a, &b), Ok(()));
     }
 
     #[test]
@@ -489,7 +489,7 @@ mod tests {
         let a = hidden_identity_creature(0.5, 1.0);
         let mut b = a.clone();
         b.neurons.iter_mut().find(|n| n.uuid == "h1").unwrap().bias = 0.75;
-        assert!(guard_frozen(&a, &b).is_ok());
+        assert_eq!(guard_frozen(&a, &b), Ok(()));
     }
 
     #[test]

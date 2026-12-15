@@ -408,10 +408,20 @@ fn exact_cleanup_pre_pass(
     };
     let original = score(incumbent)?;
     let mut adopted = None;
-    if report.changed {
-        // Before the compacted creature is adopted or scored for adoption (Issue #328).
-        crate::incumbent::guard_frozen(&incumbent.creature, &done.creature)
-            .map_err(|e| format!("refusing exact cleanup: {e}"))?;
+    // Before the compacted creature is scored for adoption (Issue #328). Core
+    // may hand back a rewrite that breaks a frozen mark it does not check (its
+    // `simplifyLargeWeights` rescales a frozen neuron's bias), so a breach
+    // discards the rewrite and keeps the original, like a lower score does.
+    let frozen_breach = report
+        .changed
+        .then(|| crate::incumbent::guard_frozen(&incumbent.creature, &done.creature).err())
+        .flatten();
+    if let Some(breach) = frozen_breach {
+        let reason =
+            format!("compacted creature breaks a frozen mark: {breach}; keeping the original");
+        log::warn(&format!("exact cleanup: {reason}"));
+        report.retain_original(reason);
+    } else if report.changed {
         let candidate = Incumbent::from_creature(done.creature, "ockham-canonical")
             .map_err(|e| e.to_string())?;
         // The compacted score wrote `baseline.json` last (or failed part-way),
@@ -5071,6 +5081,71 @@ mod tests {
             assert_eq!(kept["weight"].as_f64(), Some(s.weight), "{best}");
             assert_eq!(kept["frozen"], true, "{best}");
         }
+    }
+
+    /// Core's `simplifyLargeWeights` rescales a frozen ABSOLUTE neuron's bias,
+    /// which core's frozen check admits. The pre-pass keeps the original and
+    /// the run carries on, rather than failing (Issue #328).
+    #[test]
+    fn a_compaction_that_moves_a_frozen_bias_keeps_the_original_and_the_run_goes_on() {
+        use crate::fixtures::{neuron, synapse};
+        let tmp = tempfile::tempdir().unwrap();
+        let mut h = neuron("hidden", "h", 1.0e6, Some("ABSOLUTE"));
+        h.frozen = Some(true);
+        let c = crate::fixtures::creature(
+            1,
+            1,
+            vec![h, neuron("output", "output-0", 0.0, Some("IDENTITY"))],
+            vec![
+                synapse("input-0", "h", 1.0e6),
+                synapse("h", "output-0", 1.0e-6),
+            ],
+        );
+        let creature = tmp.path().join("creature.json");
+        std::fs::write(&creature, neat_core::creature_to_json_pretty(&c).unwrap()).unwrap();
+        let train = tmp.path().join("train");
+        std::fs::create_dir(&train).unwrap();
+        write_bin_file(
+            &train.join("0.bin"),
+            &[(vec![1.0f32], vec![1.0f32]), (vec![2.0], vec![2.0])],
+        )
+        .unwrap();
+        let cfg = cleanup_config(creature, train, tmp.path().join("out"), true);
+
+        let run = establish_run(&cfg, &ScriptedScorer::ok(0.9, 0.1)).unwrap();
+
+        let report = run.exact_cleanup.expect("the pre-pass reports");
+        assert!(!report.changed, "{}", report.summary());
+        assert_eq!(report.rejected.len(), 1, "{:?}", report.rejected);
+        assert!(
+            report.rejected[0].contains("frozen neuron `h` bias moved from 1000000 to"),
+            "{:?}",
+            report.rejected
+        );
+        let filed: crate::canonical::CleanupReport = serde_json::from_str(
+            &std::fs::read_to_string(cfg.output_dir.join(EXACT_CLEANUP_FILE)).unwrap(),
+        )
+        .unwrap();
+        assert_eq!(filed, report);
+        let best: serde_json::Value = serde_json::from_str(
+            &std::fs::read_to_string(cfg.output_dir.join("best.json")).unwrap(),
+        )
+        .unwrap();
+        let kept = best["neurons"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .find(|n| n["uuid"] == "h")
+            .unwrap_or_else(|| panic!("h was removed: {best}"));
+        assert_eq!(kept["bias"].as_f64(), Some(1.0e6), "{best}");
+        assert_eq!(kept["frozen"], true, "{best}");
+        let weights: Vec<_> = best["synapses"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .map(|s| s["weight"].as_f64().unwrap())
+            .collect();
+        assert_eq!(weights, vec![1.0e6, 1.0e-6], "{best}");
     }
 
     /// `input-0 → a1 → a2 → output-0`, beside a lone `z → output-0`, on disk

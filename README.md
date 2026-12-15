@@ -823,7 +823,11 @@ Such a visit is filed as blocked with the code `frozen` (see
 Before a local win is published to `best.json`, and before the exact-cleanup
 pre-pass result is adopted, Ockham checks it against the creature it came from
 with the same rule, plus its own rule that a frozen neuron's bias is unchanged.
-A breach fails the run loudly.
+A breach on a local win fails the run loudly. A breach in the exact-cleanup
+pre-pass discards the compacted creature instead: core's `simplifyLargeWeights`
+can rescale a frozen neuron's bias, which core's own check admits, so Ockham
+keeps the original, names the breach in `exact-cleanup.json`'s rejected list,
+and carries on to the sweep.
 
 Ockham has no refit lever, so it never changes a frozen weight or bias.
 
