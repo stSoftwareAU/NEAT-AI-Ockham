@@ -409,6 +409,9 @@ fn exact_cleanup_pre_pass(
     let original = score(incumbent)?;
     let mut adopted = None;
     if report.changed {
+        // Before the compacted creature is adopted or scored for adoption (Issue #328).
+        crate::incumbent::guard_frozen(&incumbent.creature, &done.creature)
+            .map_err(|e| format!("refusing exact cleanup: {e}"))?;
         let candidate = Incumbent::from_creature(done.creature, "ockham-canonical")
             .map_err(|e| e.to_string())?;
         // The compacted score wrote `baseline.json` last (or failed part-way),
@@ -3640,6 +3643,9 @@ fn apply_local_win(
     screens: Option<&[Screened]>,
     opening_hidden: usize,
 ) -> Result<StampedAccept, String> {
+    // First, so a refused win journals, stamps, and publishes nothing (Issue #328).
+    crate::incumbent::guard_frozen(&incumbent.creature, &win.creature)
+        .map_err(|e| format!("refusing local win: {e}"))?;
     let last = win.candidate.kind;
     let cuts = win.candidate.uuids.len();
     // A replayed neighbourhood is stamped as the group it is, not as a bundle
@@ -4996,6 +5002,75 @@ mod tests {
         assert!(best.contains("replay-bundle"), "{best}");
         assert!(!best.contains("h_a"), "{best}");
         assert!(!best.contains("h_b"), "{best}");
+    }
+
+    /// A frozen hidden neuron and its synapses survive an accepting run, while
+    /// its unfrozen sibling is pruned (Issue #328).
+    #[test]
+    fn frozen_hidden_neuron_survives_an_accepting_run() {
+        let tmp = tempfile::tempdir().unwrap();
+        let (creature, train) = two_hidden_paths(tmp.path());
+        let mut c =
+            neat_core::parse_creature_json(&std::fs::read_to_string(&creature).unwrap()).unwrap();
+        for n in c.neurons.iter_mut().filter(|n| n.uuid == "h_a") {
+            n.frozen = Some(true);
+        }
+        for s in c
+            .synapses
+            .iter_mut()
+            .filter(|s| s.from_uuid == "h_a" || s.to_uuid == "h_a")
+        {
+            s.frozen = Some(true);
+        }
+        std::fs::write(&creature, neat_core::creature_to_json_pretty(&c).unwrap()).unwrap();
+        let cfg = OckhamConfig {
+            creature,
+            training_data: train,
+            output_dir: tmp.path().join("out"),
+            timeout: Duration::from_secs(30),
+            max_experiments: Some(8),
+            seed: Some(1),
+            candidates: 8,
+            ..test_defaults()
+        };
+        let scorer = ScriptedScorer {
+            baseline_score: 0.50,
+            candidate_score: Some(0.80),
+            ..ScriptedScorer::ok(0.50, 0.50)
+        };
+        let run = establish_run(&cfg, &scorer).unwrap();
+        assert!(run.accepts >= 1, "accepts={}", run.accepts);
+        let best: serde_json::Value = serde_json::from_str(
+            &std::fs::read_to_string(cfg.output_dir.join("best.json")).unwrap(),
+        )
+        .unwrap();
+        let neurons = best["neurons"].as_array().unwrap();
+        assert!(neurons.iter().all(|n| n["uuid"] != "h_b"), "{best}");
+        let h_a = neurons
+            .iter()
+            .find(|n| n["uuid"] == "h_a")
+            .unwrap_or_else(|| panic!("h_a was removed: {best}"));
+        assert_eq!(h_a["frozen"], true, "{best}");
+        assert_eq!(h_a["type"], "hidden", "{best}");
+        assert_eq!(h_a["squash"], "IDENTITY", "{best}");
+        assert_eq!(h_a["bias"].as_f64(), Some(0.0), "{best}");
+        let synapses = best["synapses"].as_array().unwrap();
+        let touching: Vec<_> = c
+            .synapses
+            .iter()
+            .filter(|s| s.from_uuid == "h_a" || s.to_uuid == "h_a")
+            .collect();
+        assert_eq!(touching.len(), 2);
+        for s in touching {
+            let kept = synapses
+                .iter()
+                .find(|v| {
+                    v["fromUUID"] == s.from_uuid.as_str() && v["toUUID"] == s.to_uuid.as_str()
+                })
+                .unwrap_or_else(|| panic!("{} -> {} removed: {best}", s.from_uuid, s.to_uuid));
+            assert_eq!(kept["weight"].as_f64(), Some(s.weight), "{best}");
+            assert_eq!(kept["frozen"], true, "{best}");
+        }
     }
 
     /// `input-0 → a1 → a2 → output-0`, beside a lone `z → output-0`, on disk
