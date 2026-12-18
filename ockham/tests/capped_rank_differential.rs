@@ -60,10 +60,12 @@ enum Keys {
 }
 
 const MODES: [Keys; 4] = [Keys::Tiny, Keys::Wide, Keys::Specials, Keys::Nan];
-const LENGTHS: [usize; 8] = [
+const LENGTHS: [usize; 10] = [
     0,
     1,
     2,
+    47,
+    48,
     PARTIAL_MIN_LEN - 1,
     PARTIAL_MIN_LEN,
     PARTIAL_MIN_LEN + 1,

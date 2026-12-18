@@ -37,7 +37,7 @@ use neat_ai_ockham::fixtures::{creature, neuron, synapse, wide_creature};
 use neat_ai_ockham::neighbourhood::{NeighbourhoodConfig, propose_neighbourhoods};
 use neat_ai_ockham::promote::{FullConfig, evaluate_full};
 use neat_ai_ockham::scorer::{DirectoryScorer, ScoreResult, ScorerError, ScorerMode};
-use neat_ai_ockham::select::sort_capped_by;
+use neat_ai_ockham::select::{PARTIAL_MIN_LEN, sort_capped_by};
 use neat_ai_ockham::signature::{DiscoveryConfig, discover};
 use neat_ai_ockham::stats::{ActivationStats, NeuronProbes, NeuronStats};
 use neat_ai_ockham::sweep::{CandidateKind, SampledWinner, SweepCandidate};
@@ -692,9 +692,9 @@ fn section_three_signature(rng: &mut XorShift) {
             .collect();
         let total: usize = lists.iter().map(Vec::len).sum();
         let longest = lists.iter().map(Vec::len).max().unwrap_or(0);
-        let at_guard = lists.iter().filter(|l| l.len() >= 48).count();
+        let at_guard = lists.iter().filter(|l| l.len() >= PARTIAL_MIN_LEN).count();
         println!(
-            "neurons {neurons}: {} removed neurons with partners, {total} partners in full, longest list {longest}, lists of 48 or more {at_guard}",
+            "neurons {neurons}: {} removed neurons with partners, {total} partners in full, longest list {longest}, lists of {PARTIAL_MIN_LEN} or more {at_guard}",
             lists.len()
         );
         let (reps_w, whole) = time_whole(|| discover(&stats, default_cfg).proposals().len());

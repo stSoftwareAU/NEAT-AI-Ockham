@@ -7,7 +7,7 @@
 use std::cmp::Ordering;
 
 /// Shortest list the partial path takes; below it a full sort was as fast or faster (Issue #335 bench).
-pub const PARTIAL_MIN_LEN: usize = 48;
+pub const PARTIAL_MIN_LEN: usize = 64;
 /// The partial path runs only when the cap keeps at most `1 / PARTIAL_MAX_KEEP_FRACTION` of the list.
 pub const PARTIAL_MAX_KEEP_FRACTION: usize = 4;
 

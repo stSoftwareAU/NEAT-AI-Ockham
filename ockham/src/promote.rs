@@ -2213,12 +2213,12 @@ mod tests {
         assert_eq!(win.candidate.kind, "synapse");
     }
 
-    /// Sixty winners, the first 24 distinct and the rest tied. Under a cap the
+    /// Sixty-five winners, the first 24 distinct and the rest tied. Under a cap the
     /// individuals must be the uncapped run's prefix (Issue #335), and the
     /// accepted winner must match whenever it lies within the cap.
     #[test]
     fn a_capped_individual_list_is_the_prefix_of_the_full_ranking() {
-        let (incumbent, stats, winners) = many_winners(60);
+        let (incumbent, stats, winners) = many_winners(65);
         let mixed: Vec<SampledWinner> = winners
             .into_iter()
             .enumerate()
@@ -2230,7 +2230,11 @@ mod tests {
                 }
             })
             .collect();
-        assert!(mixed.len() >= 48, "{}", mixed.len());
+        assert!(
+            mixed.len() >= crate::select::PARTIAL_MIN_LEN,
+            "{}",
+            mixed.len()
+        );
         // A full score per stem, so the individuals differ and the winner rule
         // has something to choose between.
         let mut stem_scores = BTreeMap::new();
@@ -2296,11 +2300,17 @@ mod tests {
     /// (Issue #335). The expectation is sorted separately from the run.
     #[test]
     fn equal_deltas_under_a_cap_keep_the_smallest_uuids_in_order() {
-        let (incumbent, stats, winners) = many_winners(60);
+        let (incumbent, stats, winners) = many_winners(65);
         let flat: Vec<SampledWinner> = winners
             .into_iter()
             .map(|w| SampledWinner { delta: 0.1, ..w })
             .collect();
+        assert!(
+            flat.len() >= crate::select::PARTIAL_MIN_LEN,
+            "the partial path needs {} winners, got {}",
+            crate::select::PARTIAL_MIN_LEN,
+            flat.len()
+        );
         let mut expected: Vec<String> = flat.iter().map(|w| w.candidate.uuid.clone()).collect();
         expected.sort();
         let tmp = tempfile::tempdir().unwrap();

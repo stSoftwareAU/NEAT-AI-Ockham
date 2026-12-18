@@ -797,21 +797,22 @@ mod tests {
     #[test]
     fn a_capped_partner_list_is_the_prefix_of_the_full_ranking() {
         let base = wave(32, 0);
-        let owned: Vec<(String, Vec<f32>)> = (0..60)
+        let owned: Vec<(String, Vec<f32>)> = (0..65)
             .map(|i| (format!("h{i:02}"), base.clone()))
             .collect();
         let stats = stats_with(owned.iter().map(|(u, v)| (u.as_str(), v.clone())).collect());
         // The cap of 1000 is over every list, so this is the full-sort path.
         let whole = DiscoveryConfig {
-            max_bucket: 64,
+            max_bucket: 80,
             max_partners: 1_000,
             ..DiscoveryConfig::default()
         };
         let full = discover(&stats, whole);
         assert_eq!(full.report().truncated_buckets, 0, "{:?}", full.report());
         assert!(
-            full.for_removed("h07").len() >= 48,
-            "the partial path needs 48 partners"
+            full.for_removed("h07").len() >= crate::select::PARTIAL_MIN_LEN,
+            "the partial path needs {} partners",
+            crate::select::PARTIAL_MIN_LEN
         );
         // The smallest other UUID is first for every neuron.
         assert_eq!(full.for_removed("h00")[0].survivor_uuid, "h01");
@@ -824,7 +825,7 @@ mod tests {
                     ..whole
                 },
             );
-            for i in 0..60 {
+            for i in 0..65 {
                 let removed = format!("h{i:02}");
                 let want = full.for_removed(&removed);
                 let got = capped.for_removed(&removed);

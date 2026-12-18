@@ -1175,14 +1175,14 @@ mod tests {
         );
     }
 
-    /// The partial path (Issue #335) must keep what the full sort kept. Sixty
+    /// The partial path (Issue #335) must keep what the full sort kept. Sixty-five
     /// disjoint three-neuron chains give one proposal each, enough to take it,
     /// and each capped run must be a prefix of the uncapped one, field by field.
     #[test]
     fn a_capped_proposal_list_is_the_prefix_of_the_full_ranking() {
         let mut neurons = Vec::new();
         let mut synapses = Vec::new();
-        for c in 0..60 {
+        for c in 0..65 {
             let (a, b, t) = (format!("a{c:02}"), format!("b{c:02}"), format!("t{c:02}"));
             for u in [&a, &b, &t] {
                 neurons.push(neuron("hidden", u, 0.0, Some("TANH")));
@@ -1207,8 +1207,9 @@ mod tests {
             },
         );
         assert!(
-            all.len() >= 48,
-            "the partial path needs 48 proposals, got {}",
+            all.len() >= crate::select::PARTIAL_MIN_LEN,
+            "the partial path needs {} proposals, got {}",
+            crate::select::PARTIAL_MIN_LEN,
             all.len()
         );
         for k in [1usize, 8, 12] {
