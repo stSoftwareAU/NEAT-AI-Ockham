@@ -529,3 +529,43 @@ fn prior_corpus_preference_agrees_and_walks_the_same() {
         assert_same_walk(&mut fast, &mut slow, &c, &format!("prior cursor {cursor}"));
     }
 }
+
+#[test]
+fn prior_corpus_preference_over_sixteen_agrees_and_walks_the_same() {
+    // Forty accepted uuids, none checked here, so the producer names more than
+    // 16 and `prefer` takes the one-pass path rather than the in-place one.
+    let c = wide_creature(2, 60, "TANH");
+    let base = Sweep::new(&c, 13);
+    let prior = history(
+        "corpus-old",
+        (0..40)
+            .map(|h| accepted(&format!("h{h}"), h as u64))
+            .collect(),
+    );
+    let priority = prior_corpus_priority(&prior, &[], &c, "corpus-now", 1e-6);
+    assert!(
+        priority.len() > 16,
+        "the one-pass path needs more than 16 hints, got {}",
+        priority.len()
+    );
+
+    for cursor in [0, 9, 40] {
+        let mut fast = base.clone();
+        let mut slow = base.clone();
+        fast.next = cursor;
+        slow.next = cursor;
+        fast.old_corpus_first = fast.prefer(&priority);
+        slow.old_corpus_first = prefer_reference(&mut slow, &priority);
+        assert_eq!(
+            fast.old_corpus_first, slow.old_corpus_first,
+            "cursor {cursor}: moved"
+        );
+        assert_eq!(fast, slow, "cursor {cursor}: whole sweep");
+        assert_same_walk(
+            &mut fast,
+            &mut slow,
+            &c,
+            &format!("long prior cursor {cursor}"),
+        );
+    }
+}

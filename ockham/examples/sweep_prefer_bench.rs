@@ -2,7 +2,7 @@
 //! replaced (`tests/support/prefer_reference.rs`).
 //!
 //! Synthetic orders of 100 to 100_000 visits, mixing UUID-like neuron keys and
-//! synapse keys, under fourteen preference shapes. Each case reports the wall clock
+//! synapse keys, under sixteen preference shapes. Each case reports the wall clock
 //! of both implementations, run from identical clones and interleaved, as
 //! median, min, max and stddev with the speed-up of the medians. It also reports
 //! the allocations and peak live bytes of one call of each. A last section times
@@ -213,7 +213,7 @@ fn shapes(order: &[String], rng: &mut Rng) -> Vec<(String, Vec<String>)> {
     let n = order.len();
     let tenth = n / 10;
     let mut out = vec![("0 prefs".to_string(), Vec::new())];
-    for k in [1, 2, 4, 8, 12, 16, 64] {
+    for k in [1, 2, 4, 8, 12, 16, 17, 32, 64] {
         out.push((format!("{k} hits"), random_hits(rng, order, k.min(n))));
     }
     out.push((
@@ -370,8 +370,9 @@ fn workload() {
         priority.len()
     );
 
-    // Times the priority build and the whole reorder; the sweep clone is outside.
-    let run = |sweep: &mut Sweep, use_new: bool| -> (f64, f64) {
+    // Times the priority build, the `prefer` call alone and the whole reorder; the
+    // sweep clone is outside. Returns (build, whole, prefer alone) in microseconds.
+    let run = |sweep: &mut Sweep, use_new: bool| -> (f64, f64, f64) {
         let t0 = Instant::now();
         let priority = prior_corpus_priority(&prior, &screens, &c, "corpus-now", 1e-6);
         let t1 = Instant::now();
@@ -380,33 +381,46 @@ fn workload() {
         } else {
             prefer_reference(sweep, &priority)
         };
-        sweep.prefer_unchecked(&screened, &oldest_first, &last_seen);
         let t2 = Instant::now();
+        sweep.prefer_unchecked(&screened, &oldest_first, &last_seen);
+        let t3 = Instant::now();
         black_box(moved);
-        ((t1 - t0).as_secs_f64() * 1e6, (t2 - t0).as_secs_f64() * 1e6)
+        (
+            (t1 - t0).as_secs_f64() * 1e6,
+            (t3 - t0).as_secs_f64() * 1e6,
+            (t2 - t1).as_secs_f64() * 1e6,
+        )
     };
     let mut old_total = Vec::with_capacity(REPS);
     let mut new_total = Vec::with_capacity(REPS);
+    let mut old_alone_us = Vec::with_capacity(REPS);
+    let mut new_alone_us = Vec::with_capacity(REPS);
     let mut builder = Vec::with_capacity(2 * REPS);
     for rep in 0..REPS {
         let mut a = base.clone();
         let mut b = base.clone();
-        let (new_b, new_t, old_b, old_t) = if rep % 2 == 0 {
-            let (nb, nt) = run(&mut a, true);
-            let (ob, ot) = run(&mut b, false);
-            (nb, nt, ob, ot)
+        let (new, old) = if rep % 2 == 0 {
+            let new = run(&mut a, true);
+            let old = run(&mut b, false);
+            (new, old)
         } else {
-            let (ob, ot) = run(&mut b, false);
-            let (nb, nt) = run(&mut a, true);
-            (nb, nt, ob, ot)
+            let old = run(&mut b, false);
+            let new = run(&mut a, true);
+            (new, old)
         };
-        builder.push(new_b);
-        builder.push(old_b);
-        new_total.push(new_t);
-        old_total.push(old_t);
+        let (new_build, new_time, new_alone) = new;
+        let (old_build, old_time, old_alone) = old;
+        builder.push(new_build);
+        builder.push(old_build);
+        new_total.push(new_time);
+        old_total.push(old_time);
+        new_alone_us.push(new_alone);
+        old_alone_us.push(old_alone);
     }
     let old = summarise(old_total);
     let new = summarise(new_total);
+    let old_alone = summarise(old_alone_us);
+    let new_alone = summarise(new_alone_us);
     let builder = summarise(builder);
     print_summary("reference", &old);
     print_summary("new", &new);
@@ -415,6 +429,11 @@ fn workload() {
         old.median / new.median.max(1e-3)
     );
     println!(
+        "  prefer alone  reference median {:.1} us",
+        old_alone.median
+    );
+    println!("  prefer alone  new median {:.1} us", new_alone.median);
+    println!(
         "  priority build alone (shared by both): median {:.1} us",
         builder.median
     );
@@ -422,8 +441,9 @@ fn workload() {
 
 fn main() {
     println!(
-        "sweep_prefer_bench: ockham {} (rustc is not queried at runtime; the toolchain is the rust-version 1.99 in Cargo.toml)",
-        env!("CARGO_PKG_VERSION")
+        "sweep_prefer_bench: ockham {}, minimum supported Rust {}; record `rustc -V` and the hardware with the results",
+        env!("CARGO_PKG_VERSION"),
+        env!("CARGO_PKG_RUST_VERSION")
     );
     println!("Timings are informational. Each case first checks both implementations agree.\n");
     let mut rng = Rng(0x334_B3A7);
