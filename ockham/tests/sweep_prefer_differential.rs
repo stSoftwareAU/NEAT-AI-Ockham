@@ -1,10 +1,12 @@
 //! Differential tests for `Sweep::prefer` (Issue #334).
 //!
-//! The one-pass `prefer` must behave exactly like the per-preference scan it
-//! replaced, kept as `prefer_reference`. Each case runs both on clones of the
-//! same sweep and asserts the moved count and the whole `Sweep` agree. Then both
-//! walk on from the same point (unchecked-first reorder and batch fills), and
-//! the candidates and skips they visit must agree too.
+//! `prefer` must behave exactly like the per-preference scan it replaced, kept
+//! as `prefer_reference`. Both of its paths are covered: the in-place one for
+//! lists of up to `LINEAR_PREFER_MAX` (16) preferences, and the one-pass one
+//! above that. Each case runs both on clones of the same sweep and asserts the
+//! moved count and the whole `Sweep` agree. Then both walk on from the same
+//! point (unchecked-first reorder and batch fills), and the candidates and skips
+//! they visit must agree too.
 
 #[path = "support/prefer_reference.rs"]
 mod prefer_reference;
@@ -331,8 +333,8 @@ fn list_sizes_around_the_linear_hashed_boundary_agree() {
     let c = wide_creature(2, 50, "TANH");
     let base = Sweep::new(&c, 33);
     let mut rng = Rng(0xB0A5);
-    // 8 is the last linear size, 9 the first hashed one; 40+ exercises the hash.
-    for len in [0, 1, 2, 7, 8, 9, 10, 16, 40, 41, 64, 120] {
+    // 16 is the last in-place size, 17 the first hashed one; 40+ exercises the hash.
+    for len in [0, 1, 2, 7, 8, 9, 10, 15, 16, 17, 18, 40, 41, 64, 120] {
         for next in [0, 3] {
             let prefs = draw_prefs(&mut rng, &base.order, len);
             let mut fast = base.clone();
@@ -345,6 +347,71 @@ fn list_sizes_around_the_linear_hashed_boundary_agree() {
                 &format!("len={len} next={next}"),
             );
             assert_same_walk(&mut fast, &mut slow, &c, &format!("len={len} next={next}"));
+        }
+    }
+}
+
+#[test]
+fn in_place_boundary_sizes_agree() {
+    // Sizes 15 and 16 take the in-place path, 17 and 18 the one-pass path.
+    // Each list mixes misses, repeats of earlier entries, and hits near the tail end.
+    let c = wide_creature(2, 40, "TANH");
+    let base = Sweep::new(&c, 19);
+    let n = base.order.len();
+    for len in [15, 16, 17, 18] {
+        for next in [0, 2, n - 6] {
+            let mut prefs: Vec<String> = Vec::with_capacity(len);
+            for i in 0..len {
+                let pick = match i % 4 {
+                    0 => format!("missing-{i}"),
+                    1 => base.order[n - 1 - (i / 4) % 6].clone(),
+                    2 => prefs[i / 2].clone(),
+                    _ => base.order[n - 2 - i % 3].clone(),
+                };
+                prefs.push(pick);
+            }
+            let mut fast = base.clone();
+            fast.next = next;
+            let mut slow = fast.clone();
+            prefer_step(
+                &mut fast,
+                &mut slow,
+                &prefs,
+                &format!("boundary len={len} next={next}"),
+            );
+            assert_same_walk(
+                &mut fast,
+                &mut slow,
+                &c,
+                &format!("boundary len={len} next={next}"),
+            );
+        }
+    }
+}
+
+#[test]
+fn duplicate_order_entries_on_the_in_place_path_agree() {
+    // h1 occurs 4 times and h2 4 times in the tail; the lists ask for more than
+    // that, so the surplus repeats must find nothing left to move.
+    let order = [
+        "h0", "h1", "h2", "h1", "b", "h3", "h2", "c", "h1", "d", "h2", "e", "h4", "h1", "f", "h2",
+        "g", "h5",
+    ];
+    let pool = [
+        "h1", "h2", "h1", "h5", "ghost", "h2", "h4", "h1", "h2", "h1", "h9", "h2", "h1", "h2",
+        "h1", "h2", "h1", "h2",
+    ];
+    for len in [15, 16, 17, 18] {
+        for next in [0, 1, 3, 12] {
+            let prefs = names(&pool[..len]);
+            let mut fast = sweep_with_order(&order, next);
+            let mut slow = fast.clone();
+            prefer_step(
+                &mut fast,
+                &mut slow,
+                &prefs,
+                &format!("dup len={len} next={next}"),
+            );
         }
     }
 }

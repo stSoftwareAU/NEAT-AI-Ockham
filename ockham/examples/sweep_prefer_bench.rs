@@ -1,8 +1,8 @@
-//! Benchmark `Sweep::prefer` as one pass (Issue #334) against the
-//! per-preference scan it replaced (`tests/support/prefer_reference.rs`).
+//! Benchmark `Sweep::prefer` (Issue #334) against the per-preference scan it
+//! replaced (`tests/support/prefer_reference.rs`).
 //!
 //! Synthetic orders of 100 to 100_000 visits, mixing UUID-like neuron keys and
-//! synapse keys, under ten preference shapes. Each case reports the wall clock
+//! synapse keys, under fourteen preference shapes. Each case reports the wall clock
 //! of both implementations, run from identical clones and interleaved, as
 //! median, min, max and stddev with the speed-up of the medians. It also reports
 //! the allocations and peak live bytes of one call of each. A last section times
@@ -213,17 +213,19 @@ fn shapes(order: &[String], rng: &mut Rng) -> Vec<(String, Vec<String>)> {
     let n = order.len();
     let tenth = n / 10;
     let mut out = vec![("0 prefs".to_string(), Vec::new())];
-    for k in [1, 4, 8, 16, 64] {
+    for k in [1, 2, 4, 8, 12, 16, 64] {
         out.push((format!("{k} hits"), random_hits(rng, order, k.min(n))));
     }
     out.push((
         format!("{tenth} hits (n/10)"),
         random_hits(rng, order, tenth),
     ));
-    out.push((
-        "8 hits near tail end".to_string(),
-        order[n.saturating_sub(8)..].to_vec(),
-    ));
+    for k in [4, 8, 16] {
+        out.push((
+            format!("{k} hits near tail end"),
+            order[n.saturating_sub(k)..].to_vec(),
+        ));
+    }
     out.push((
         format!("{tenth} misses (n/10)"),
         (0..tenth).map(|i| format!("missing-{i}")).collect(),
