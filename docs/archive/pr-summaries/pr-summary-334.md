@@ -179,7 +179,8 @@ flowchart LR
   - To show the tests can fail, the new paths were deliberately broken during development, one at a time, and the suite went red each time. The breaks were: the front block reversed (9 of 10 tests red), `rotate_left` in place of `rotate_right` on the earlier in-place design (8 of 10 red), and the compaction's hole skip removed (red). Each break was then reverted.
   - `hand_worked_orders_match_the_documented_result` asserts literal expected orders, independent of both implementations.
 - **Added `ockham/examples/sweep_prefer_bench.rs`**: the release benchmark. It asserts nothing about timing.
-- **No existing test was edited.** The existing `prefer` unit tests in `ockham/src/sweep.rs` are unchanged and pass.
+- **No existing `prefer` test was edited.** The existing `prefer` unit tests in `ockham/src/sweep.rs` are unchanged and pass.
+- **CI fix (Auto-increment Version):** that job moves the neat-core pin to core's latest release (v0.43.0 → v0.46.10, committed here) and runs the workspace tests. Core (#909) now refuses a bypass whose product is exactly zero instead of emitting it, so two Issue #304 tests in `ockham/src/collapse.rs` were stale. `zero_bypass_products_are_pruned_not_emitted` became `zero_bypass_products_are_refused_not_emitted`, asserting the refusal for all four zero shapes plus a non-zero positive control. `an_outputs_structural_inbound_zero_is_kept` now uses a pre-existing structural zero edge. The comment above the zero prune was updated to match. The sweep code is untouched.
 - **Runs:**
   - `cargo test -p neat_ai_ockham --test sweep_prefer_differential`: 13 passed.
   - `--lib sweep::`, `--lib promote::` and `--lib run::`: all passed.
