@@ -419,6 +419,61 @@ pub struct Sweep {
     pub synapse_visits_deferred: usize,
 }
 
+/// Longest preference list that `Sweep::prefer` applies in place (Issue #334).
+///
+/// The in-place path does `O(p·n)` comparisons and `O(n)` moves with no heap
+/// allocation, so it stays cheap at this size. Longer lists take the hashed pass.
+const LINEAR_PREFER_MAX: usize = 16;
+
+/// Claims the preference slots of [`Sweep::prefer`] in one pass (Issue #334).
+///
+/// Every preference is a slot, in prefer-list order. A visit claims the first
+/// still-unclaimed slot holding its uuid, which is the occurrence the
+/// per-preference scan it replaced would have taken.
+struct PreferSlots<'a> {
+    /// Maps a uuid to its earliest unclaimed slot.
+    first: HashMap<&'a str, usize>,
+    /// Chains the later slots of each uuid (`usize::MAX` ends one).
+    next_slot: Vec<usize>,
+    /// Slots not yet claimed.
+    left: usize,
+}
+
+impl<'a> PreferSlots<'a> {
+    fn new(uuids: &'a [String]) -> Self {
+        // Back to front, so each uuid's chain runs in ascending slot order.
+        let mut first = HashMap::with_capacity(uuids.len());
+        let mut next_slot = vec![usize::MAX; uuids.len()];
+        for (slot, uuid) in uuids.iter().enumerate().rev() {
+            if let Some(later) = first.insert(uuid.as_str(), slot) {
+                next_slot[slot] = later;
+            }
+        }
+        Self {
+            first,
+            next_slot,
+            left: uuids.len(),
+        }
+    }
+
+    /// Claim the first unclaimed slot that `visit` matches, if any.
+    fn claim(&mut self, visit: &str) -> Option<usize> {
+        if self.left == 0 {
+            return None;
+        }
+        let head = self.first.get_mut(visit)?;
+        let slot = *head;
+        let later = self.next_slot[slot];
+        if later == usize::MAX {
+            self.first.remove(visit);
+        } else {
+            *head = later;
+        }
+        self.left -= 1;
+        Some(slot)
+    }
+}
+
 impl Sweep {
     /// Shuffle the incumbent's visits with `seed` (the random control).
     pub fn new(creature: &CreatureExport, seed: u64) -> Self {
@@ -524,20 +579,97 @@ impl Sweep {
     /// Prefer-list order is preserved. Unknown or already-visited UUIDs are
     /// ignored. Returns how many were actually moved, so a caller reporting the
     /// reordering counts the neurons it moved rather than the ones it asked for.
+    ///
+    /// Each preference takes the first still-unclaimed occurrence in the
+    /// unvisited tail, and the moved visits lead the tail in prefer-list order.
+    /// The visited prefix, the unmatched tail and its order are all kept, so the
+    /// result is unchanged whichever path runs.
+    ///
+    /// A list of up to `LINEAR_PREFER_MAX` (16) preferences is applied in place,
+    /// with no allocation: each preference finds its first still-untaken match
+    /// in the tail, then the matches are moved to the front in one compaction
+    /// pass. That costs `O(p·n)` comparisons and `O(n)` moves for `n` visits and
+    /// `p` preferences, and avoids the hash map of the longer path. Longer lists
+    /// take one pass over the tail with a slot lookup per visit, expected
+    /// `O(n + p)` (Issue #334), where the per-preference scan it replaced cost
+    /// `O(n·p)`.
     pub fn prefer(&mut self, uuids: &[String]) -> usize {
         if self.next >= self.order.len() || uuids.is_empty() {
             return 0;
         }
-        let mut remaining: Vec<String> = self.order.split_off(self.next);
-        let mut front = Vec::new();
+        if uuids.len() <= LINEAR_PREFER_MAX {
+            return self.prefer_in_place(uuids);
+        }
+        let mut slots = PreferSlots::new(uuids);
+        let mut assigned = Vec::new();
+        let taken: Vec<String> = self
+            .order
+            .extract_if(self.next.., |visit| match slots.claim(visit) {
+                Some(slot) => {
+                    assigned.push(slot);
+                    true
+                }
+                None => false,
+            })
+            .collect();
+        let moved = taken.len();
+        if moved > 0 {
+            let mut front: Vec<Option<String>> = vec![None; uuids.len()];
+            for (slot, visit) in assigned.into_iter().zip(taken) {
+                front[slot] = Some(visit);
+            }
+            self.order
+                .splice(self.next..self.next, front.into_iter().flatten());
+        }
+        moved
+    }
+
+    /// The short-list path of [`Self::prefer`]: find each match, then compact.
+    ///
+    /// Each preference takes the first tail index holding its uuid that no
+    /// earlier preference took, so a repeated uuid takes its next occurrence, as
+    /// the per-preference `Vec::remove` did. The taken visits are moved out, the
+    /// untaken tail is shifted up over the holes keeping its order, and the taken
+    /// visits are written back at `next` in prefer-list order. No heap
+    /// allocation: the taken indices and the moved strings live in fixed arrays.
+    // SIMPLE-ON-PURPOSE: O(p·n) comparisons, O(n) moves, no allocation; fine up to LINEAR_PREFER_MAX = 16 preferences; upgrade when a profile shows this scan, not the hash, dominating.
+    fn prefer_in_place(&mut self, uuids: &[String]) -> usize {
+        debug_assert!(uuids.len() <= LINEAR_PREFER_MAX);
+        // Tail indices taken, in prefer-list order.
+        let mut taken = [0usize; LINEAR_PREFER_MAX];
+        let mut moved = 0;
         for u in uuids {
-            if let Some(i) = remaining.iter().position(|x| x == u) {
-                front.push(remaining.remove(i));
+            let hit = (self.next..self.order.len())
+                .find(|&i| self.order[i] == *u && !taken[..moved].contains(&i));
+            if let Some(i) = hit {
+                taken[moved] = i;
+                moved += 1;
             }
         }
-        let moved = front.len();
-        self.order.extend(front);
-        self.order.extend(remaining);
+        if moved == 0 {
+            return 0;
+        }
+        let mut front: [String; LINEAR_PREFER_MAX] = std::array::from_fn(|_| String::new());
+        for (slot, &i) in front.iter_mut().zip(&taken[..moved]) {
+            *slot = std::mem::take(&mut self.order[i]);
+        }
+        let holes = &mut taken[..moved];
+        holes.sort_unstable();
+        // Shift the untaken entries in [next, last hole] up past the holes, keeping their order.
+        let last = holes[moved - 1];
+        let mut w = last;
+        let mut h = moved;
+        for r in (self.next..=last).rev() {
+            if h > 0 && holes[h - 1] == r {
+                h -= 1;
+                continue;
+            }
+            self.order.swap(r, w);
+            w -= 1;
+        }
+        for (k, visit) in front.into_iter().take(moved).enumerate() {
+            self.order[self.next + k] = visit;
+        }
         moved
     }
 

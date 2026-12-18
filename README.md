@@ -2106,6 +2106,15 @@ The flag defaults to on with `--learnings-dir` and off without it, and
 beside the coverage line — `coverage: 7 neuron(s) prioritised from older corpus
 caches (#88)` — so the reordering is observable in every run's log.
 
+`Sweep::prefer` moves the hint to the front of the unvisited tail,
+and the result has the same order as before: the hints lead in list order and
+everything else keeps its place. Only the cost changes (Issue #334): the old
+code rescanned and shifted the tail once per hint, O(visits × hints). Now a
+list of up to sixteen hints is applied in place, one scan of the tail per hint
+and one compaction with no allocation, and a longer list takes one pass over
+the tail, linear in the visits plus the hints. To time it, run
+`cargo run --release --example sweep_prefer_bench`.
+
 #### Historical results are evidence; the current scorer is truth
 
 A corpus epoch change resets *coverage*, and it must not throw away what the

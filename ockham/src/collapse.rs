@@ -309,11 +309,11 @@ pub fn collapse_identity(
         .collect();
 
     core_cleanup(&mut working)?;
-    // The canonical zero finalisation (Issue #304): a bypass product `a·b` can
-    // cancel or underflow to an exact ±0.0 edge that contributes nothing; the
-    // scorer must not be asked to judge redundant structure, so core's
-    // role-aware zero prune (released #893) removes it once per completed
-    // edit. Genuinely required roles and zero terms that count (a MINIMUM
+    // The canonical zero finalisation (Issue #304): core's target transform
+    // refuses a bypass that would create an exact ±0.0 edge (#909), so none
+    // arises from this collapse, but the scorer must still not be asked to
+    // judge redundant zero structure the incumbent carried; core's role-aware
+    // zero prune (released #893) removes it once per completed edit. Genuinely required roles and zero terms that count (a MINIMUM
     // or MAXIMUM term) survive untouched — that is the shared rule, not a local
     // one.
     let zero_prune = neat_core::prune_zero_weight_synapses(&working);
@@ -620,22 +620,16 @@ mod tests {
         );
     }
 
-    /// Issue #304: a bypass product that is exactly ±0.0 — a zero incoming
-    /// weight, a zero outgoing weight, an f64 underflow, or signed zero — must
-    /// not be emitted as a redundant edge. The canonical zero finalisation
-    /// removes it, reports it, and changes no prediction.
+    /// Issue #304, superseded by core's no-new-exact-zero invariant (#908,
+    /// #909): a bypass product that is exactly ±0.0 — a zero incoming weight, a
+    /// zero outgoing weight, an f64 underflow, or signed zero — is refused by
+    /// the shared target transform rather than emitted and pruned afterwards.
+    /// The same pair with a non-zero weight collapses, so only the zero
+    /// product is what refuses it.
     #[test]
-    fn zero_bypass_products_are_pruned_not_emitted() {
-        // h1 collapses; the bypass lands on h2, which keeps another inbound,
-        // so the zero edge is genuinely redundant and must go.
-        let cases: Vec<(f64, f64)> = vec![
-            (0.0, 2.0),       // zero incoming weight
-            (-0.0, 2.0),      // signed zero incoming weight
-            (1e-200, 1e-200), // f64 underflow of the product
-            (2.0, 0.0),       // zero outgoing weight
-        ];
-        for (w_in, w_out) in cases {
-            let parent = creature(
+    fn zero_bypass_products_are_refused_not_emitted() {
+        let build = |w_in: f64, w_out: f64| {
+            creature(
                 2,
                 1,
                 vec![
@@ -649,33 +643,54 @@ mod tests {
                     synapse("input-1", "h2", 1.0),
                     synapse("h2", "output-0", 1.0),
                 ],
-            );
-            let before = outputs_1(&parent, &[0.5, 0.5]);
-            let result = collapse_identity(&parent, "h1", CollapseOptions::default())
-                .expect("the collapse builds");
+            )
+        };
+        let cases: Vec<(f64, f64)> = vec![
+            (0.0, 2.0),       // zero incoming weight
+            (-0.0, 2.0),      // signed zero incoming weight
+            (1e-200, 1e-200), // f64 underflow of the product
+            (2.0, 0.0),       // zero outgoing weight
+        ];
+        for (w_in, w_out) in cases {
+            let err = collapse_identity(&build(w_in, w_out), "h1", CollapseOptions::default())
+                .expect_err("a zero bypass product is refused");
+            assert!(matches!(err, CollapseSkip::Invalid(_)), "{err}");
             assert_eq!(
-                result.removed_zero_edges, 1,
-                "w_in={w_in} w_out={w_out}: the zero bypass must be reported"
+                err.to_string(),
+                "candidate failed creature.validate(): bypass would create an exact-zero \
+                 edge input-0 -> h2",
+                "w_in={w_in} w_out={w_out}"
             );
-            assert!(
-                result.creature.synapses.iter().all(|syn| syn.weight != 0.0),
-                "w_in={w_in} w_out={w_out}: {:?}",
-                result.creature.synapses
-            );
-            let after = outputs_1(&result.creature, &[0.5, 0.5]);
-            for (j, (b, a)) in before.iter().zip(&after).enumerate() {
-                assert!((b - a).abs() < 1e-6, "record {j}: {b} vs {a}");
-            }
+            assert_eq!(err.blocked_reason(), BlockedReason::ValidationFailed);
         }
+        // Positive control: the same shape with a non-zero product collapses.
+        let ok = collapse_identity(&build(3.0, 2.0), "h1", CollapseOptions::default())
+            .expect("a non-zero bypass collapses");
+        assert_eq!(weight(&ok.creature, "input-0", "h2"), 6.0);
+        assert_eq!(ok.removed_zero_edges, 0);
     }
 
     /// Issue #304, the keep side of the shared rule: a zero edge that is the
     /// only inbound of an output is structural — cleanup would have to feed
     /// it again — so the finalisation must keep it, and the report must say
-    /// nothing was removed.
+    /// nothing was removed. The zero edge pre-dates the collapse (the target
+    /// transform now refuses to create one).
     #[test]
     fn an_outputs_structural_inbound_zero_is_kept() {
-        let parent = one_in_one_out(0.5, 0.0, 2.0);
+        let parent = creature(
+            2,
+            2,
+            vec![
+                neuron("hidden", "h1", 0.5, Some("IDENTITY")),
+                neuron("output", "output-0", 0.0, Some("IDENTITY")),
+                neuron("output", "output-1", 0.0, Some("IDENTITY")),
+            ],
+            vec![
+                synapse("input-0", "h1", 1.0),
+                synapse("h1", "output-0", 2.0),
+                synapse("input-1", "output-1", 0.0),
+            ],
+        );
         let result = collapse_identity(&parent, "h1", CollapseOptions::default())
             .expect("the collapse builds");
         assert_eq!(result.removed_zero_edges, 0);
@@ -690,11 +705,20 @@ mod tests {
             "{:?}",
             result.creature.synapses
         );
+        assert_eq!(weight(&result.creature, "input-0", "output-0"), 2.0);
         // Predictions unchanged either way: the edge reads zero on every record.
-        let before = outputs_1(&parent, &[-1.0, 0.0, 1.0]);
-        let after = outputs_1(&result.creature, &[-1.0, 0.0, 1.0]);
+        let outputs = |c: &CreatureExport| {
+            let mut net = compile_creature(c).unwrap();
+            [-1.0f32, 0.0, 1.0]
+                .iter()
+                .map(|&x| net.activate(&[x, x], 1))
+                .collect::<Vec<_>>()
+        };
+        let (before, after) = (outputs(&parent), outputs(&result.creature));
         for (i, (b, a)) in before.iter().zip(&after).enumerate() {
-            assert!((b - a).abs() < 1e-6, "record {i}: {b} vs {a}");
+            for (bv, av) in b.iter().zip(a) {
+                assert!((bv - av).abs() < 1e-6, "record {i}: {bv} vs {av}");
+            }
         }
     }
 
