@@ -419,6 +419,94 @@ pub struct Sweep {
     pub synapse_visits_deferred: usize,
 }
 
+/// Longest preference list [`PreferSlots`] matches by a linear scan (Issue #334).
+// SIMPLE-ON-PURPOSE: linear slot scan for short lists; revisit if the bench says so.
+const LINEAR_PREFER_MAX: usize = 8;
+
+/// Claims the preference slots of [`Sweep::prefer`] in one pass (Issue #334).
+///
+/// Every preference is a slot, in prefer-list order. A visit claims the first
+/// still-unclaimed slot holding its uuid, which is the occurrence the
+/// per-preference scan it replaced would have taken.
+enum PreferSlots<'a> {
+    /// Short lists: each visit scans the slots.
+    Linear {
+        uuids: &'a [String],
+        claimed: Vec<bool>,
+        left: usize,
+    },
+    /// Longer lists: `first` maps a uuid to its earliest unclaimed slot, and
+    /// `next_slot` chains the later slots of that uuid (`usize::MAX` ends one).
+    Hashed {
+        first: HashMap<&'a str, usize>,
+        next_slot: Vec<usize>,
+        left: usize,
+    },
+}
+
+impl<'a> PreferSlots<'a> {
+    fn new(uuids: &'a [String]) -> Self {
+        if uuids.len() <= LINEAR_PREFER_MAX {
+            return Self::Linear {
+                uuids,
+                claimed: vec![false; uuids.len()],
+                left: uuids.len(),
+            };
+        }
+        // Back to front, so each uuid's chain runs in ascending slot order.
+        let mut first = HashMap::with_capacity(uuids.len());
+        let mut next_slot = vec![usize::MAX; uuids.len()];
+        for (slot, uuid) in uuids.iter().enumerate().rev() {
+            if let Some(later) = first.insert(uuid.as_str(), slot) {
+                next_slot[slot] = later;
+            }
+        }
+        Self::Hashed {
+            first,
+            next_slot,
+            left: uuids.len(),
+        }
+    }
+
+    /// Claim the first unclaimed slot that `visit` matches, if any.
+    fn claim(&mut self, visit: &str) -> Option<usize> {
+        match self {
+            Self::Linear {
+                uuids,
+                claimed,
+                left,
+            } => {
+                if *left == 0 {
+                    return None;
+                }
+                let slot = (0..uuids.len()).find(|&j| !claimed[j] && uuids[j] == visit)?;
+                claimed[slot] = true;
+                *left -= 1;
+                Some(slot)
+            }
+            Self::Hashed {
+                first,
+                next_slot,
+                left,
+            } => {
+                if *left == 0 {
+                    return None;
+                }
+                let head = first.get_mut(visit)?;
+                let slot = *head;
+                let later = next_slot[slot];
+                if later == usize::MAX {
+                    first.remove(visit);
+                } else {
+                    *head = later;
+                }
+                *left -= 1;
+                Some(slot)
+            }
+        }
+    }
+}
+
 impl Sweep {
     /// Shuffle the incumbent's visits with `seed` (the random control).
     pub fn new(creature: &CreatureExport, seed: u64) -> Self {
@@ -524,20 +612,38 @@ impl Sweep {
     /// Prefer-list order is preserved. Unknown or already-visited UUIDs are
     /// ignored. Returns how many were actually moved, so a caller reporting the
     /// reordering counts the neurons it moved rather than the ones it asked for.
+    ///
+    /// Each preference takes the first still-unclaimed occurrence in the
+    /// unvisited tail, and the moved visits lead the tail in prefer-list order.
+    /// This is one pass over the tail with a slot lookup per visit, so it costs
+    /// `O(n + p)` for `n` visits and `p` preferences (Issue #334), where the
+    /// per-preference scan it replaced cost `O(n·p)`. The visited prefix, the
+    /// unmatched tail and its order are all kept, so the result is unchanged.
     pub fn prefer(&mut self, uuids: &[String]) -> usize {
         if self.next >= self.order.len() || uuids.is_empty() {
             return 0;
         }
-        let mut remaining: Vec<String> = self.order.split_off(self.next);
-        let mut front = Vec::new();
-        for u in uuids {
-            if let Some(i) = remaining.iter().position(|x| x == u) {
-                front.push(remaining.remove(i));
+        let mut slots = PreferSlots::new(uuids);
+        let mut assigned = Vec::new();
+        let taken: Vec<String> = self
+            .order
+            .extract_if(self.next.., |visit| match slots.claim(visit) {
+                Some(slot) => {
+                    assigned.push(slot);
+                    true
+                }
+                None => false,
+            })
+            .collect();
+        let moved = taken.len();
+        if moved > 0 {
+            let mut front: Vec<Option<String>> = vec![None; uuids.len()];
+            for (slot, visit) in assigned.into_iter().zip(taken) {
+                front[slot] = Some(visit);
             }
+            self.order
+                .splice(self.next..self.next, front.into_iter().flatten());
         }
-        let moved = front.len();
-        self.order.extend(front);
-        self.order.extend(remaining);
         moved
     }
 
