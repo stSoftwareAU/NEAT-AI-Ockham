@@ -370,6 +370,24 @@ fn workload() {
         priority.len()
     );
 
+    // One complete run of each implementation on a fresh clone, for allocations and peak
+    // live bytes. A run is the priority build, `prefer` or `prefer_reference`, then
+    // `prefer_unchecked`; the clones are made outside the measured closure.
+    let mut fresh_new = base.clone();
+    let (_, fp_run_new) = footprint(|| {
+        let priority = prior_corpus_priority(&prior, &screens, &c, "corpus-now", 1e-6);
+        let moved = fresh_new.prefer(&priority);
+        fresh_new.prefer_unchecked(&screened, &oldest_first, &last_seen);
+        moved
+    });
+    let mut fresh_old = base.clone();
+    let (_, fp_run_old) = footprint(|| {
+        let priority = prior_corpus_priority(&prior, &screens, &c, "corpus-now", 1e-6);
+        let moved = prefer_reference(&mut fresh_old, &priority);
+        fresh_old.prefer_unchecked(&screened, &oldest_first, &last_seen);
+        moved
+    });
+
     // Times the priority build, the `prefer` call alone and the whole reorder; the
     // sweep clone is outside. Returns (build, whole, prefer alone) in microseconds.
     let run = |sweep: &mut Sweep, use_new: bool| -> (f64, f64, f64) {
@@ -436,6 +454,14 @@ fn workload() {
     println!(
         "  priority build alone (shared by both): median {:.1} us",
         builder.median
+    );
+    println!(
+        "  one run    reference {} allocs, {} B allocated, {} B peak over baseline",
+        fp_run_old.allocs, fp_run_old.bytes, fp_run_old.peak_over
+    );
+    println!(
+        "  one run    new {} allocs, {} B allocated, {} B peak over baseline",
+        fp_run_new.allocs, fp_run_new.bytes, fp_run_new.peak_over
     );
 }
 
