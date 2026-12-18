@@ -32,6 +32,17 @@ pub fn sort_capped_by<T>(
             return;
         }
     };
+    sort_prefix_by_partition(items, keep, cmp);
+}
+
+/// Keeps the first `keep` items of a stable sort of `items` by `cmp`, using the
+/// partial path with no length or cap guard. Requires `1 <= keep <= items.len()`
+/// and `cmp` a total preorder; callers guard both, as `sort_capped_by` does.
+pub fn sort_prefix_by_partition<T>(
+    items: &mut Vec<T>,
+    keep: usize,
+    cmp: impl Fn(&T, &T) -> Ordering,
+) {
     // The original position breaks every tie, so the order is total and the
     // partitioned prefix sorts to the same sequence a stable sort gives.
     let ord = |a: &(usize, T), b: &(usize, T)| cmp(&a.1, &b.1).then(a.0.cmp(&b.0));

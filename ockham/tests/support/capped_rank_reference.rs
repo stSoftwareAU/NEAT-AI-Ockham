@@ -24,7 +24,8 @@ pub fn reference_sort_capped<T>(
     }
 }
 
-/// A merge partner, as `signature::discover` ranks them per removed neuron.
+/// A merge partner, as `signature::discover` ranks them per removed neuron. That
+/// site keeps its full sort; this shape tests the helper on a |corr|-desc key.
 #[derive(Debug, Clone, PartialEq)]
 pub struct Partner {
     /// Pearson correlation, sign included.

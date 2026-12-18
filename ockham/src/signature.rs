@@ -40,7 +40,6 @@ use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet};
 use std::time::Instant;
 
 use crate::merge::LinearRelation;
-use crate::select::sort_capped_by;
 use crate::stats::ActivationStats;
 
 /// Bits in a behavioural signature — one `u64`.
@@ -444,18 +443,14 @@ pub fn discover(stats: &ActivationStats, cfg: DiscoveryConfig) -> MergeIndex {
     for list in by_removed.values_mut() {
         // Strongest correlation first, UUID as the tie-break so a run is
         // reproducible whatever order the buckets filled in.
-        sort_capped_by(
-            list,
-            Some(cfg.max_partners),
-            |x, y| {
-                y.correlation
-                    .abs()
-                    .partial_cmp(&x.correlation.abs())
-                    .unwrap_or(std::cmp::Ordering::Equal)
-                    .then_with(|| x.survivor_uuid.cmp(&y.survivor_uuid))
-            },
-            |p| !p.correlation.is_nan(),
-        );
+        list.sort_by(|x, y| {
+            y.correlation
+                .abs()
+                .partial_cmp(&x.correlation.abs())
+                .unwrap_or(std::cmp::Ordering::Equal)
+                .then_with(|| x.survivor_uuid.cmp(&y.survivor_uuid))
+        });
+        list.truncate(cfg.max_partners);
     }
     report.proposals = by_removed.values().map(Vec::len).sum();
     report.discovery_ms = started.elapsed().as_millis() as u64;
@@ -789,54 +784,5 @@ mod tests {
             .find(|p| p.survivor_uuid == "h01234")
             .unwrap_or_else(|| panic!("duplicate lost: {:?}", index.report()));
         assert!((p.correlation - 1.0).abs() < 1e-12);
-    }
-
-    /// The partial path (Issue #335) must keep what the full sort kept. Identical
-    /// probes correlate at exactly 1 for every pair, so the survivor UUID alone
-    /// decides which partners a cap keeps.
-    #[test]
-    fn a_capped_partner_list_is_the_prefix_of_the_full_ranking() {
-        let base = wave(32, 0);
-        let owned: Vec<(String, Vec<f32>)> = (0..65)
-            .map(|i| (format!("h{i:02}"), base.clone()))
-            .collect();
-        let stats = stats_with(owned.iter().map(|(u, v)| (u.as_str(), v.clone())).collect());
-        // The cap of 1000 is over every list, so this is the full-sort path.
-        let whole = DiscoveryConfig {
-            max_bucket: 80,
-            max_partners: 1_000,
-            ..DiscoveryConfig::default()
-        };
-        let full = discover(&stats, whole);
-        assert_eq!(full.report().truncated_buckets, 0, "{:?}", full.report());
-        assert!(
-            full.for_removed("h07").len() >= crate::select::PARTIAL_MIN_LEN,
-            "the partial path needs {} partners",
-            crate::select::PARTIAL_MIN_LEN
-        );
-        // The smallest other UUID is first for every neuron.
-        assert_eq!(full.for_removed("h00")[0].survivor_uuid, "h01");
-        assert_eq!(full.for_removed("h07")[0].survivor_uuid, "h00");
-        for k in [1usize, 3, 12] {
-            let capped = discover(
-                &stats,
-                DiscoveryConfig {
-                    max_partners: k,
-                    ..whole
-                },
-            );
-            for i in 0..65 {
-                let removed = format!("h{i:02}");
-                let want = full.for_removed(&removed);
-                let got = capped.for_removed(&removed);
-                assert_eq!(got.len(), k, "{removed} keeps {k} partners");
-                for (g, w) in got.iter().zip(want) {
-                    assert_eq!(g.removed_uuid, w.removed_uuid);
-                    assert_eq!(g.survivor_uuid, w.survivor_uuid, "{removed}, k {k}");
-                    assert_eq!(g.correlation.to_bits(), w.correlation.to_bits());
-                    assert_eq!(g.relation, w.relation, "{removed}, k {k}");
-                }
-            }
-        }
     }
 }
