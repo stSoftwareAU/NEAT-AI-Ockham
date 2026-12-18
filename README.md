@@ -2115,14 +2115,15 @@ and one compaction with no allocation, and a longer list takes one pass over
 the tail, linear in the visits plus the hints. To time it, run
 `cargo run --release --example sweep_prefer_bench`.
 
-Capped rankings — the merge partners kept per neuron (`--merge-max-partners`),
-the neighbourhood proposals and the individuals `--max-full` sends to full
-scoring — choose their kept prefix by partition and sort only that prefix, via
-`select::sort_capped_by` (#335). The result is the same as a full sort then a
-truncate, equal keys included. Short lists, caps that keep more than a quarter
-of the list, and NaN keys still take the full sort, and the confirmed-winner
-pool stays on the full sort because its cap keeps nearly all of it. To time
-it, run `cargo run --release --example capped_rank_bench`.
+Capped rankings — the neighbourhood proposals and the individuals `--max-full`
+sends to full scoring — choose their kept prefix by partition and sort only that
+prefix, via `select::sort_capped_by` (#335). The result is the same as a full
+sort then a truncate, equal keys included. Short lists, caps that keep more than
+a quarter of the list, and NaN keys still take the full sort. The merge partners
+(`--merge-max-partners`) and the confirmed-winner pool stay on the full sort:
+the bench found no benefit there, since no partner list in its default-config
+fixtures reached the 64-item threshold, and the pool's cap keeps nearly all of
+it. To time it, run `cargo run --release --example capped_rank_bench`.
 
 #### Historical results are evidence; the current scorer is truth
 

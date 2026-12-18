@@ -2214,8 +2214,9 @@ mod tests {
     }
 
     /// Sixty-five winners, the first 24 distinct and the rest tied. Under a cap the
-    /// individuals must be the uncapped run's prefix (Issue #335), and the
-    /// accepted winner must match whenever it lies within the cap.
+    /// individuals must be the uncapped run's prefix (Issue #335). Bundles and
+    /// groups are built over every winner, so they must match under any cap, and
+    /// the accepted winner must match too.
     #[test]
     fn a_capped_individual_list_is_the_prefix_of_the_full_ranking() {
         let (incumbent, stats, winners) = many_winners(65);
@@ -2236,11 +2237,17 @@ mod tests {
             mixed.len()
         );
         // A full score per stem, so the individuals differ and the winner rule
-        // has something to choose between.
+        // has something to choose between. `i000` is the top-ranked winner and
+        // scores highest, so it is the accepted winner under every cap (the
+        // smallest is 1); bundles score below it, with varied bits to compare.
         let mut stem_scores = BTreeMap::new();
         stem_scores.insert("baseline".to_string(), 0.50);
         for j in 0..120 {
             stem_scores.insert(format!("i{j:03}"), 0.50 + ((j * 7) % 13) as f64 / 100.0);
+        }
+        stem_scores.insert("i000".to_string(), 0.70);
+        for j in 0..200 {
+            stem_scores.insert(format!("b{j:03}"), 0.50 + ((j * 3) % 11) as f64 / 100.0);
         }
         let tmp = tempfile::tempdir().unwrap();
         let run = |max_individuals: Option<usize>, dir: &str| {
@@ -2264,6 +2271,9 @@ mod tests {
             .unwrap()
         };
         let full = run(None, "full");
+        assert!(!full.bundles.is_empty(), "no bundles to compare");
+        let uncapped_winner = full.winner.as_ref().expect("the top winner is accepted");
+        assert_eq!(uncapped_winner.candidate.stem, "i000");
         for k in [1usize, 3, 12] {
             let capped = run(Some(k), &format!("cap{k}"));
             assert_eq!(capped.individuals.len(), k, "k {k}");
@@ -2275,24 +2285,29 @@ mod tests {
                 assert_eq!(got.delta.to_bits(), want.delta.to_bits(), "k {k}");
             }
             assert_eq!(capped.full_ms, full.full_ms, "k {k}");
-            let winner_in_cap = match &full.winner {
-                Some(w) => {
-                    w.candidate.kind != "individual"
-                        || capped
-                            .individuals
-                            .iter()
-                            .any(|c| c.uuids == w.candidate.uuids)
+            // Bundles and groups are built over every winner, whatever the cap.
+            for (label, got, want) in [
+                ("bundles", &capped.bundles, &full.bundles),
+                ("groups", &capped.groups, &full.groups),
+            ] {
+                assert_eq!(got.len(), want.len(), "{label}, k {k}");
+                for (g, w) in got.iter().zip(want) {
+                    assert_eq!(g.stem, w.stem, "{label}, k {k}");
+                    assert_eq!(g.kind, w.kind, "{label}, k {k}");
+                    assert_eq!(g.uuids, w.uuids, "{label}, k {k}");
+                    assert_eq!(g.score.to_bits(), w.score.to_bits(), "{label}, k {k}");
+                    assert_eq!(g.delta.to_bits(), w.delta.to_bits(), "{label}, k {k}");
                 }
-                None => true,
-            };
-            if winner_in_cap {
-                let key = |o: &FullOutcome| {
-                    o.winner
-                        .as_ref()
-                        .map(|w| (w.candidate.uuids.clone(), w.checksum.clone()))
-                };
-                assert_eq!(key(&capped), key(&full), "k {k}");
             }
+            // The accepted winner is compared whole, and it lies inside the prefix.
+            assert!(
+                capped
+                    .individuals
+                    .iter()
+                    .any(|c| c.stem == uncapped_winner.candidate.stem),
+                "k {k}: the uncapped winner is outside the prefix"
+            );
+            assert_eq!(capped.winner, full.winner, "k {k}");
         }
     }
 

@@ -9,7 +9,8 @@
 //! keeps the old sort. Part 3 times the three enclosing workloads,
 //! `neighbourhood::propose_neighbourhoods`, `signature::discover` and
 //! `promote::evaluate_full`, as whole calls, and times the ranking step on its
-//! own so its share of each whole call is visible.
+//! own so its share of each whole call is visible. `signature::discover` keeps
+//! the full sort; its section records why.
 //!
 //! Run with `cargo run --release --example capped_rank_bench`. Timings are
 //! indicative only, taken on one host's wall clock with a counting allocator in
@@ -37,7 +38,7 @@ use neat_ai_ockham::fixtures::{creature, neuron, synapse, wide_creature};
 use neat_ai_ockham::neighbourhood::{NeighbourhoodConfig, propose_neighbourhoods};
 use neat_ai_ockham::promote::{FullConfig, evaluate_full};
 use neat_ai_ockham::scorer::{DirectoryScorer, ScoreResult, ScorerError, ScorerMode};
-use neat_ai_ockham::select::{PARTIAL_MIN_LEN, sort_capped_by};
+use neat_ai_ockham::select::{PARTIAL_MIN_LEN, sort_capped_by, sort_prefix_by_partition};
 use neat_ai_ockham::signature::{DiscoveryConfig, discover};
 use neat_ai_ockham::stats::{ActivationStats, NeuronProbes, NeuronStats};
 use neat_ai_ockham::sweep::{CandidateKind, SampledWinner, SweepCandidate};
@@ -297,18 +298,12 @@ fn new_rank<T>(lists: &mut [Vec<T>], cap: Option<usize>, site: &Site<T>) {
     }
 }
 
-/// The partial path of `select::sort_capped_by` with its length and cap guard
-/// removed, so it runs on a list the shipped call would sort in full. Same
-/// algorithm and ordinal tie-break as `select.rs`. Not shipped.
+/// The shipped partial path, `select::sort_prefix_by_partition`, run on every list
+/// with the length and cap guard of `sort_capped_by` left out. Not shipped.
 fn forced_partial<T>(lists: &mut [Vec<T>], cap: Option<usize>, site: &Site<T>) {
     let keep = cap.expect("the forced partial path needs a cap");
     for items in lists.iter_mut() {
-        let ord = |a: &(usize, T), b: &(usize, T)| (site.cmp)(&a.1, &b.1).then(a.0.cmp(&b.0));
-        let mut indexed: Vec<(usize, T)> = items.drain(..).enumerate().collect();
-        indexed.select_nth_unstable_by(keep - 1, &ord);
-        indexed.truncate(keep);
-        indexed.sort_unstable_by(&ord);
-        items.extend(indexed.into_iter().map(|(_, t)| t));
+        sort_prefix_by_partition(items, keep, site.cmp);
     }
 }
 
@@ -430,26 +425,35 @@ fn print_measured(label: &str, new_name: &str, m: &Measured) {
     );
 }
 
-fn print_whole(label: &str, reps: usize, s: &Summary) {
+/// Prints a whole call's timing and the allocations of one call, on one line.
+fn print_whole(label: &str, reps: usize, s: &Summary, fp: &Footprint) {
     println!(
-        "{label} reps {reps:>3} | median {:>12.2} min {:>12.2} max {:>12.2} sd {:>10.2} (us)",
-        s.median, s.min, s.max, s.stddev
+        "{label} reps {reps:>3} | median {:>12.2} min {:>12.2} max {:>12.2} sd {:>10.2} (us) | one call: {} allocs, {} B allocated, {} B peak over baseline",
+        s.median, s.min, s.max, s.stddev, fp.allocs, fp.bytes, fp.peak_over
     );
 }
 
-/// Times a whole call. One untimed-sized probe call sets the sample count.
-fn time_whole(run: impl Fn() -> usize) -> (usize, Summary) {
+/// Times a whole call and counts one call's allocations. A single timed probe
+/// call sets the sample count.
+fn time_whole(run: impl Fn() -> usize) -> (usize, Summary, Footprint) {
     let est = timed(&run);
     let reps = reps_for(est, WHOLE_TARGET_US, WHOLE_MIN, WHOLE_MAX);
+    let fp = footprint(&run);
     let samples = (0..reps).map(|_| timed(&run)).collect();
-    (reps, summarise(samples))
+    (reps, summarise(samples), fp)
 }
 
-/// The ranking step's share of a whole call, and the saving the shipped ranking
-/// makes. The implied whole call is the capped call with the reference ranking put back.
+/// The implied whole call: the measured call with the shipped ranking's median
+/// swapped for the reference's.
+fn implied_whole(whole: &Summary, m: &Measured) -> f64 {
+    whole.median - m.new.median + m.reference.median
+}
+
+/// The ranking step's share of a whole call. The reference share is of the implied
+/// call, the new share of the measured one.
 fn print_share(whole: &Summary, m: &Measured) {
     let (r, n) = (m.reference.median, m.new.median);
-    let implied = whole.median - n + r;
+    let implied = implied_whole(whole, m);
     println!(
         "    ranking share of the whole call: reference {:.3}% of an implied {:.2} us, new {:.3}% of the measured {:.2} us",
         100.0 * r / implied,
@@ -457,6 +461,12 @@ fn print_share(whole: &Summary, m: &Measured) {
         100.0 * n / whole.median,
         whole.median
     );
+}
+
+/// The saving the shipped ranking makes over the reference, on the implied call.
+fn print_saving(whole: &Summary, m: &Measured) {
+    let (r, n) = (m.reference.median, m.new.median);
+    let implied = implied_whole(whole, m);
     println!(
         "    implied end-to-end saving: {:.2} us, {:.3}% of the whole call (reference-based)",
         r - n,
@@ -595,19 +605,21 @@ fn section_three_neighbourhood(rng: &mut XorShift) {
             "chains {chains}: {} proposals in full, {kept} kept with max_proposals {cap}",
             all.len()
         );
-        let (reps_c, whole_c) =
+        let (reps_c, whole_c, fp_c) =
             time_whole(|| propose_neighbourhoods(&net, &stats, cfg_with(cap)).len());
         print_whole(
             &format!("  whole call, max_proposals {cap}"),
             reps_c,
             &whole_c,
+            &fp_c,
         );
-        let (reps_u, whole_u) =
+        let (reps_u, whole_u, fp_u) =
             time_whole(|| propose_neighbourhoods(&net, &stats, cfg_with(usize::MAX)).len());
         print_whole(
             "  whole call, max_proposals MAX (full sort)",
             reps_u,
             &whole_u,
+            &fp_u,
         );
 
         let mut list: Vec<Proposal> = all
@@ -633,6 +645,7 @@ fn section_three_neighbourhood(rng: &mut XorShift) {
         );
         print_measured(&label, "new", &m);
         print_share(&whole_c, &m);
+        print_saving(&whole_c, &m);
     }
     println!();
 }
@@ -655,7 +668,9 @@ fn probe_fixture(neurons: usize) -> ActivationStats {
 }
 
 fn section_three_signature(rng: &mut XorShift) {
-    println!("== 3b. signature::discover (whole call, then the ranking step) ==");
+    println!(
+        "== 3b. signature::discover (stays on the full sort; shows why: partner lists stay under the {PARTIAL_MIN_LEN}-item guard) =="
+    );
     let default_cfg = DiscoveryConfig::default();
     let cap = default_cfg.max_partners;
     for neurons in [200, 1_000] {
@@ -697,13 +712,15 @@ fn section_three_signature(rng: &mut XorShift) {
             "neurons {neurons}: {} removed neurons with partners, {total} partners in full, longest list {longest}, lists of {PARTIAL_MIN_LEN} or more {at_guard}",
             lists.len()
         );
-        let (reps_w, whole) = time_whole(|| discover(&stats, default_cfg).proposals().len());
+        let (reps_w, whole, fp_w) = time_whole(|| discover(&stats, default_cfg).proposals().len());
         print_whole(
-            &format!("  whole call, default config (max_partners {cap})"),
+            &format!("  whole call, default config (max_partners {cap}, full sort)"),
             reps_w,
             &whole,
+            &fp_w,
         );
-        let label = format!("  ranking step, all lists (cap {cap})");
+        // The shipped call is the full sort here, so this row is not a saving from the change.
+        let label = format!("  ranking step, all lists on the full sort (cap {cap})");
         let m = measure(&label, &lists, Some(cap), &partner_site(), new_rank);
         print_measured(&label, "new", &m);
         print_share(&whole, &m);
@@ -815,13 +832,14 @@ fn section_three_promote(rng: &mut XorShift) {
         "{} sampled winners; cohort entries: max_individuals MAX {entries_uncapped}, max_individuals {cap} {entries_capped}",
         sampled.len()
     );
-    let (reps_u, whole_u) = time_whole(|| run(None, "uncapped"));
-    print_whole("  whole call, max_individuals MAX", reps_u, &whole_u);
-    let (reps_c, whole_c) = time_whole(|| run(Some(cap), "capped"));
+    let (reps_u, whole_u, fp_u) = time_whole(|| run(None, "uncapped"));
+    print_whole("  whole call, max_individuals MAX", reps_u, &whole_u, &fp_u);
+    let (reps_c, whole_c, fp_c) = time_whole(|| run(Some(cap), "capped"));
     print_whole(
         &format!("  whole call, max_individuals {cap}"),
         reps_c,
         &whole_c,
+        &fp_c,
     );
 
     let mut list: Vec<Winner> = sampled
@@ -847,6 +865,7 @@ fn section_three_promote(rng: &mut XorShift) {
     );
     print_measured(&label, "new", &m);
     print_share(&whole_c, &m);
+    print_saving(&whole_c, &m);
     let _ = std::fs::remove_dir_all(&root);
     println!();
 }
