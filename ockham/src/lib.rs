@@ -83,6 +83,7 @@ pub mod run;
 pub mod scan;
 pub mod scorer;
 pub mod screening;
+pub mod select;
 pub mod sensitivity;
 pub mod signature;
 pub mod stats;

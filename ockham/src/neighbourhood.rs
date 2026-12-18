@@ -39,6 +39,7 @@ use std::collections::{BTreeSet, HashMap, HashSet};
 use neat_core::CreatureExport;
 
 use crate::cascade::{CascadeEstimate, CascadeIndex};
+use crate::select::sort_capped_by;
 use crate::sensitivity::SensitivityIndex;
 use crate::stats::ActivationStats;
 use crate::sweep::{CandidateKind, SweepCandidate};
@@ -219,13 +220,17 @@ pub fn propose_neighbourhoods(
     drop_subsumed(&mut out);
     // Total order: the ranking key, then the members themselves, so two groups
     // that estimate identically still come back in the same order everywhere.
-    out.sort_by(|a, b| {
-        a.rank
-            .partial_cmp(&b.rank)
-            .unwrap_or(std::cmp::Ordering::Equal)
-            .then_with(|| a.members.cmp(&b.members))
-    });
-    out.truncate(cfg.max_proposals);
+    sort_capped_by(
+        &mut out,
+        Some(cfg.max_proposals),
+        |a, b| {
+            a.rank
+                .partial_cmp(&b.rank)
+                .unwrap_or(std::cmp::Ordering::Equal)
+                .then_with(|| a.members.cmp(&b.members))
+        },
+        |n| !n.rank.is_nan(),
+    );
     out
 }
 
@@ -1168,5 +1173,62 @@ mod tests {
             "{:?}",
             names(&groups)
         );
+    }
+
+    /// The partial path (Issue #335) must keep what the full sort kept. Sixty-five
+    /// disjoint three-neuron chains give one proposal each, enough to take it,
+    /// and each capped run must be a prefix of the uncapped one, field by field.
+    #[test]
+    fn a_capped_proposal_list_is_the_prefix_of_the_full_ranking() {
+        let mut neurons = Vec::new();
+        let mut synapses = Vec::new();
+        for c in 0..65 {
+            let (a, b, t) = (format!("a{c:02}"), format!("b{c:02}"), format!("t{c:02}"));
+            for u in [&a, &b, &t] {
+                neurons.push(neuron("hidden", u, 0.0, Some("TANH")));
+            }
+            synapses.push(synapse("input-0", &a, 1.0));
+            synapses.push(synapse(&a, &b, 1.0));
+            synapses.push(synapse(&b, &t, 1.0));
+            synapses.push(synapse(&t, "output-0", 0.01));
+        }
+        neurons.push(neuron("output", "output-0", 0.0, Some("IDENTITY")));
+        let net = creature(1, 1, neurons, synapses);
+        // Four effect levels, so equal ranks and distinct ones both occur.
+        let stats = stats_with(&net, |uuid| {
+            0.05 * ((uuid[1..].parse::<usize>().unwrap() % 4) + 1) as f64
+        });
+        let all = propose_neighbourhoods(
+            &net,
+            &stats,
+            NeighbourhoodConfig {
+                max_proposals: usize::MAX,
+                ..NeighbourhoodConfig::default()
+            },
+        );
+        assert!(
+            all.len() >= crate::select::PARTIAL_MIN_LEN,
+            "the partial path needs {} proposals, got {}",
+            crate::select::PARTIAL_MIN_LEN,
+            all.len()
+        );
+        for k in [1usize, 8, 12] {
+            let capped = propose_neighbourhoods(
+                &net,
+                &stats,
+                NeighbourhoodConfig {
+                    max_proposals: k,
+                    ..NeighbourhoodConfig::default()
+                },
+            );
+            assert_eq!(capped.len(), k, "k {k}");
+            for (got, want) in capped.iter().zip(&all) {
+                assert_eq!(got.kind, want.kind, "k {k}");
+                assert_eq!(got.members, want.members, "k {k}");
+                assert_eq!(got.effect.to_bits(), want.effect.to_bits(), "k {k}");
+                assert_eq!(got.rank.to_bits(), want.rank.to_bits(), "k {k}");
+                assert_eq!(got.estimate, want.estimate, "k {k}");
+            }
+        }
     }
 }

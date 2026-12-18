@@ -22,6 +22,7 @@ use crate::clock::Clock;
 use crate::incumbent::{sha256_hex, validate_creature};
 use crate::ordering::RankedEdges;
 use crate::scorer::{DirectoryScorer, ScoreResult, ScorerMode};
+use crate::select::sort_capped_by;
 use crate::signature::MergeIndex;
 use crate::stats::ActivationStats;
 use crate::sweep::{
@@ -472,15 +473,17 @@ pub fn evaluate_full(
     // Rank here rather than trusting the caller: the cap must keep the best
     // sample deltas, and equal deltas must break the same way on every host.
     let mut ranked: Vec<&SampledWinner> = sampled.iter().collect();
-    ranked.sort_by(|a, b| {
-        b.delta
-            .partial_cmp(&a.delta)
-            .unwrap_or(std::cmp::Ordering::Equal)
-            .then_with(|| a.candidate.uuid.cmp(&b.candidate.uuid))
-    });
-    if let Some(cap) = cfg.max_individuals {
-        ranked.truncate(cap);
-    }
+    sort_capped_by(
+        &mut ranked,
+        cfg.max_individuals,
+        |a, b| {
+            b.delta
+                .partial_cmp(&a.delta)
+                .unwrap_or(std::cmp::Ordering::Equal)
+                .then_with(|| a.candidate.uuid.cmp(&b.candidate.uuid))
+        },
+        |w| !w.delta.is_nan(),
+    );
 
     // Bundle membership is the union of this batch's winners and the confirmed
     // winners carried forward; a fresh sample delta wins a uuid collision.
@@ -2208,5 +2211,142 @@ mod tests {
         let win = out.winner.expect("its own delta accepts it");
         assert_eq!(win.candidate.uuids, vec![bare]);
         assert_eq!(win.candidate.kind, "synapse");
+    }
+
+    /// Sixty-five winners, the first 24 distinct and the rest tied. Under a cap the
+    /// individuals must be the uncapped run's prefix (Issue #335). Bundles and
+    /// groups are built over every winner, so they must match under any cap, and
+    /// the accepted winner must match too.
+    #[test]
+    fn a_capped_individual_list_is_the_prefix_of_the_full_ranking() {
+        let (incumbent, stats, winners) = many_winners(65);
+        let mixed: Vec<SampledWinner> = winners
+            .into_iter()
+            .enumerate()
+            .map(|(i, w)| {
+                if i < 24 {
+                    w
+                } else {
+                    SampledWinner { delta: 0.1, ..w }
+                }
+            })
+            .collect();
+        assert!(
+            mixed.len() >= crate::select::PARTIAL_MIN_LEN,
+            "{}",
+            mixed.len()
+        );
+        // A full score per stem, so the individuals differ and the winner rule
+        // has something to choose between. `i000` is the top-ranked winner and
+        // scores highest, so it is the accepted winner under every cap (the
+        // smallest is 1); bundles score below it, with varied bits to compare.
+        let mut stem_scores = BTreeMap::new();
+        stem_scores.insert("baseline".to_string(), 0.50);
+        for j in 0..120 {
+            stem_scores.insert(format!("i{j:03}"), 0.50 + ((j * 7) % 13) as f64 / 100.0);
+        }
+        stem_scores.insert("i000".to_string(), 0.70);
+        for j in 0..200 {
+            stem_scores.insert(format!("b{j:03}"), 0.50 + ((j * 3) % 11) as f64 / 100.0);
+        }
+        let tmp = tempfile::tempdir().unwrap();
+        let run = |max_individuals: Option<usize>, dir: &str| {
+            let scorer = ScriptedScorer {
+                stem_scores: stem_scores.clone(),
+                ..ScriptedScorer::ok(0.50, 0.50)
+            };
+            let clock = crate::clock::ManualClock::new();
+            evaluate_full(
+                &clock,
+                &scorer,
+                tmp.path(),
+                &incumbent,
+                &stats,
+                &mixed,
+                FullConfig {
+                    max_individuals,
+                    ..FullConfig::new(1e-6, &tmp.path().join(dir), None)
+                },
+            )
+            .unwrap()
+        };
+        let full = run(None, "full");
+        assert!(!full.bundles.is_empty(), "no bundles to compare");
+        let uncapped_winner = full.winner.as_ref().expect("the top winner is accepted");
+        assert_eq!(uncapped_winner.candidate.stem, "i000");
+        for k in [1usize, 3, 12] {
+            let capped = run(Some(k), &format!("cap{k}"));
+            assert_eq!(capped.individuals.len(), k, "k {k}");
+            for (got, want) in capped.individuals.iter().zip(&full.individuals) {
+                assert_eq!(got.stem, want.stem, "k {k}");
+                assert_eq!(got.kind, want.kind, "k {k}");
+                assert_eq!(got.uuids, want.uuids, "k {k}");
+                assert_eq!(got.score.to_bits(), want.score.to_bits(), "k {k}");
+                assert_eq!(got.delta.to_bits(), want.delta.to_bits(), "k {k}");
+            }
+            assert_eq!(capped.full_ms, full.full_ms, "k {k}");
+            // Bundles and groups are built over every winner, whatever the cap.
+            for (label, got, want) in [
+                ("bundles", &capped.bundles, &full.bundles),
+                ("groups", &capped.groups, &full.groups),
+            ] {
+                assert_eq!(got.len(), want.len(), "{label}, k {k}");
+                for (g, w) in got.iter().zip(want) {
+                    assert_eq!(g.stem, w.stem, "{label}, k {k}");
+                    assert_eq!(g.kind, w.kind, "{label}, k {k}");
+                    assert_eq!(g.uuids, w.uuids, "{label}, k {k}");
+                    assert_eq!(g.score.to_bits(), w.score.to_bits(), "{label}, k {k}");
+                    assert_eq!(g.delta.to_bits(), w.delta.to_bits(), "{label}, k {k}");
+                }
+            }
+            // The accepted winner is compared whole, and it lies inside the prefix.
+            assert!(
+                capped
+                    .individuals
+                    .iter()
+                    .any(|c| c.stem == uncapped_winner.candidate.stem),
+                "k {k}: the uncapped winner is outside the prefix"
+            );
+            assert_eq!(capped.winner, full.winner, "k {k}");
+        }
+    }
+
+    /// Equal sample deltas under a cap keep the smallest UUIDs, in UUID order
+    /// (Issue #335). The expectation is sorted separately from the run.
+    #[test]
+    fn equal_deltas_under_a_cap_keep_the_smallest_uuids_in_order() {
+        let (incumbent, stats, winners) = many_winners(65);
+        let flat: Vec<SampledWinner> = winners
+            .into_iter()
+            .map(|w| SampledWinner { delta: 0.1, ..w })
+            .collect();
+        assert!(
+            flat.len() >= crate::select::PARTIAL_MIN_LEN,
+            "the partial path needs {} winners, got {}",
+            crate::select::PARTIAL_MIN_LEN,
+            flat.len()
+        );
+        let mut expected: Vec<String> = flat.iter().map(|w| w.candidate.uuid.clone()).collect();
+        expected.sort();
+        let tmp = tempfile::tempdir().unwrap();
+        let out = evaluate_full(
+            &SystemClock,
+            &ScriptedScorer::ok(0.50, 0.50),
+            tmp.path(),
+            &incumbent,
+            &stats,
+            &flat,
+            FullConfig {
+                max_individuals: Some(3),
+                ..FullConfig::new(1e-6, &tmp.path().join("cap"), None)
+            },
+        )
+        .unwrap();
+        let kept: Vec<String> = out
+            .individuals
+            .iter()
+            .filter_map(|c| c.uuids.first().cloned())
+            .collect();
+        assert_eq!(kept, expected[..3].to_vec());
     }
 }
