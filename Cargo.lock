@@ -295,9 +295,9 @@ checksum = "3bd1574e617a9a6c1f8f8181bd7e841e1f20e4277607ef28945765188d6284d4"
 
 [[package]]
 name = "libc"
-version = "0.2.191"
+version = "0.2.192"
 source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "65cd87c9a6d60536580b316ad985726104730a5151c99845f2490428ef91240a"
+checksum = "8cccbe505377e09edd634cc071be482879f2a2c6e8503a71693da34dba924308"
 
 [[package]]
 name = "linux-raw-sys"
@@ -313,13 +313,13 @@ checksum = "4566d79b1fa17cb1520b5ec00f8d8865b2121b8e2e27a6ebbac504f45d86eb36"
 
 [[package]]
 name = "neat-compact-f32"
-version = "0.47.10"
-source = "git+https://github.com/stSoftwareAU/NEAT-AI-core?tag=v0.47.10#a35c0ecc54d460d8fd3bf42c967a9ea7c11892aa"
+version = "0.47.11"
+source = "git+https://github.com/stSoftwareAU/NEAT-AI-core?tag=v0.47.11#0b703f0771fadd257996c9d86fcdcea604e2c7f7"
 
 [[package]]
 name = "neat-core"
-version = "0.47.10"
-source = "git+https://github.com/stSoftwareAU/NEAT-AI-core?tag=v0.47.10#a35c0ecc54d460d8fd3bf42c967a9ea7c11892aa"
+version = "0.47.11"
+source = "git+https://github.com/stSoftwareAU/NEAT-AI-core?tag=v0.47.11#0b703f0771fadd257996c9d86fcdcea604e2c7f7"
 dependencies = [
  "neat-compact-f32",
  "serde",
@@ -330,7 +330,7 @@ dependencies = [
 
 [[package]]
 name = "neat_ai_ockham"
-version = "0.1.138"
+version = "0.1.139"
 dependencies = [
  "clap",
  "neat-core",
