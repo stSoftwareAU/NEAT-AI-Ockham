@@ -19,10 +19,11 @@ name: Markdown Lint
 # Action pinning policy (Issues #24 and #100): every `uses:` reference is
 # pinned to a 40-character commit SHA with a trailing `# <version>` comment so
 # a re-tagged or compromised upstream cannot silently re-execute under this
-# workflow's privileges. The one exception is core's family action, followed
-# at `@Develop` so a bump (markdownlint-cli2, a pinned action, the Node pin) is
-# one change in core; core's Develop is protected by review like any release
-# branch, and the action's own `uses:` are SHA-pinned there.
+# workflow's privileges. Core's family action is pinned the same way, to a
+# core commit SHA (the organisation requires SHA-pinned actions, and core has
+# no release tags, so its comment names the Develop commit date); moving the
+# family lint forward means moving that SHA. The action's own `uses:` are
+# SHA-pinned in core.
 
 on:
   # Issue #371: this is a lint/checker workflow, so it gates the pull request
@@ -54,6 +55,7 @@ jobs:
     runs-on: ubuntu-latest
     timeout-minutes: 10
     steps:
-      # NEAT-AI-core#1079: one Markdown lint for the whole family. `@Develop`
-      # so a bump is one change in core (Develop is review-protected).
-      - uses: stSoftwareAU/NEAT-AI-core/.github/actions/markdown-lint@Develop
+      # NEAT-AI-core#1079: the family's one Markdown lint lives in core. It is
+      # pinned to a core commit because the organisation requires SHA-pinned
+      # actions; moving the lint forward means moving this SHA.
+      - uses: stSoftwareAU/NEAT-AI-core/.github/actions/markdown-lint@ed07dd6049a9a8a080e7cbf712a879c1082f6478  # NEAT-AI-core Develop 2026-12-23
