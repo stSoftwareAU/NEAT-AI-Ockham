@@ -20,10 +20,9 @@ name: Markdown Lint
 # pinned to a 40-character commit SHA with a trailing `# <version>` comment so
 # a re-tagged or compromised upstream cannot silently re-execute under this
 # workflow's privileges. Core's family action is pinned the same way, to a
-# core commit SHA (the organisation requires SHA-pinned actions, and core has
-# no release tags, so its comment names the Develop commit date); moving the
-# family lint forward means moving that SHA. The action's own `uses:` are
-# SHA-pinned in core.
+# core commit SHA (the organisation requires SHA-pinned actions), with the core
+# release that SHA is in its comment, so Dependabot moves both to each new core
+# release (NEAT-AI-core#1081). The action's own `uses:` are SHA-pinned in core.
 
 on:
   # Issue #371: this is a lint/checker workflow, so it gates the pull request
@@ -57,5 +56,6 @@ jobs:
     steps:
       # NEAT-AI-core#1079: the family's one Markdown lint lives in core. It is
       # pinned to a core commit because the organisation requires SHA-pinned
-      # actions; moving the lint forward means moving this SHA.
-      - uses: stSoftwareAU/NEAT-AI-core/.github/actions/markdown-lint@ed07dd6049a9a8a080e7cbf712a879c1082f6478  # NEAT-AI-core Develop 2026-12-23
+      # actions. The trailing comment names the core release that SHA is, so
+      # Dependabot moves both to each new core release (NEAT-AI-core#1081).
+      - uses: stSoftwareAU/NEAT-AI-core/.github/actions/markdown-lint@ed07dd6049a9a8a080e7cbf712a879c1082f6478  # v0.47.15
