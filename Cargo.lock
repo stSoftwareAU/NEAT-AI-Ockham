@@ -330,7 +330,7 @@ dependencies = [
 
 [[package]]
 name = "neat_ai_ockham"
-version = "0.1.144"
+version = "0.1.145"
 dependencies = [
  "clap",
  "neat-core",
