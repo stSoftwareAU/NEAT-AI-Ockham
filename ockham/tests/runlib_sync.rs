@@ -3,8 +3,7 @@
 //!
 //! `scripts/runlib.sh` (NEAT-AI-core#680) and `scripts/family-pins.sh`
 //! (NEAT-AI-core#681) are owned by NEAT-AI-core and copied here byte-for-byte.
-//! The `version-increment` job — the one job that already commits and pushes
-//! to the PR branch — refreshes both copies, then runs `family-pins.sh` to move
+//! The `version-increment` job refreshes both copies, then runs `family-pins.sh` to move
 //! the neat-core git-tag pin to core's newest release, so the refresh and the
 //! moved pin ride the same single commit as the bump and never race it
 //! (Issues #209 and #210).
@@ -12,8 +11,8 @@
 //! Three things must hold, and none is visible to a reviewer scanning YAML:
 //! the refresh happens *before* the pin moves (a stale `family-pins.sh` must
 //! not be the one that moves it) and both happen *before* the bump rewrites
-//! the manifest, and every refreshed file is in the `git add` list that commit
-//! is built from. Drop any of them and the fleet silently keeps a stale copy or
+//! the manifest, and every refreshed file is in the patch that commit is
+//! built from. Drop any of them and the fleet silently keeps a stale copy or
 //! a stale pin. All are questions about where a step sits in the job, which is
 //! why they are asserted here.
 //!
@@ -40,15 +39,18 @@ fn ci_workflow() -> String {
     std::fs::read_to_string(&path).unwrap_or_else(|e| panic!("read {}: {e}", path.display()))
 }
 
-/// The body of the `version-increment` job: its lines, up to the next
-/// two-space job key.
+/// The body of the `version-increment` job, which runs the scripts.
 fn version_increment_job(workflow: &str) -> String {
-    let mut lines = workflow
-        .lines()
-        .skip_while(|l| *l != "  version-increment:");
+    job_named(workflow, "version-increment")
+}
+
+/// The body of a job: its lines, up to the next two-space job key.
+fn job_named(workflow: &str, name: &str) -> String {
+    let key = format!("  {name}:");
+    let mut lines = workflow.lines().skip_while(|l| *l != key);
     let header = lines
         .next()
-        .expect("ci.yml declares a version-increment job");
+        .unwrap_or_else(|| panic!("ci.yml declares a {name} job"));
     let is_job_key = |line: &str| {
         line.starts_with("  ")
             && !line.starts_with("   ")
@@ -57,6 +59,23 @@ fn version_increment_job(workflow: &str) -> String {
     };
     let body: Vec<&str> = lines.take_while(|line| !is_job_key(line)).collect();
     format!("{header}\n{}", body.join("\n"))
+}
+
+/// The files the change handed to `version-commit` may touch: the `git diff`
+/// that makes the patch and the `git apply` that commits it must both name
+/// each one, or a refreshed copy is left behind.
+fn assert_committed(workflow: &str, file: &str) {
+    let job = version_increment_job(workflow);
+    let diff = job
+        .lines()
+        .find(|line| line.trim_start().starts_with("git diff --binary "))
+        .unwrap_or_else(|| panic!("the version-increment job must make a patch; job:\n{job}"));
+    assert!(diff.contains(file), "the patch must cover {file}: {diff}");
+    let commit = job_named(workflow, "version-commit");
+    assert!(
+        commit.contains(&format!("--include={file} ")),
+        "version-commit must apply the patch to {file}; job:\n{commit}"
+    );
 }
 
 /// The step that refreshes `file` from core: the one step naming both the file
@@ -131,23 +150,14 @@ fn version_increment_refreshes_family_pins_then_moves_the_pin_then_bumps() {
 }
 
 #[test]
-fn the_refreshed_scripts_ride_the_commit_the_job_pushes() {
+fn the_refreshed_scripts_ride_the_commit_that_is_pushed() {
     let workflow = ci_workflow();
-    let job = version_increment_job(&workflow);
-
-    let add = job
-        .lines()
-        .find(|line| line.trim_start().starts_with("git add "))
-        .unwrap_or_else(|| panic!("the version-increment job must stage its changes; job:\n{job}"));
-    for file in [RUNLIB_PATH, FAMILY_PINS_PATH] {
-        assert!(
-            add.contains(file),
-            "the `git add` list must include {file} so a refreshed copy is committed with \
-             the bump, not left behind: {add}"
-        );
+    for file in [
+        RUNLIB_PATH,
+        FAMILY_PINS_PATH,
+        "ockham/Cargo.toml",
+        "Cargo.lock",
+    ] {
+        assert_committed(&workflow, file);
     }
-    assert!(
-        add.contains("ockham/Cargo.toml") && add.contains("Cargo.lock"),
-        "widening the `git add` must not drop the manifest or the lock file: {add}"
-    );
 }
