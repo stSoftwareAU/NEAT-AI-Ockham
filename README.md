@@ -3136,8 +3136,13 @@ new workflow run, so the `shell-checks` job of the *same* run only ever sees the
 pre-refresh checkout. Gating the new bytes where they are fetched is what keeps
 "the CI lints the copied script" true rather than aspirational.
 
+That step runs core's file before anyone here has reviewed it, so
+`version-increment` can only read the repository. It hands its change over as a
+patch, and the separate `version-commit` job, which holds the push token and
+runs none of the scripts, commits it.
+
 Two carve-outs, both inherited from the job itself: `version-increment` is
-skipped on **fork** PRs (it cannot push to a fork's branch), so a fork's copy is
+skipped on **fork** PRs (nothing here can push to a fork's branch), so a fork's copy is
 refreshed when a maintainer's follow-up branch runs the job; and a PR opened
 while core's `Develop` is mid-change refreshes to whatever core has at that
 moment, by design — `Develop` is the copy contract's source of truth.
@@ -3155,7 +3160,7 @@ flowchart LR
     F --> M["Run family-pins.sh:<br/>move the neat-core pin<br/>to core's latest release"]
     M -->|pin cannot be resolved| D
     M --> G["Bump ockham/Cargo.toml"]
-    G --> H["One commit, one push:<br/>bump + moved pin + refreshed scripts"]
+    G --> H["version-commit job:<br/>one commit, one push:<br/>bump + moved pin + refreshed scripts"]
 ```
 
 ### Canonical family-pins.sh
@@ -3175,8 +3180,9 @@ neat-core = { git = "https://github.com/stSoftwareAU/NEAT-AI-core", tag = "v<sem
 
 and the `version-increment` job runs `scripts/family-pins.sh` before
 `scripts/auto-version.sh`, so a pin behind core's latest release is rewritten,
-`Cargo.lock` follows through `cargo update`, and the moved tag lands in the
-job's one commit together with whatever bump that commit carries. (On a branch
+`Cargo.lock` follows through `cargo update` (with any new crates.io version held
+at the newest one at least 24 hours old), and the moved tag lands in the one
+commit together with whatever bump that commit carries. (On a branch
 CI has already bumped once, `auto-version.sh` leaves the version alone — it is
 still ahead of the base branch, which is all the unattended machines need.) The
 pin therefore moves **only** through this repository's own PR.
