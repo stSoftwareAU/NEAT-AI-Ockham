@@ -3,13 +3,13 @@
 //! `scripts/family-pins.sh` is owned by NEAT-AI-core (NEAT-AI-core#681) and
 //! copied here byte-for-byte, exactly as `scripts/runlib.sh` is. It is what
 //! moves the `neat-core` release-tag pin in `ockham/Cargo.toml`, and the
-//! `version-increment` job — the one job that already commits and pushes to
-//! the PR branch — both refreshes it and runs it (Issue #210).
+//! `version-increment` job both refreshes it and runs it (Issue #210). That job
+//! can only read the repository; `version-commit` commits the patch it makes.
 //!
 //! Three things must hold, and none is visible to a reviewer scanning YAML:
 //! the copy is refreshed *before* it is run, the run happens *before* the bump
-//! rewrites the manifest, and the moved pin is in the `git add` list that
-//! commit is built from. Drop any of them and a moved pin either never lands,
+//! rewrites the manifest, and the moved pin is in the patch that commit is
+//! built from. Drop any of them and a moved pin either never lands,
 //! or lands in a commit of its own that the bump cannot reach.
 //!
 //! What the steps *do* — refuse an unfetchable file, refuse a body that is not
@@ -31,15 +31,18 @@ fn ci_workflow() -> String {
     std::fs::read_to_string(&path).unwrap_or_else(|e| panic!("read {}: {e}", path.display()))
 }
 
-/// The body of the `version-increment` job: its lines, up to the next
-/// two-space job key.
+/// The body of the `version-increment` job, which runs the scripts.
 fn version_increment_job(workflow: &str) -> String {
-    let mut lines = workflow
-        .lines()
-        .skip_while(|l| *l != "  version-increment:");
+    job_named(workflow, "version-increment")
+}
+
+/// The body of a job: its lines, up to the next two-space job key.
+fn job_named(workflow: &str, name: &str) -> String {
+    let key = format!("  {name}:");
+    let mut lines = workflow.lines().skip_while(|l| *l != key);
     let header = lines
         .next()
-        .expect("ci.yml declares a version-increment job");
+        .unwrap_or_else(|| panic!("ci.yml declares a {name} job"));
     let is_job_key = |line: &str| {
         line.starts_with("  ")
             && !line.starts_with("   ")
@@ -48,6 +51,23 @@ fn version_increment_job(workflow: &str) -> String {
     };
     let body: Vec<&str> = lines.take_while(|line| !is_job_key(line)).collect();
     format!("{header}\n{}", body.join("\n"))
+}
+
+/// The files the change handed to `version-commit` may touch: the `git diff`
+/// that makes the patch and the `git apply` that commits it must both name
+/// each one, or a moved pin is left behind.
+fn assert_committed(workflow: &str, file: &str) {
+    let job = version_increment_job(workflow);
+    let diff = job
+        .lines()
+        .find(|line| line.trim_start().starts_with("git diff --binary "))
+        .unwrap_or_else(|| panic!("the version-increment job must make a patch; job:\n{job}"));
+    assert!(diff.contains(file), "the patch must cover {file}: {diff}");
+    let commit = job_named(workflow, "version-commit");
+    assert!(
+        commit.contains(&format!("--include={file} ")),
+        "version-commit must apply the patch to {file}; job:\n{commit}"
+    );
 }
 
 /// Offset of the step that refreshes `scripts/family-pins.sh` from core: the
@@ -109,8 +129,8 @@ fn a_moved_pin_is_compiled_before_it_is_committed() {
     let job = version_increment_job(&workflow);
     let move_at = move_offset(&job);
     let commit_at = job
-        .find("git commit")
-        .expect("the version-increment job must commit its changes");
+        .find("git diff --binary")
+        .expect("the version-increment job must hand its changes over");
     let build = job[move_at..commit_at]
         .find("cargo test --workspace")
         .or_else(|| job[move_at..commit_at].find("cargo build --workspace"))
@@ -128,22 +148,31 @@ fn a_moved_pin_is_compiled_before_it_is_committed() {
 }
 
 #[test]
-fn the_moved_pin_and_the_refreshed_script_ride_the_commit_the_job_pushes() {
+fn the_moved_pin_and_the_refreshed_script_ride_the_commit_that_is_pushed() {
     let workflow = ci_workflow();
-    let job = version_increment_job(&workflow);
+    for file in [FAMILY_PINS_PATH, "ockham/Cargo.toml", "Cargo.lock"] {
+        assert_committed(&workflow, file);
+    }
+}
 
-    let add = job
-        .lines()
-        .find(|line| line.trim_start().starts_with("git add "))
-        .unwrap_or_else(|| panic!("the version-increment job must stage its changes; job:\n{job}"));
-    assert!(
-        add.contains(FAMILY_PINS_PATH),
-        "the `git add` list must include {FAMILY_PINS_PATH} so a refreshed copy is committed \
-         with the bump, not left behind: {add}"
-    );
-    assert!(
-        add.contains("ockham/Cargo.toml") && add.contains("Cargo.lock"),
-        "the moved pin lives in the manifest and the lock file, so neither may be dropped \
-         from the `git add` list: {add}"
-    );
+/// The version-increment job runs scripts fetched from core `Develop` before
+/// anyone here has reviewed them, so nothing it holds may be able to push; the
+/// job that can push runs none of them.
+#[test]
+fn the_job_that_runs_the_fetched_scripts_cannot_push() {
+    let workflow = ci_workflow();
+    let runs = version_increment_job(&workflow);
+    for held in ["contents: write", "ACTIONS_PUSH"] {
+        assert!(
+            !runs.contains(held),
+            "version-increment runs unreviewed scripts, so it must not hold {held}"
+        );
+    }
+    let commits = job_named(&workflow, "version-commit");
+    for run in ["./scripts/", "cargo "] {
+        assert!(
+            !commits.contains(run),
+            "version-commit holds the push token, so it must not run {run}"
+        );
+    }
 }
