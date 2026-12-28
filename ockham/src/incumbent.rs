@@ -150,7 +150,8 @@ fn check_ockham_rules(creature: &CreatureExport) -> Result<(), IncumbentError> {
         return Err(IncumbentError::NotForwardOnly);
     }
     creature_validate(creature, &OCKHAM_VALIDATE_OPTIONS)
-        .map_err(|e| IncumbentError::Invalid(e.to_string()))
+        .map_err(|e| IncumbentError::Invalid(e.to_string()))?;
+    Ok(())
 }
 
 /// Validate a parsed creature: compiles, no repeated synapse, round-trips,
