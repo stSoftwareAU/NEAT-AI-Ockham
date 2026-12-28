@@ -460,7 +460,7 @@ mod tests {
             stems.sort();
             let (rate, phase) = match mode {
                 ScorerMode::Sample { rate, phase } => (rate, phase),
-                ScorerMode::Full => (1.0, 0),
+                ScorerMode::Full | ScorerMode::Cohort => (1.0, 0),
             };
             if self.fail_call == Some(self.calls.borrow().len()) {
                 return Err(ScorerError::Failed {

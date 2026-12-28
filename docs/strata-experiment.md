@@ -247,7 +247,7 @@ come from the operator's own record, such as the commit that holds it.
 
 ## Method
 
-1. **Load.** The parent is read with `incumbent::load_incumbent`, never
+1. **Load.** The parent is read with `Incumbent::load`, never
    written, and its sha256 is recorded. Every calibration stratum is inspected
    for record counts and identity. The weight `w_t` is the stratum's share of
    calibration records.

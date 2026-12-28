@@ -3245,7 +3245,6 @@ NEAT-AI-Ockham/
 │       ├── config.rs          # flags and defaults
 │       ├── scorer.rs          # external rust_scorer judge
 │       ├── incumbent.rs       # immutable forward-only load + checksum
-│       ├── corpus.rs          # training-data identity / streaming
 │       ├── baseline.rs        # full-corpus scorer baseline
 │       ├── stats.rs           # activation statistics + synapse-source values
 │       ├── ablation.rs        # growth units, structure snapshots + exact cleanup
@@ -3283,9 +3282,7 @@ NEAT-AI-Ockham/
 │       ├── fixtures.rs
 │       ├── run.rs
 │       ├── clock.rs           # injected run-budget time source (real or manual)
-│       ├── log.rs
-│       ├── additivity/       # opt-in cached-output bundle-ranking experiment (#260)
-│       └── cancel.rs
+│       └── additivity/       # opt-in cached-output bundle-ranking experiment (#260)
 ├── docs/
 │   ├── grq-integration.md   # audit: how GRQ invokes Ockham and reads it back
 │   ├── blocked-reasons.md   # blocked codes, and the path built for the largest

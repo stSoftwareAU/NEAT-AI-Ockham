@@ -16,7 +16,7 @@ use crate::cancel::CancelToken;
 use crate::clock::{Clock, SystemClock};
 use crate::config::OckhamConfig;
 use crate::corpus::corpus_info;
-use crate::incumbent::{Incumbent, IncumbentMeta, load_incumbent};
+use crate::incumbent::{Incumbent, IncumbentMeta};
 use crate::journal::{self, Event};
 use crate::learnings::{
     HistoricalLearning, LearningsStore, Outcome, ReplayConfig, ScreenOutcomeKind, ScreenTry,
@@ -123,7 +123,7 @@ fn establish_run_with_token(
 ) -> Result<BaselineRun, String> {
     let source = config.creature.clone();
     let source_before = std::fs::read(&source).map_err(|e| format!("{}: {e}", source.display()))?;
-    let mut incumbent = load_incumbent(&source).map_err(|e| e.to_string())?;
+    let mut incumbent = Incumbent::load(&source).map_err(|e| e.to_string())?;
     log::info(&format!(
         "incumbent {}  neurons={} synapses={} forwardOnly={}",
         incumbent.short_checksum(),
@@ -258,8 +258,8 @@ fn establish_run_with_token(
     let reentry = if let Some(path) = &config.global_champion {
         log::info("re-scoring Ockham best against the supplied global champion");
         let best =
-            load_incumbent(&config.output_dir.join("best.json")).map_err(|e| e.to_string())?;
-        let champion = load_incumbent(path).map_err(|e| e.to_string())?;
+            Incumbent::load(&config.output_dir.join("best.json")).map_err(|e| e.to_string())?;
+        let champion = Incumbent::load(path).map_err(|e| e.to_string())?;
         let outcome = crate::reentry::compare_with_champion(
             scorer,
             &config.training_data,
@@ -5427,7 +5427,7 @@ mod tests {
             "the rejected group must be recorded: {group_verdicts:?}"
         );
         // And with that record filed, the plan is no longer offered.
-        let incumbent = crate::incumbent::load_incumbent(&cfg.creature).unwrap();
+        let incumbent = Incumbent::load(&cfg.creature).unwrap();
         assert!(
             crate::learnings::confirmed_groups(&filed, &incumbent.creature, cfg.min_improvement)
                 .is_empty()
@@ -11053,7 +11053,7 @@ mod tests {
     /// neuron or any input, so every candidate goes to core with no statistic
     /// at all and comes back approximate rather than blocked.
     fn seed_unmeasured_stats(cfg: &OckhamConfig, corpus: &crate::corpus::CorpusInfo) {
-        let incumbent = load_incumbent(&cfg.creature).unwrap();
+        let incumbent = Incumbent::load(&cfg.creature).unwrap();
         let sample = cfg.stats_sample_spec();
         let mut stats = ActivationStats::empty();
         stats.creature_checksum = incumbent.checksum.clone();
