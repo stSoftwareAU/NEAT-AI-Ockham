@@ -17,6 +17,7 @@ fn workflows_dir() -> PathBuf {
 fn image_pins() -> Vec<(String, usize, String)> {
     let dir = workflows_dir();
     let entries = std::fs::read_dir(&dir).unwrap_or_else(|e| panic!("read {}: {e}", dir.display()));
+    let mut files = 0;
     let mut pins = Vec::new();
     for entry in entries {
         let path = entry.expect("workflow dir entry").path();
@@ -26,6 +27,7 @@ fn image_pins() -> Vec<(String, usize, String)> {
         ) {
             continue;
         }
+        files += 1;
         let name = path.file_name().unwrap().to_string_lossy().into_owned();
         let body = std::fs::read_to_string(&path)
             .unwrap_or_else(|e| panic!("read {}: {e}", path.display()));
@@ -36,17 +38,15 @@ fn image_pins() -> Vec<(String, usize, String)> {
             }
         }
     }
+    // No workflow has to run a container (the Semgrep job's moved to
+    // NEAT-AI-core's action, NEAT-AI-core#1106), but one that does must pin it.
+    assert!(files > 0, "no workflow files in {}", dir.display());
     pins
 }
 
 #[test]
 fn every_container_pin_carries_a_tag_and_a_digest() {
-    let pins = image_pins();
-    assert!(
-        !pins.is_empty(),
-        "no `image:` pins found — did the workflow layout move?"
-    );
-    for (file, line, reference) in pins {
+    for (file, line, reference) in image_pins() {
         let (repository, digest) = reference.split_once("@sha256:").unwrap_or_else(|| {
             panic!(".github/workflows/{file}:{line}: `{reference}` is not pinned by digest")
         });
