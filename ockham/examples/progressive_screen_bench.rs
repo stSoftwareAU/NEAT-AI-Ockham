@@ -126,7 +126,7 @@ impl DirectoryScorer for ModelScorer {
     ) -> Result<BTreeMap<String, ScoreResult>, ScorerError> {
         let (rate, phase) = match mode {
             ScorerMode::Sample { rate, phase } => (rate, phase),
-            ScorerMode::Full => (1.0, 0),
+            ScorerMode::Full | ScorerMode::Cohort => (1.0, 0),
         };
         let stems: Vec<String> = std::fs::read_dir(creature_dir)
             .map_err(|e| ScorerError::Spawn(e.to_string()))?

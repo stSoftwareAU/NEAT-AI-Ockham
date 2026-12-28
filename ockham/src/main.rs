@@ -260,6 +260,7 @@ enum Command {
 }
 
 fn main() -> ExitCode {
+    log::init("OCKHAM_NO_COLOR");
     let cli = Cli::parse();
     if let Some(Command::BenchAdditivity { manifest, out }) = &cli.command {
         return match bench_additivity(manifest, out) {

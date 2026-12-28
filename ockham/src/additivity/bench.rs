@@ -33,7 +33,7 @@ use crate::ablation::StructureSnapshot;
 use crate::baseline::{AuthoritativeBaseline, establish_baseline};
 use crate::clock::Clock;
 use crate::corpus::{CorpusInfo, RecordChunk, RecordRange, corpus_info, for_each_selected_chunk};
-use crate::incumbent::{Incumbent, load_incumbent, sha256_hex};
+use crate::incumbent::{Incumbent, sha256_hex};
 use crate::ordering::SplitMix64;
 use crate::promote::{BundleMember, bundle_plans};
 use crate::prune::{GroupMember, prune_hidden_group};
@@ -375,7 +375,7 @@ impl<'a> ParentRun<'a> {
         path: &Path,
     ) -> Result<Self, String> {
         let incumbent =
-            load_incumbent(path).map_err(|e| format!("parent '{}': {e}", path.display()))?;
+            Incumbent::load(path).map_err(|e| format!("parent '{}': {e}", path.display()))?;
         let name = path
             .file_name()
             .map(|n| n.to_string_lossy().into_owned())

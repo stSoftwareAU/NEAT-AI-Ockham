@@ -52,13 +52,11 @@ pub mod ablation;
 pub mod additivity;
 pub mod baseline;
 pub mod blocked;
-pub mod cancel;
 pub mod canonical;
 pub mod cascade;
 pub mod clock;
 pub mod collapse;
 pub mod config;
-pub mod corpus;
 pub mod corpus_if;
 pub mod coverage;
 pub mod features;
@@ -67,7 +65,6 @@ pub mod incumbent;
 pub mod journal;
 pub mod learnings;
 pub mod lifetime;
-pub mod log;
 pub mod merge;
 pub mod model;
 pub mod neighbourhood;
@@ -96,7 +93,6 @@ pub mod throughput;
 pub use ablation::{AblationSkip, TransformClass};
 pub use baseline::{AuthoritativeBaseline, establish_baseline};
 pub use blocked::{BlockedBreakdown, BlockedReason};
-pub use cancel::CancelToken;
 pub use canonical::{Canonicalisation, CleanupError, CleanupReport, RuleTally, canonicalise};
 pub use cascade::{CascadeEstimate, CascadeIndex, estimate_cut};
 pub use clock::{Clock, ManualClock, SystemClock};
@@ -105,14 +101,16 @@ pub use config::{
     ConfigReport, DEFAULT_CANDIDATE_COUNT, DEFAULT_MIN_IMPROVEMENT, DEFAULT_SCREEN_SAMPLE_RATE,
     DEFAULT_SCREEN_THRESHOLD, DEFAULT_TIMEOUT_SECONDS, OckhamConfig,
 };
-pub use corpus::{CorpusInfo, RecordRange, corpus_info};
 pub use coverage::{
     COVERAGE_JSON_FILE, COVERAGE_TEXT_FILE, Coverage, coverage, write_files as write_coverage_files,
 };
 pub use features::{CandidateFeatures, FEATURE_NAMES, PriorEvidence};
-pub use incumbent::{Incumbent, IncumbentError, load_incumbent};
+pub use incumbent::{Incumbent, IncumbentError};
 pub use merge::{LinearRelation, MergeSkip, NeuronMerge, merge_correlated};
 pub use model::{PRIORITY_MODEL_FORMAT_VERSION, PriorityModel, TrainingConfig, TrainingRow};
+pub use neat_cli::cancel::{self, CancelToken};
+pub use neat_cli::log;
+pub use neat_core::corpus::{self, CorpusInfo, RecordRange, corpus_info};
 pub use neighbourhood::{
     DEFAULT_NEIGHBOURHOOD_PROPOSALS, DEFAULT_NEIGHBOURHOOD_SIZE, MAX_NEIGHBOURHOOD_SIZE,
     MIN_NEIGHBOURHOOD_SIZE, Neighbourhood, NeighbourhoodConfig, NeighbourhoodKind,

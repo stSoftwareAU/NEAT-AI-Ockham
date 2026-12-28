@@ -50,7 +50,7 @@ use serde::{Deserialize, Serialize};
 
 use crate::additivity::manifest::MAX_MANIFEST_BYTES;
 use crate::corpus::{CorpusInfo, RecordRange, corpus_info, for_each_selected_chunk};
-use crate::incumbent::{load_incumbent, refuse_unless_frozen};
+use crate::incumbent::{Incumbent, refuse_unless_frozen};
 use crate::ordering::SplitMix64;
 use crate::output_guard;
 
@@ -725,8 +725,9 @@ fn load_children(
         .iter()
         .map(|spec| {
             let path = resolve(base, &spec.creature);
-            let inc = load_incumbent(&path)
-                .map_err(|e| format!("child '{}' ('{}'): {e}", spec.name, path.display()))?;
+            let inc = Incumbent::load(&path)
+                .map_err(|e| format!("child '{}' ('{}'): {e}", spec.name, path.display()))?
+                .into_core();
             if inc.creature.input != parent.input || inc.creature.output != parent.output {
                 return Err(format!(
                     "child '{}': widths {}x{} (input x output) differ from parent {}x{}",
@@ -1341,7 +1342,7 @@ pub fn run_audit(
         &files,
         &[cal_dir.as_path(), val_dir.as_path()],
     )?;
-    let parent = load_incumbent(&parent_path)
+    let parent = Incumbent::load(&parent_path)
         .map_err(|e| format!("parent '{}': {e}", parent_path.display()))?;
     let children = load_children(&manifest.children, &base, &parent.creature)?;
 

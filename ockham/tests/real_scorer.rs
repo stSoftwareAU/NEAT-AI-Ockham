@@ -11,7 +11,7 @@ use std::process::Command;
 use neat_ai_ockham::corpus::{corpus_info, write_bin_file};
 use neat_ai_ockham::fixtures::identity_creature_json;
 use neat_ai_ockham::scorer::{DirectoryScorer, ExternalScorer, ScorerMode};
-use neat_ai_ockham::{SystemClock, establish_baseline, load_incumbent};
+use neat_ai_ockham::{Incumbent, SystemClock, establish_baseline};
 use neat_core::training_data::TrainingDataConfig;
 
 fn scorer_binary() -> Option<PathBuf> {
@@ -52,7 +52,7 @@ fn real_scorer_scores_the_incumbent_baseline() {
         binary: bin,
         extra_args: vec!["--gpu".into(), "off".into()],
     };
-    let incumbent = load_incumbent(&creature).unwrap();
+    let incumbent = Incumbent::load(&creature).unwrap();
     let corpus = corpus_info(&train, &TrainingDataConfig::new(1, 1)).unwrap();
     let ws = tmp.path().join("ws");
     std::fs::create_dir_all(&ws).unwrap();

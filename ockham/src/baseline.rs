@@ -261,7 +261,7 @@ pub mod fake {
                         record_count: self.record_count,
                         sample_rate: match mode {
                             ScorerMode::Sample { rate, .. } => Some(rate),
-                            ScorerMode::Full => None,
+                            ScorerMode::Full | ScorerMode::Cohort => None,
                         },
                         gpu_backend: Some("fake".into()),
                         cost_name: Some("MSE".into()),
