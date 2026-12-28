@@ -54,7 +54,7 @@ fn job_named(workflow: &str, name: &str) -> String {
 }
 
 /// The files the change handed to `version-commit` may touch: the `git diff`
-/// that makes the patch and the `git apply` that commits it must both name
+/// that makes the patch and the step that commits it must both name
 /// each one, or a moved pin is left behind.
 fn assert_committed(workflow: &str, file: &str) {
     let job = version_increment_job(workflow);
@@ -65,8 +65,8 @@ fn assert_committed(workflow: &str, file: &str) {
     assert!(diff.contains(file), "the patch must cover {file}: {diff}");
     let commit = job_named(workflow, "version-commit");
     assert!(
-        commit.contains(&format!("--include={file} ")),
-        "version-commit must apply the patch to {file}; job:\n{commit}"
+        commit.lines().any(|line| line.trim() == file),
+        "version-commit must name {file} in the paths it commits; job:\n{commit}"
     );
 }
 
@@ -173,6 +173,24 @@ fn the_job_that_runs_the_fetched_scripts_cannot_push() {
         assert!(
             !commits.contains(run),
             "version-commit holds the push token, so it must not run {run}"
+        );
+    }
+}
+
+/// Core's shared action is the only thing that commits and pushes here
+/// (NEAT-AI-core#1105): it fails the job when GitHub is unreachable or refuses
+/// the push, so no workflow carries a push of its own.
+#[test]
+fn the_commit_and_the_push_are_cores_shared_action() {
+    let commits = job_named(&ci_workflow(), "version-commit");
+    assert!(
+        commits.contains("uses: stSoftwareAU/NEAT-AI-core/.github/actions/bot-push@"),
+        "version-commit must push through core's bot-push action; job:\n{commits}"
+    );
+    for own in ["git push", "git commit", "git apply"] {
+        assert!(
+            !commits.contains(own),
+            "version-commit must leave `{own}` to core's bot-push action"
         );
     }
 }

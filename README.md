@@ -3139,7 +3139,9 @@ pre-refresh checkout. Gating the new bytes where they are fetched is what keeps
 That step runs core's file before anyone here has reviewed it, so
 `version-increment` can only read the repository. It hands its change over as a
 patch, and the separate `version-commit` job, which holds the push token and
-runs none of the scripts, commits it.
+runs none of the scripts, commits it through
+core's shared [`bot-push`](https://github.com/stSoftwareAU/NEAT-AI-core/tree/Develop/.github/actions/bot-push) action,
+which fails the job when GitHub refuses the push.
 
 Two carve-outs, both inherited from the job itself: `version-increment` is
 skipped on **fork** PRs (nothing here can push to a fork's branch), so a fork's copy is
