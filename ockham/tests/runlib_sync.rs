@@ -62,7 +62,7 @@ fn job_named(workflow: &str, name: &str) -> String {
 }
 
 /// The files the change handed to `version-commit` may touch: the `git diff`
-/// that makes the patch and the `git apply` that commits it must both name
+/// that makes the patch and the step that commits it must both name
 /// each one, or a refreshed copy is left behind.
 fn assert_committed(workflow: &str, file: &str) {
     let job = version_increment_job(workflow);
@@ -73,8 +73,8 @@ fn assert_committed(workflow: &str, file: &str) {
     assert!(diff.contains(file), "the patch must cover {file}: {diff}");
     let commit = job_named(workflow, "version-commit");
     assert!(
-        commit.contains(&format!("--include={file} ")),
-        "version-commit must apply the patch to {file}; job:\n{commit}"
+        commit.lines().any(|line| line.trim() == file),
+        "version-commit must name {file} in the paths it commits; job:\n{commit}"
     );
 }
 

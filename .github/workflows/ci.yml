@@ -160,6 +160,7 @@ jobs:
     outputs:
       changed: ${{ steps.change.outputs.changed }}
       commit: ${{ steps.checkout.outputs.commit }}
+      message: ${{ steps.change.outputs.message }}
 
     steps:
       - name: Checkout PR branch
@@ -328,18 +329,21 @@ jobs:
           if [ "$refreshed" -eq 1 ]; then
             body="${body}Refresh the canonical scripts from NEAT-AI-core Develop (Issue #209, Issue #210)."$'\n'
           fi
-          mkdir -p "${RUNNER_TEMP}/version-increment"
-          printf '%s\n\n%s' "$subject" "$body" >"${RUNNER_TEMP}/version-increment/message.txt"
           git diff --binary -- ockham/Cargo.toml Cargo.lock scripts/runlib.sh scripts/family-pins.sh scripts/cargo-build-cleanup.sh \
-            >"${RUNNER_TEMP}/version-increment/change.patch"
-          echo "changed=true" >>"$GITHUB_OUTPUT"
+            >"${RUNNER_TEMP}/change.patch"
+          {
+            echo "changed=true"
+            echo "message<<END_OF_MESSAGE"
+            printf '%s\n\n%s\n' "$subject" "$body"
+            echo "END_OF_MESSAGE"
+          } >>"$GITHUB_OUTPUT"
 
       - name: Hand the change to the commit job
         if: steps.change.outputs.changed == 'true'
         uses: actions/upload-artifact@043fb46d1a93c77aae656e7c1c64a875d1fc6a0a  # v7.0.1
         with:
           name: version-increment
-          path: ${{ runner.temp }}/version-increment
+          path: ${{ runner.temp }}/change.patch
           if-no-files-found: error
           overwrite: true
           retention-days: 1
@@ -363,31 +367,21 @@ jobs:
           fetch-depth: 0
           persist-credentials: false
 
-      - name: Fetch the patch
-        uses: actions/download-artifact@3e5f45b2cfb9172054b4087a40e8e0b5a5461e7c  # v8.0.1
-        with:
-          name: version-increment
-          path: ${{ runner.temp }}/version-increment
-
       - name: Commit and push the bump, the pin and any refresh
-        env:
-          HEAD_REF: ${{ github.head_ref }}
-          PUSH_TOKEN: ${{ secrets.ACTIONS_PUSH || secrets.GITHUB_TOKEN }}
-          REPOSITORY: ${{ github.repository }}
-        run: |
-          set -euo pipefail
-          git apply --index \
-            --include=ockham/Cargo.toml \
-            --include=Cargo.lock \
-            --include=scripts/runlib.sh \
-            --include=scripts/family-pins.sh \
-            --include=scripts/cargo-build-cleanup.sh \
-            "${RUNNER_TEMP}/version-increment/change.patch"
-          git config user.name "github-actions[bot]"
-          git config user.email "github-actions[bot]@users.noreply.github.com"
-          git commit -F "${RUNNER_TEMP}/version-increment/message.txt"
-          git push "https://x-access-token:${PUSH_TOKEN}@github.com/${REPOSITORY}.git" \
-            "HEAD:refs/heads/${HEAD_REF}"
+        uses: stSoftwareAU/NEAT-AI-core/.github/actions/bot-push@6cecdd36dbd6706e423c9ab640fc34e14858c074  # v0.50.0
+        with:
+          branch: ${{ github.event.pull_request.head.ref }}
+          commit-message: ${{ needs.version-increment.outputs.message }}
+          add-paths: >-
+            ockham/Cargo.toml
+            Cargo.lock
+            scripts/runlib.sh
+            scripts/family-pins.sh
+            scripts/cargo-build-cleanup.sh
+          patch-artifact: version-increment
+          app-client-id: ${{ secrets.ACTIONS_PUSH_APP_CLIENT_ID }}
+          app-private-key: ${{ secrets.ACTIONS_PUSH_APP_PRIVATE_KEY }}
+          push-pat: ${{ secrets.ACTIONS_PUSH }}
 
   shell-checks:
     if: github.event_name != 'pull_request' || !github.event.pull_request.draft
