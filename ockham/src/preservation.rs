@@ -1130,7 +1130,7 @@ fn gate_report(
     });
     let betters = better.iter().filter(|&&b| b).count();
     let false_rejection_rate =
-        false_rejections.and_then(|f| (betters > 0).then(|| f as f64 / betters as f64));
+        false_rejections.and_then(|f| (betters > 0).then_some(f as f64 / betters as f64));
     let all_scores: Option<Vec<f64>> = scores.iter().copied().collect();
     GateReport {
         rejected,

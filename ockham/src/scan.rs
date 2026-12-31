@@ -852,9 +852,9 @@ impl<'a> Propagator<'a> {
                 let mut condition_sum = 0.0f32;
                 let mut positive_sum = 0.0f32;
                 let mut negative_sum = 0.0f32;
-                for k in start..end {
+                for (k, edge) in (start..end).zip(&self.view.edges[start..end]) {
                     let Some(val) = edge_val(k) else { continue };
-                    match self.view.edges[k].synapse_type {
+                    match edge.synapse_type {
                         SynapseType::Condition => condition_sum += val,
                         SynapseType::Negative => negative_sum += val,
                         SynapseType::Positive | SynapseType::Standard => positive_sum += val,

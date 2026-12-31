@@ -919,7 +919,7 @@ impl<'a> ParentRun<'a> {
             };
             let inference_latency_ms = predicted.and_then(|values| {
                 let estimated = values.iter().flatten().filter(|v| v.is_finite()).count();
-                (estimated > 0).then(|| inference_ms as f64 / estimated as f64)
+                (estimated > 0).then_some(inference_ms as f64 / estimated as f64)
             });
 
             let needs_setup = needs_singles_setup(arm);
