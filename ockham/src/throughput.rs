@@ -513,7 +513,7 @@ fn proposable(population: usize, proposed: usize, visits: usize) -> Option<f64> 
     if population == 0 {
         return Some(0.0);
     }
-    (visits > 0).then(|| population as f64 * (proposed as f64 / visits as f64))
+    (visits > 0).then_some(population as f64 * (proposed as f64 / visits as f64))
 }
 
 /// Hours for one pass over both kinds: each kind's population at its own rate.
