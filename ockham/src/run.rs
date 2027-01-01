@@ -1956,6 +1956,13 @@ fn ockham_loop(
                     incumbent.short_checksum()
                 ));
             } else {
+                // The scorer's verdict on the creature being scanned: the last
+                // accept's once there is one, the opening baseline until then.
+                let (scored_error, scored_penalty) = last_accept
+                    .as_ref()
+                    .map_or((baseline.error, baseline.complexity_penalty), |accept| {
+                        (accept.error, accept.complexity_penalty)
+                    });
                 let (index, covered, scan_ms) = match run_feasibility_scan(
                     config,
                     clock,
@@ -1963,7 +1970,9 @@ fn ockham_loop(
                     &activation,
                     &merges,
                     corpus,
-                    baseline,
+                    scored_error,
+                    scored_penalty,
+                    baseline.cost_name.as_deref(),
                     &known,
                     store,
                     &mut screens,
@@ -3245,6 +3254,10 @@ fn journal_full(
 /// against the scorer's authoritative one: a large gap means the two forward
 /// passes disagree, which is exactly what the calibration criterion exists to
 /// catch.
+///
+/// `scored_error` and `scored_penalty` are the scorer's figures for `incumbent`
+/// itself. After an accept they are the accepted candidate's, not the opening
+/// baseline's.
 /// A feasibility scan's index, covered visits and elapsed milliseconds.
 type ScannedFeasibility = (crate::scan::ScanIndex, HashSet<String>, u64);
 
@@ -3256,7 +3269,9 @@ fn run_feasibility_scan(
     activation: &ActivationStats,
     merges: &MergeIndex,
     corpus: &crate::corpus::CorpusInfo,
-    baseline: &AuthoritativeBaseline,
+    scored_error: f64,
+    scored_penalty: f64,
+    cost_name: Option<&str>,
     known: &[crate::learnings::Learning],
     store: Option<&LearningsStore>,
     screens: &mut Vec<Screened>,
@@ -3289,8 +3304,8 @@ fn run_feasibility_scan(
         &incumbent.checksum,
         &corpus.identity,
         &activation.sample.tag(),
-        baseline.cost_name.as_deref(),
-        baseline.complexity_penalty,
+        cost_name,
+        scored_penalty,
     )? {
         log::detail(&format!(
             "scan: cached predictions for {} ({} predictions, {} unmodeled)",
@@ -3308,9 +3323,9 @@ fn run_feasibility_scan(
             merges,
             &config.training_data,
             corpus,
-            baseline.error,
-            baseline.complexity_penalty,
-            baseline.cost_name.as_deref(),
+            scored_error,
+            scored_penalty,
+            cost_name,
             config.scan_block_records,
             &back_test_rows,
             cancel,
@@ -3334,12 +3349,12 @@ fn run_feasibility_scan(
     // The scan's own forward pass must read the same error the scorer
     // reported, to the same f32 accumulation noise as every cut: a gap beyond
     // `CALIBRATION_WARN_GAP` is warned about as a bug, never a wider tolerance.
-    let gap = (outcome.baseline_error - baseline.error).abs();
+    let gap = (outcome.baseline_error - scored_error).abs();
     if gap > crate::scan::CALIBRATION_WARN_GAP {
         log::warn(&format!(
             "scan: baseline error gap {gap:.3e} (scan {} vs scorer {}) — the scan's forward \
              pass disagrees with the scorer",
-            outcome.baseline_error, baseline.error
+            outcome.baseline_error, scored_error
         ));
     } else {
         log::detail(&format!("scan: baseline error gap {gap:.3e}"));
@@ -3567,6 +3582,9 @@ struct StampedAccept {
     experiments: u64,
     score: f64,
     error: f64,
+    /// The scorer's growth penalty for the accepted creature, which the next
+    /// feasibility scan infers the growth cost from.
+    complexity_penalty: f64,
     last: &'static str,
     origin: &'static str,
     cuts: usize,
@@ -3718,6 +3736,7 @@ fn apply_local_win(
         experiments,
         score: *current_score,
         error: win.candidate.error,
+        complexity_penalty: win.candidate.complexity_penalty,
         last,
         origin,
         cuts,
@@ -3968,6 +3987,140 @@ mod tests {
             .filter(|n| n.starts_with("scan.v"))
             .count();
         assert_eq!(scan_files, 1, "one scan cache per scanned incumbent");
+    }
+
+    /// Scores as the real scorer does: the mean squared error over the whole
+    /// corpus, and a growth penalty of [`Self::GROWTH_COST`] taken from the
+    /// creature's own structure, so both move when a cut is accepted.
+    struct MeasuringScorer;
+
+    impl MeasuringScorer {
+        const GROWTH_COST: f64 = 1e-7;
+    }
+
+    impl crate::scorer::DirectoryScorer for MeasuringScorer {
+        fn score_directory(
+            &self,
+            creature_dir: &std::path::Path,
+            training_dir: &std::path::Path,
+            _mode: crate::scorer::ScorerMode,
+        ) -> Result<
+            std::collections::BTreeMap<String, crate::scorer::ScoreResult>,
+            crate::scorer::ScorerError,
+        > {
+            let mut results = std::collections::BTreeMap::new();
+            for entry in std::fs::read_dir(creature_dir).unwrap() {
+                let path = entry.unwrap().path();
+                let text = std::fs::read_to_string(&path).unwrap();
+                let creature = neat_core::parse_creature_json(&text).unwrap();
+                let mut network = neat_core::compile_creature(&creature).unwrap();
+                let shape = TrainingDataConfig::new(creature.input, creature.output);
+                let mut total = 0.0;
+                let records = crate::corpus::for_each_chunk(training_dir, &shape, 64, |chunk| {
+                    for (input, target) in chunk
+                        .inputs
+                        .chunks(creature.input)
+                        .zip(chunk.targets.chunks(creature.output))
+                    {
+                        let output = network.activate(input, creature.output);
+                        total += neat_core::loss::mse_record(target, &output);
+                    }
+                    Ok(())
+                })
+                .unwrap();
+                let error = total / records as f64;
+                let complexity_penalty = neat_core::score::complexity_penalty(
+                    &neat_core::score::compute_score_components(&creature).unwrap(),
+                    Self::GROWTH_COST,
+                );
+                results.insert(
+                    path.file_stem().unwrap().to_string_lossy().into_owned(),
+                    crate::scorer::ScoreResult {
+                        score: 1.0 - error - complexity_penalty,
+                        error,
+                        complexity_penalty,
+                        record_count: records,
+                        sample_rate: None,
+                        gpu_backend: None,
+                        cost_name: Some("MSE".into()),
+                        time_taken: 0.0,
+                    },
+                );
+            }
+            Ok(results)
+        }
+
+        fn identity(&self) -> String {
+            "measuring".into()
+        }
+    }
+
+    /// A scan after an accept is checked against, and priced from, the score of
+    /// the creature that was accepted. The opening baseline belongs to a
+    /// creature that no longer stands: its error reads as a forward-pass
+    /// disagreement, and its penalty over the smaller creature's structure
+    /// reads as a growth cost the scorer never applied.
+    #[test]
+    fn a_scan_after_an_accept_uses_the_accepted_creatures_score() {
+        let tmp = tempfile::tempdir().unwrap();
+        let creature = tmp.path().join("creature.json");
+        std::fs::write(
+            &creature,
+            neat_core::creature_to_json(&crate::fixtures::wide_creature(1, 4, "TANH")).unwrap(),
+        )
+        .unwrap();
+        let train = tmp.path().join("train");
+        std::fs::create_dir(&train).unwrap();
+        // A constant target, so every hidden neuron only does harm and a cut
+        // moves the error as well as the penalty.
+        let records: Vec<(Vec<f32>, Vec<f32>)> = (0..16)
+            .map(|i| (vec![i as f32 / 4.0], vec![0.2f32]))
+            .collect();
+        write_bin_file(&train.join("0.bin"), &records).unwrap();
+        let cfg = OckhamConfig {
+            creature,
+            training_data: train,
+            output_dir: tmp.path().join("out"),
+            scan: true,
+            scan_block_records: 64,
+            candidates: 1,
+            max_experiments: Some(3),
+            // A re-scan needs more than 30 seconds left on the budget.
+            timeout: Duration::from_secs(300),
+            ..test_defaults()
+        };
+        let run = establish_run(&cfg, &MeasuringScorer).unwrap();
+        assert!(run.accepts >= 1, "a cut must be accepted: {run:?}");
+
+        let scans: Vec<serde_json::Value> = std::fs::read_dir(cfg.output_dir.join("workspace"))
+            .unwrap()
+            .map(|e| e.unwrap().path())
+            .filter(|p| {
+                p.file_name()
+                    .unwrap()
+                    .to_string_lossy()
+                    .starts_with("scan.v")
+            })
+            .map(|p| serde_json::from_str(&std::fs::read_to_string(p).unwrap()).unwrap())
+            .collect();
+        assert!(
+            scans.len() >= 2,
+            "the accepted creature must be scanned too"
+        );
+        for scan in &scans {
+            let checksum = &scan["incumbentChecksum"];
+            let scanned = scan["baselineError"].as_f64().unwrap();
+            let scored = scan["scoredBaselineError"].as_f64().unwrap();
+            assert!(
+                (scanned - scored).abs() <= crate::scan::CALIBRATION_WARN_GAP,
+                "{checksum}: the scan read {scanned} but was checked against {scored}"
+            );
+            let growth_cost = scan["growthCost"].as_f64().unwrap();
+            assert!(
+                (growth_cost / MeasuringScorer::GROWTH_COST - 1.0).abs() < 1e-9,
+                "{checksum}: growth cost {growth_cost:e}"
+            );
+        }
     }
 
     /// Issue #321: a second run over the same creature, corpus and stats
