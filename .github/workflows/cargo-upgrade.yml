@@ -99,6 +99,7 @@ jobs:
           path: ${{ runner.temp }}/cargo-upgrade
 
       - name: Apply dependency files only
+        id: apply-patch
         run: |
           set -euo pipefail
           /usr/bin/git -c core.hooksPath=/dev/null apply --index \

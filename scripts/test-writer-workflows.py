@@ -5,6 +5,7 @@ from copy import deepcopy
 import importlib.util
 from pathlib import Path
 import subprocess
+import sys
 import tempfile
 import unittest
 
@@ -12,6 +13,7 @@ import yaml
 
 
 ROOT = Path(__file__).resolve().parent.parent
+sys.dont_write_bytecode = True
 SPEC = importlib.util.spec_from_file_location("writers", ROOT / "scripts/check-writer-workflows.py")
 writers = importlib.util.module_from_spec(SPEC)
 SPEC.loader.exec_module(writers)
@@ -43,6 +45,7 @@ class WorkflowTests(unittest.TestCase):
             (lambda d: d["ci.yml"]["on"]["pull_request"].update(paths=["src/**"]), "new heads"),
             (lambda d: d["ci.yml"]["on"]["pull_request"]["branches"].remove("milestone/**"), "new heads"),
             (lambda d: d["ci.yml"]["jobs"]["ci-required"]["needs"].remove("version-commit"), "dependency chain"),
+            (lambda d: d["ci.yml"]["jobs"]["shell-checks"]["steps"].clear(), "CI must run"),
             (lambda d: d["cargo-upgrade.yml"]["on"].pop("schedule"), "weekly schedule"),
             (lambda d: d["cargo-upgrade.yml"]["on"].pop("workflow_dispatch"), "optional dispatch"),
         ]:
@@ -77,7 +80,7 @@ class WorkflowTests(unittest.TestCase):
                            ("permission-pull-requests", "")]:
             with self.subTest(key=key, value=value):
                 fixture = deepcopy(self.fixture)
-                fixture["cargo-upgrade.yml"]["jobs"]["open-pull-request"]["steps"][1]["with"][key] = value
+                fixture["cargo-upgrade.yml"]["jobs"]["open-pull-request"]["steps"][0]["with"][key] = value
                 self.rejected(fixture, "repository-scoped")
 
     def test_fallbacks_in_inline_block_and_folded_yaml(self):
@@ -95,7 +98,7 @@ class WorkflowTests(unittest.TestCase):
 
     def test_missing_credentials_cannot_be_hidden_for_dependabot(self):
         for key, value in [("if", "github.actor != 'dependabot[bot]'"), ("continue-on-error", "true")]:
-            for index in range(3):
+            for index in range(2):
                 fixture = deepcopy(self.fixture)
                 fixture["cargo-upgrade.yml"]["jobs"]["open-pull-request"]["steps"][index][key] = value
                 self.rejected(fixture, "hide credential")
@@ -109,7 +112,7 @@ class WorkflowTests(unittest.TestCase):
         self.rejected(fixture, "version patch paths")
         for key, value in [("token", "${{ github.token }}"), ("base", "main"), ("add-paths", ".")]:
             fixture = deepcopy(self.fixture)
-            fixture["cargo-upgrade.yml"]["jobs"]["open-pull-request"]["steps"][2]["with"][key] = value
+            fixture["cargo-upgrade.yml"]["jobs"]["open-pull-request"]["steps"][1]["with"][key] = value
             self.rejected(fixture, "immediately publish")
 
     def test_lookalikes_and_hostile_secret_text(self):
@@ -119,6 +122,9 @@ class WorkflowTests(unittest.TestCase):
             {"run": "echo " + " " * 100_000 + "secrets.ACTIONS_PUSH_OTHER"},
         ]
         self.assertEqual(writers.validate(fixture), [])
+        for character, tail in [(" ", "!"), (" ", "['" + "x" * 100_000), (" ", "." + "x" * 100_000)]:
+            fixture["ci.yml"]["jobs"]["validation"]["steps"] = [{"run": "secrets" + character * 100_000 + tail}]
+            self.assertEqual(writers.validate(fixture), [])
         fixture["ci.yml"]["jobs"]["validation"]["steps"] = [{"run": "secrets" + " " * 100_000 + "!"}]
         self.assertEqual(writers.validate(fixture), [])
 
@@ -130,6 +136,88 @@ class WorkflowTests(unittest.TestCase):
         with tempfile.TemporaryDirectory() as tmp:
             with self.assertRaises(FileNotFoundError):
                 writers.load_workflows(tmp)
+
+    def test_publication_cannot_run_repository_code_or_share_secrets(self):
+        for step in [{"uses": "./.github/actions/untrusted"},
+                     {"run": "cargo test"}, {"run": "./scripts/untrusted.sh"}]:
+            fixture = deepcopy(self.fixture)
+            fixture["ci.yml"]["jobs"]["version-commit"]["steps"].append(step)
+            self.rejected(fixture, "repository")
+        for level in ["workflow", "job"]:
+            fixture = deepcopy(self.fixture)
+            target = fixture["ci.yml"] if level == "workflow" else fixture["ci.yml"]["jobs"]["version-commit"]
+            target["env"] = {"KEY": "${{ secrets['ACTIONS_PUSH_APP_PRIVATE_KEY'] }}"}
+            self.rejected(fixture, "secrets are forbidden")
+        fixture = deepcopy(self.fixture)
+        steps = fixture["ci.yml"]["jobs"]["version-commit"]["steps"]
+        steps.reverse()
+        self.rejected(fixture, "before bot-push")
+
+    def test_live_aggregator_surfaces_failed_writers(self):
+        job = writers.load_workflows(ROOT)["ci.yml"]["jobs"]["ci-required"]
+        step = job["steps"][0]
+        for failed in [None, "VERSION_INCREMENT_RESULT", "VERSION_COMMIT_RESULT", "SHELL_CHECKS_RESULT"]:
+            env = {key: "success" for key in step["env"]}
+            if failed:
+                env[failed] = "failure"
+            result = subprocess.run(["bash", "-c", step["run"]], env={"PATH": "/usr/bin:/bin", **env},
+                                    input="", capture_output=True, text=True, timeout=5)
+            self.assertEqual(result.returncode, 1 if failed else 0, result.stderr)
+            self.assertIn("blocking merge" if failed else "All gating jobs succeeded", result.stdout + result.stderr)
+
+    def test_live_dependency_hand_over_limits_paths_and_rejects_empty_patch(self):
+        workflow = writers.load_workflows(ROOT)["cargo-upgrade.yml"]
+        prepare = next(s["run"] for s in workflow["jobs"]["upgrade"]["steps"] if s.get("id") == "change")
+        apply = next(s["run"] for s in workflow["jobs"]["open-pull-request"]["steps"] if s.get("id") == "apply-patch")
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            env = {"PATH": "/usr/bin:/bin", "HOME": tmp, "GIT_CONFIG_NOSYSTEM": "1",
+                   "GIT_CONFIG_GLOBAL": "/dev/null", "RUNNER_TEMP": tmp,
+                   "GITHUB_OUTPUT": str(root / "output")}
+
+            def git(repo, *args):
+                return subprocess.run(["git", "-c", "core.hooksPath=/dev/null", *args], cwd=repo,
+                                      env=env, input="", capture_output=True, text=True, check=True, timeout=5).stdout
+
+            def run(repo, body):
+                return subprocess.run(["bash", "-c", body], cwd=repo, env=env,
+                                      input="", capture_output=True, text=True, timeout=5)
+
+            repos = [root / "preparation", root / "publication"]
+            for repo in repos:
+                (repo / "ockham").mkdir(parents=True)
+                for path in ["Cargo.toml", "Cargo.lock", "ockham/Cargo.toml", "unrelated.txt"]:
+                    (repo / path).write_text("before\n")
+                git(repo, "init", "-q")
+                git(repo, "add", ".")
+                git(repo, "-c", "user.name=Fixture", "-c", "user.email=fixture@example.invalid", "commit", "-qm", "fixture")
+            source, target = repos
+            self.assertEqual(run(source, prepare).returncode, 0)
+            self.assertFalse((root / "output").exists(), "no changes must not publish")
+            for path in ["Cargo.toml", "Cargo.lock", "ockham/Cargo.toml", "unrelated.txt"]:
+                (source / path).write_text("after\n")
+            self.assertEqual(run(source, prepare).returncode, 0)
+            self.assertEqual((root / "output").read_text(), "changed=true\n")
+            patch_dir = root / "cargo-upgrade"
+            patch_dir.mkdir()
+            (patch_dir / "change.patch").write_text((root / "change.patch").read_text()
+                                                   + git(source, "diff", "--binary", "--", "unrelated.txt"))
+            result = run(target, apply)
+            self.assertEqual(result.returncode, 0, result.stderr)
+            self.assertEqual(git(target, "diff", "--cached", "--name-only").splitlines(),
+                             ["Cargo.lock", "Cargo.toml", "ockham/Cargo.toml"])
+            self.assertEqual((target / "unrelated.txt").read_text(), "before\n")
+            # Also reject a downloaded artefact containing only a forbidden file.
+            (patch_dir / "change.patch").write_text(git(source, "diff", "--binary", "--", "unrelated.txt"))
+            # Use the clean source HEAD as a separate target, without discarding state.
+            only_forbidden = root / "forbidden-target"
+            only_forbidden.mkdir()
+            git(only_forbidden, "init", "-q")
+            (only_forbidden / "unrelated.txt").write_text("before\n")
+            result = run(only_forbidden, apply)
+            self.assertNotEqual(result.returncode, 0)
+            self.assertIn("dependency patch changes no permitted file", result.stdout + result.stderr)
+            self.assertEqual((only_forbidden / "unrelated.txt").read_text(), "before\n")
 
     def test_live_credential_guards_fail_for_each_missing_input_and_actor(self):
         for file in ["ci.yml"]:

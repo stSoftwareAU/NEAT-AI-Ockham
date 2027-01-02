@@ -51,6 +51,9 @@ echo "Checking the canonical scripts/family-pins.sh contract (Issue #210)..."
 echo "Checking the CI steps that refresh and run scripts/family-pins.sh (Issue #210)..."
 ./scripts/test-family-pins-refresh.sh
 
+echo "Checking routine writer workflows and credential recovery..."
+./scripts/test-writer-credentials.sh < /dev/null
+
 echo "Running codespell preflight..."
 if ! ./scripts/spell-check.sh; then
   echo "spell-check: FAILED — fix the typos above or update .codespellrc"

@@ -14,6 +14,7 @@ from pathlib import Path
 import re
 import sys
 
+sys.dont_write_bytecode = True
 root = Path(sys.argv[1])
 spec = importlib.util.spec_from_file_location('writers', root / 'scripts/check-writer-workflows.py')
 module = importlib.util.module_from_spec(spec)

@@ -11,7 +11,10 @@ ci.yml:
     quality: {permissions: {contents: read}}
     security:
       permissions: {contents: read, checks: write, pull-requests: write}
-    shell-checks: {permissions: {contents: read}}
+    shell-checks:
+      permissions: {contents: read}
+      steps:
+        - run: ./scripts/test-writer-credentials.sh < /dev/null
     spell-check: {permissions: {contents: read}}
     version-increment: {permissions: {contents: read}}
     ci-required:
@@ -61,16 +64,6 @@ cargo-upgrade.yml:
       if: needs.upgrade.outputs.changed == 'true'
       timeout-minutes: 10
       steps:
-        - id: credential-check
-          env:
-            APP_CLIENT_ID: ${{ secrets.ACTIONS_PUSH_APP_CLIENT_ID }}
-            APP_PRIVATE_KEY: ${{ secrets.ACTIONS_PUSH_APP_PRIVATE_KEY }}
-          run: |
-            set -euo pipefail
-            if [[ -z "$APP_CLIENT_ID" || -z "$APP_PRIVATE_KEY" ]]; then
-              echo "::error::ACTIONS_PUSH_APP_CLIENT_ID and ACTIONS_PUSH_APP_PRIVATE_KEY are required"
-              exit 1
-            fi
         # Multiple comment lines and a name must not hide the action.
         # Inputs may be folded across physical lines.
         - name: Mint scoped token

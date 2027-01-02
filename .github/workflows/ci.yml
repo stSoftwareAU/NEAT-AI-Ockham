@@ -460,6 +460,19 @@ jobs:
       - name: Check the CI steps that refresh and run scripts/family-pins.sh
         run: ./scripts/test-family-pins-refresh.sh
 
+      - name: Set up Node for the App issuer contract tests
+        uses: actions/setup-node@8fccf151e3ba8038c300f83b40c8fd1e94f9c5ce  # v7.2.0
+        with:
+          node-version: "24.24.0"
+
+      - name: Install the workflow YAML parser
+        run: |
+          set -euo pipefail
+          pip install --user --only-binary=:all: --require-hashes -r .github/requirements/workflow-requirements.txt
+
+      - name: Check routine writer workflows and credential recovery
+        run: ./scripts/test-writer-credentials.sh < /dev/null
+
   spell-check:
     permissions:
       contents: read

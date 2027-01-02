@@ -75,9 +75,9 @@ def validate(documents):
             continue
         require(workflow.get("permissions") == {"contents": "read"}, filename,
                 "native workflow token must be contents: read")
-        require(not workflow.get("env") or not any(
-            "secrets." in str(v) for v in workflow["env"].values()), filename,
+        require(not secret_names(workflow.get("env", {})), filename,
             "workflow-wide secrets are forbidden")
+        require("ACTIONS_PUSH" not in secret_names(workflow), filename, "legacy ACTIONS_PUSH credential")
         jobs = workflow["jobs"]
         for name, job in jobs.items():
             location = f"{filename}/{name}"
@@ -107,6 +107,10 @@ def validate(documents):
             } and normalise(required.get("if")) == "always()", filename,
                 "ci-required must retain the complete dependency chain")
             writer = jobs.get("version-commit", {})
+            checks = jobs.get("shell-checks", {}).get("steps", [])
+            require(any(normalise(s.get("run", "")) == "./scripts/test-writer-credentials.sh</dev/null"
+                        and "if" not in s and "continue-on-error" not in s for s in checks),
+                    filename, "CI must run the workflow and credential fixtures")
             require(writer.get("needs") == "version-increment" and normalise(writer.get("if")) ==
                     "needs.version-increment.outputs.changed=='true'", filename, "version patch hand-over required")
             calls = [s for s in writer.get("steps", []) if str(s.get("uses", "")).startswith(BOT_PUSH)]
@@ -134,6 +138,7 @@ def validate(documents):
             require(len(calls) == 1, filename, "one canonical App token issuer required")
             if calls:
                 mint = calls[0]
+                require(mint.get("id") == "push-token", filename, "issuer output must feed publication")
                 require(same_mapping(mint.get("with"), {
                     "client-id": APP_INPUTS["app-client-id"], "private-key": APP_INPUTS["app-private-key"],
                     "repositories": "${{ github.event.repository.name }}",
@@ -150,6 +155,8 @@ def validate(documents):
                         filename, "fresh App token must immediately publish only dependency files to Develop")
 
         steps = writer.get("steps", [])
+        require(not secret_names(writer.get("env", {})), filename, "job-wide publication secrets are forbidden")
+        require("continue-on-error" not in writer, filename, "publication job must not hide failures")
         if filename == "ci.yml":
             guards = [s for s in steps if s.get("id") == "credential-check"]
             require(len(guards) == 1 and same_mapping(guards[0].get("env"), GUARD_ENV)
@@ -162,8 +169,15 @@ def validate(documents):
         for step in steps:
             require("if" not in step and "continue-on-error" not in step, filename,
                     "publication steps must not hide credential or push failures")
-            require(not str(step.get("uses", "")).startswith("./"), filename,
-                    "publication must not execute repository actions")
+            allowed_actions = ("actions/checkout@", "actions/download-artifact@", BOT_PUSH) if filename == "ci.yml" else (
+                "actions/checkout@", "actions/download-artifact@", APP_TOKEN, "peter-evans/create-pull-request@"
+            )
+            if "uses" in step:
+                require(str(step["uses"]).startswith(allowed_actions), filename,
+                        "publication must use trusted actions, without executing repository actions")
+            else:
+                require(step.get("id") == ("credential-check" if filename == "ci.yml" else "apply-patch"), filename,
+                        "publication must not execute preparation or repository scripts")
         for name, job in jobs.items():
             if job is not writer:
                 require(not any(n.startswith("ACTIONS_PUSH_APP_") for n in secret_names(job)), f"{filename}/{name}",

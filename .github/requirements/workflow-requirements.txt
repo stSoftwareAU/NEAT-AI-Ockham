@@ -1,4 +1,5 @@
 # YAML parser for workflow validation; wheels for supported Python platforms.
+--only-binary=:all:
 PyYAML==6.0.5 \
     --hash=sha256:7ee8c95b9882fd00cc32ef3bb61a1cce63d373f70ccc486b669ae2b97a87516e \
     --hash=sha256:4669bbe5e38dc123de3f08337093f3e611152519c271209ba8fcd3d7ffc5e783 \

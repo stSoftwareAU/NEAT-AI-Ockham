@@ -3131,10 +3131,9 @@ riding the same commit as the version bump. That job fails when core's file
 cannot be fetched (Issue #209).
 
 A refreshed copy is linted and contract-tested **inside the refreshing step**,
-before it is committed: a push made with the default `GITHUB_TOKEN` starts no
-new workflow run, so the `shell-checks` job of the *same* run only ever sees the
-pre-refresh checkout. Gating the new bytes where they are fetched is what keeps
-"the CI lints the copied script" true rather than aspirational.
+before it is committed. This run's `shell-checks` job sees the original SHA;
+the App push starts another run on the updated head. Gating new bytes where
+they arrive also rejects a broken refresh before committing it.
 
 That step runs core's file before anyone here has reviewed it, so
 `version-increment` can only read the repository. It hands its change over as a
@@ -3142,6 +3141,58 @@ patch, and the separate `version-commit` job, which holds the push token and
 runs none of the scripts, commits it through
 core's shared [`bot-push`](https://github.com/stSoftwareAU/NEAT-AI-core/tree/Develop/.github/actions/bot-push) action,
 which fails the job when GitHub refuses the push.
+
+### Routine writer credentials
+
+The weekly `cargo-upgrade.yml` run (Monday at 06:00 UTC, with optional manual
+dispatch) prepares dependency changes with a read-only native token and applies
+the existing 24-hour dependency quarantine. A separate publication job accepts
+only `Cargo.toml`, `ockham/Cargo.toml` and `Cargo.lock`, then mints a short-lived
+App token to open the `chore/cargo-upgrade` PR against `Develop`.
+
+The `version-commit` job likewise uses a read-only native token and the canonical
+`bot-push` action for its restricted patch. It disables native-token fallback
+and supplies no PAT. App-created PRs and pushes can trigger the normal
+`pull_request` checks on the new head; `ci-required` retains both version jobs
+in its dependency chain. Preparation jobs run no code with the App configuration.
+
+Administrative bootstrap installs the existing push App for this repository
+with **Contents: read/write** and **Pull requests: read/write**, and makes
+`ACTIONS_PUSH_APP_CLIENT_ID` and `ACTIONS_PUSH_APP_PRIVATE_KEY` available as
+repository Actions secrets (or organisation secrets restricted to this
+repository). The version writer requests contents write only; the dependency
+publisher additionally requests PR write. Neither needs administration access.
+Dependabot-triggered runs need the same names in **Dependabot secrets**:
+[GitHub uses that secret store for those runs](https://docs.github.com/en/code-security/reference/supply-chain-security/troubleshoot-dependabot/dependabot-on-actions#accessing-secrets).
+Missing either value fails the version
+writer before the pinned action's historical Dependabot warning-and-success
+path; the dependency publisher's issuer also fails on missing configuration.
+No credential value or live provisioning is part of the code validation.
+
+Both publication jobs have a 10-minute limit. The canonical issuer mints a fresh,
+repository-scoped token immediately before publication on each job invocation,
+so it never carries an hour-long installation token through dependency builds
+or reuses an expired token on a later run. It retries server and network
+issuance faults up to three times. Permanent errors or exhausted retries fail
+the job without an ambient login; the issuer schedules token revocation at job
+completion. Administrative installation and key provisioning remain separate
+from routine renewal. No manual gate or dispatch is required for normal work.
+
+`scripts/check-writer-workflows.py` parses both writer workflows and validates
+the trigger, permission, patch and credential contracts. CI's `shell-checks`
+job and `quality.sh` run `scripts/test-writer-credentials.sh`: accepted/rejected
+YAML fixtures, real hand-over and credential-check steps, and the pinned
+issuer's shipped bundle with synthetic HTTP responses and an unregistered key
+generated in memory. The test preparation downloads public pinned action code;
+the issuer tests use no live credential or network. To run locally, install the
+YAML parser and use Node 24:
+
+```bash
+python3 -m pip install -r .github/requirements/workflow-requirements.txt
+./scripts/test-writer-credentials.sh < /dev/null
+```
+
+### Canonical script refresh boundaries
 
 Two carve-outs, both inherited from the job itself: `version-increment` is
 skipped on **fork** PRs (nothing here can push to a fork's branch), so a fork's copy is
@@ -3194,12 +3245,10 @@ moves it on to the latest release again. A pin that cannot be resolved fails the
 job and `ci-required` blocks the merge.
 
 A moved pin is **built and tested inside the move step**, before it is
-committed. It has to be: a push made with the default `GITHUB_TOKEN` starts no
-new workflow run, so the `quality` job of the same run only ever saw the
-pre-move checkout, and a breaking core release would otherwise land on the
-branch with `ci-required` already green and nothing having compiled it. Gating
-the new core where it arrives is what makes a deliberate upgrade unavoidable —
-the same reasoning the refreshed scripts above are linted in their own step.
+committed. This run's `quality` job sees the original SHA; the App push starts
+checks on the updated head. Testing the new core where it arrives rejects a
+breaking release before committing it, just as refreshed scripts are linted in
+their own step.
 
 See [CONTRIBUTING.md](CONTRIBUTING.md) for the local and CI quality gates.
 Ockham commit messages use the **🪒** prefix.
