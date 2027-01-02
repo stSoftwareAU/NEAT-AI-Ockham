@@ -3130,10 +3130,11 @@ it in core, and the `version-increment` job refreshes the copy on the next PR,
 riding the same commit as the version bump. That job fails when core's file
 cannot be fetched (Issue #209).
 
-A refreshed copy is linted and contract-tested **inside the refreshing step**,
-before it is committed. This run's `shell-checks` job sees the original SHA;
-the App push starts another run on the updated head. Gating new bytes where
-they arrive also rejects a broken refresh before committing it.
+A refreshed copy is linted and contract-tested **in the step straight after the
+one that fetches it**, before anything else runs or commits it. This run's
+`shell-checks` job sees the original SHA; the App push starts another run on the
+updated head. Gating new bytes where they arrive also rejects a broken refresh
+before committing it.
 
 That step runs core's file before anyone here has reviewed it, so
 `version-increment` can only read the repository. It hands its change over as a

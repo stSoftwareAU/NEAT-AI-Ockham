@@ -218,14 +218,21 @@ jobs:
               cp "$fetched" "scripts/${helper}"
               chmod +x "scripts/${helper}"
             fi
-            shellcheck --severity=warning -s bash "scripts/${helper}"
           done
+
+      # A step of its own, reading only the checkout, so it also runs outside
+      # Actions: the pre-push gate replays every ShellCheck step (Issue #357).
+      - name: Check the refreshed scripts/runlib.sh
+        run: |
+          set -euo pipefail
+          shellcheck --severity=warning -s bash scripts/cargo-build-cleanup.sh scripts/runlib.sh
           ./scripts/test-runlib.sh </dev/null
 
       - name: Refresh scripts/family-pins.sh from NEAT-AI-core
         # Copied byte-for-byte from NEAT-AI-core `Develop` exactly as
         # `runlib.sh` is (NEAT-AI-core#681), and never edited here. The new
-        # bytes are gated where they arrive; this run checks the original SHA.
+        # bytes are gated by the next step, before anything else here runs or
+        # commits them; this run's `shell-checks` job checks the original SHA.
         # The App push then starts checks on the updated head (Issue #357).
         env:
           CORE_REF: Develop
@@ -251,6 +258,10 @@ jobs:
           echo "Refreshing scripts/family-pins.sh from ${CORE_REPO}@${CORE_REF}"
           cp "$fetched" scripts/family-pins.sh
           chmod +x scripts/family-pins.sh
+
+      - name: Check the refreshed scripts/family-pins.sh
+        run: |
+          set -euo pipefail
           shellcheck --severity=warning -s bash scripts/family-pins.sh
           ./scripts/test-family-pins.sh </dev/null
 

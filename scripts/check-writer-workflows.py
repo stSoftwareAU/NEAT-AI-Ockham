@@ -107,6 +107,20 @@ def validate(documents):
                 "version-increment", "version-commit"
             } and normalise(required.get("if")) == "always()", filename,
                 "ci-required must retain the complete dependency chain")
+            increment = jobs.get("version-increment")
+            prepared = increment.get("steps") if isinstance(increment, dict) else None
+            prepared = [s if isinstance(s, dict) else {} for s in prepared] if isinstance(prepared, list) else []
+            for script, contract in (("scripts/runlib.sh", "./scripts/test-runlib.sh"),
+                                     ("scripts/family-pins.sh", "./scripts/test-family-pins.sh")):
+                found = [i for i, s in enumerate(prepared)
+                         if s.get("name") == f"Refresh {script} from NEAT-AI-core"]
+                check = prepared[found[0] + 1] if len(found) == 1 and found[0] + 1 < len(prepared) else {}
+                run = str(check.get("run", ""))
+                require(check.get("name") == f"Check the refreshed {script}"
+                        and "shellcheck " in run and contract in run
+                        and not check.keys() & {"if", "continue-on-error", "env"}
+                        and "RUNNER_TEMP" not in run and "${{" not in run,
+                        filename, f"refreshed {script} must be checked by the next step, without workflow-only inputs")
             writer = jobs.get("version-commit", {})
             checks = jobs.get("shell-checks", {}).get("steps", [])
             require(any(normalise(s.get("run", "")) == 'set-euopipefail./scripts/prepare-writer-test-provider.sh>"$RUNNER_TEMP/writer-app-token.cjs"'

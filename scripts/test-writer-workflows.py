@@ -55,6 +55,30 @@ class WorkflowTests(unittest.TestCase):
                 change(fixture)
                 self.rejected(fixture, reason)
 
+    def test_refreshed_scripts_are_checked_by_the_next_step(self):
+        def drop(text):
+            return lambda steps, at: steps[at].update(
+                run="\n".join(line for line in steps[at]["run"].splitlines() if text not in line))
+
+        changes = {
+            "removed": lambda steps, at: steps.pop(at),
+            "not next": lambda steps, at: steps.insert(at, {"run": "echo between"}),
+            "conditional": lambda steps, at: steps[at].update({"if": "false"}),
+            "allowed to fail": lambda steps, at: steps[at].update({"continue-on-error": "true"}),
+            "needs RUNNER_TEMP": lambda steps, at: steps[at].update(
+                run=steps[at]["run"] + 'cat "$RUNNER_TEMP/x"\n'),
+            "no shellcheck": drop("shellcheck "),
+            "no contract test": drop("./scripts/test-"),
+        }
+        for script in ["scripts/runlib.sh", "scripts/family-pins.sh"]:
+            for label, change in changes.items():
+                with self.subTest(script=script, change=label):
+                    fixture = deepcopy(self.fixture)
+                    steps = fixture["ci.yml"]["jobs"]["version-increment"]["steps"]
+                    names = [step.get("name") for step in steps]
+                    change(steps, names.index(f"Check the refreshed {script}"))
+                    self.rejected(fixture, f"refreshed {script} must be checked by the next step")
+
     def test_minimal_rights_separation_and_short_lifetime(self):
         for file, workflow in self.fixture.items():
             for name in workflow["jobs"]:

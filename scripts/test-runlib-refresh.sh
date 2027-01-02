@@ -3,17 +3,21 @@
 #
 # The step is the only thing standing between NEAT-AI-core's `Develop` and a
 # commit on this repository's PR branch, so its failure paths are worth more
-# than a reading of the YAML. The step's own `run:` body is lifted out of
-# `.github/workflows/ci.yml` and executed against a `gh` shim — no network, no
-# token, nothing fetched — over a throwaway fixture repository.
+# than a reading of the YAML. The refresh step's own `run:` body, and that of the
+# check step after it, are lifted out of `.github/workflows/ci.yml` and executed
+# as the runner does — separate processes, the check only after a successful
+# refresh — against a `gh` shim (no network, no token, nothing fetched) over a
+# throwaway fixture repository. The check runs without the workflow-only
+# variables, so it cannot come to depend on them (Issue #357).
 #
 # What it pins:
 #   * an unfetchable file fails the step and leaves the local copy alone;
 #   * a body that is not a script fails the step and leaves the copy alone;
 #   * a differing, healthy copy is installed;
 #   * an identical copy is left alone;
-#   * a copy that is valid bash but breaks the install contract fails the step
-#     — the gate that stops ungated bytes riding the job's commit.
+#   * a copy that is valid bash but breaks the install contract fails the job
+#     in the check step — the gate that stops ungated bytes riding the job's
+#     commit.
 set -euo pipefail
 
 SCRIPT_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
@@ -39,11 +43,11 @@ assert_eq() {
   fi
 }
 
-# The `run:` body of the refresh step, dedented to column 0 — the same lines
-# the runner executes.
+# The `run:` body of the step named $2 in workflow $1, dedented to column 0 —
+# the same lines the runner executes.
 extract_step() {
-  awk '
-    /^      - name: Refresh scripts\/runlib.sh from NEAT-AI-core$/ { found = 1; next }
+  awk -v want="      - name: $2" '
+    $0 == want { found = 1; next }
     !found { next }
     !collecting && /^        run: \|$/ { collecting = 1; next }
     !collecting { next }
@@ -53,16 +57,23 @@ extract_step() {
   ' "$1"
 }
 
-STEP="${WORK_DIR}/step.sh"
-extract_step "${WORKFLOW}" >"${STEP}"
-if [[ ! -s "${STEP}" ]]; then
-  echo "FAIL: could not extract the refresh step from ${WORKFLOW}" >&2
-  exit 2
-fi
-bash -n "${STEP}" || {
-  echo "FAIL: the extracted refresh step is not valid bash" >&2
-  exit 2
+extract_to() {
+  local dest="$1" name="$2"
+  extract_step "${WORKFLOW}" "${name}" >"${dest}"
+  if [[ ! -s "${dest}" ]]; then
+    echo "FAIL: could not extract the step '${name}' from ${WORKFLOW}" >&2
+    exit 2
+  fi
+  bash -n "${dest}" || {
+    echo "FAIL: the extracted step '${name}' is not valid bash" >&2
+    exit 2
+  }
 }
+
+REFRESH_STEP="${WORK_DIR}/refresh.sh"
+CHECK_STEP="${WORK_DIR}/check.sh"
+extract_to "${REFRESH_STEP}" "Refresh scripts/runlib.sh from NEAT-AI-core"
+extract_to "${CHECK_STEP}" "Check the refreshed scripts/runlib.sh"
 
 # A `gh` that prints the file $1 instead of fetching it, or fails when $1 is
 # the literal `FAIL`. Nothing here touches the network.
@@ -108,7 +119,9 @@ run_step() {
       RUNNER_TEMP="${WORK_DIR}" \
       CORE_REF=Develop \
       CORE_REPO=stSoftwareAU/NEAT-AI-core \
-      bash "${STEP}"
+      bash "${REFRESH_STEP}" &&
+      : >"${WORK_DIR}/${name}.refreshed" &&
+      env -u RUNNER_TEMP -u CORE_REF -u CORE_REPO bash "${CHECK_STEP}"
   ) >"${WORK_DIR}/${name}.out" 2>"${WORK_DIR}/${name}.err"
 }
 
@@ -154,13 +167,16 @@ assert_eq "an identical copy is reported as already matching" "0" \
   "$(grep -q 'already matches' "${WORK_DIR}/identical.out"; echo $?)"
 
 echo ""
-echo "=== valid bash that breaks the install contract fails the step ==="
+echo "=== valid bash that breaks the install contract fails the job ==="
 DIR="$(new_fixture contract)"
 BEFORE_CANONICAL="$(cksum <"${CANONICAL}")"
 printf '#!/usr/bin/env bash\n# parses, installs nothing\nset -euo pipefail\nexit 0\n' \
   >"${WORK_DIR}/contract.payload"
 run_step "${DIR}" "${WORK_DIR}/contract.payload" contract && RC=0 || RC=$?
-assert_eq "a contract-breaking copy fails the step" "1" "${RC}"
+assert_eq "a contract-breaking copy fails the job" "1" "${RC}"
+REFRESHED=no
+[[ -f "${WORK_DIR}/contract.refreshed" ]] && REFRESHED=yes
+assert_eq "the refresh step passes, so the check step is what refuses" "yes" "${REFRESHED}"
 assert_eq "the failure is the contract test, not the fetch" "0" \
   "$(grep -q 'FAIL: up-to-date' "${WORK_DIR}/contract.out"; echo $?)"
 assert_eq "the repository's own canonical copy is untouched by these tests" \
