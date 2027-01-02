@@ -118,7 +118,7 @@ class WorkflowTests(unittest.TestCase):
         for key, value in [("push-pat", ""), ("allow-github-token", "true"),
                            ("app-client-id", ""), ("app-private-key", "${{ secrets.WRONG }}")]:
             fixture = deepcopy(self.fixture)
-            fixture["ci.yml"]["jobs"]["version-commit"]["steps"][1]["with"][key] = value
+            fixture["ci.yml"]["jobs"]["version-commit"]["steps"][0]["with"][key] = value
             self.rejected(fixture, "fallback" if key in ("push-pat", "allow-github-token") else "App configuration")
 
     def test_missing_credentials_cannot_be_hidden_for_dependabot(self):
@@ -127,13 +127,25 @@ class WorkflowTests(unittest.TestCase):
                 fixture = deepcopy(self.fixture)
                 fixture["cargo-upgrade.yml"]["jobs"]["open-pull-request"]["steps"][index][key] = value
                 self.rejected(fixture, "hide credential")
+        for label, change in {
+            "removed": lambda steps: steps.pop(1),
+            "not next": lambda steps: steps.insert(1, {"uses": "actions/checkout@v5"}),
+            "before the push": lambda steps: steps.reverse(),
+            "unnamed push": lambda steps: steps[0].pop("id"),
+            "other result": lambda steps: steps[1]["env"].update(PUSHED="true"),
+        }.items():
+            with self.subTest(change=label):
+                fixture = deepcopy(self.fixture)
+                change(fixture["ci.yml"]["jobs"]["version-commit"]["steps"])
+                self.rejected(fixture, "including Dependabot")
         fixture = deepcopy(self.fixture)
-        fixture["ci.yml"]["jobs"]["version-commit"]["steps"].pop(0)
-        self.rejected(fixture, "including Dependabot")
+        fixture["ci.yml"]["jobs"]["version-commit"]["steps"][1]["env"]["KEY"] = (
+            "${{ secrets.ACTIONS_PUSH_APP_PRIVATE_KEY }}")
+        self.rejected(fixture, "only the bot-push inputs")
 
     def test_restricted_patch_and_publication(self):
         fixture = deepcopy(self.fixture)
-        fixture["ci.yml"]["jobs"]["version-commit"]["steps"][1]["with"]["add-paths"] += " .github/workflows/ci.yml"
+        fixture["ci.yml"]["jobs"]["version-commit"]["steps"][0]["with"]["add-paths"] += " .github/workflows/ci.yml"
         self.rejected(fixture, "version patch paths")
         for key, value in [("token", "${{ github.token }}"), ("base", "main"), ("add-paths", ".")]:
             fixture = deepcopy(self.fixture)
@@ -173,10 +185,6 @@ class WorkflowTests(unittest.TestCase):
             target = fixture["ci.yml"] if level == "workflow" else fixture["ci.yml"]["jobs"]["version-commit"]
             target["env"] = {"KEY": "${{ secrets['ACTIONS_PUSH_APP_PRIVATE_KEY'] }}"}
             self.rejected(fixture, "secrets are forbidden")
-        fixture = deepcopy(self.fixture)
-        steps = fixture["ci.yml"]["jobs"]["version-commit"]["steps"]
-        steps.reverse()
-        self.rejected(fixture, "before bot-push")
 
     def test_live_aggregator_surfaces_failed_writers(self):
         job = writers.load_workflows(ROOT)["ci.yml"]["jobs"]["ci-required"]
@@ -244,27 +252,23 @@ class WorkflowTests(unittest.TestCase):
             self.assertIn("dependency patch changes no permitted file", result.stdout + result.stderr)
             self.assertEqual((only_forbidden / "unrelated.txt").read_text(), "before\n")
 
-    def test_live_credential_guards_fail_for_each_missing_input_and_actor(self):
-        for file in ["ci.yml"]:
-            job = writers.load_workflows(ROOT)[file]["jobs"]["version-commit"]
-            guards = [s for s in job["steps"] if s.get("id") == "credential-check"]
-            self.assertEqual(len(guards), 1, f"{file}: missing executable credential guard")
-            for actor in ["dependabot[bot]", "github-actions[bot]", "maintainer"]:
-                for client, key in [("fixture-client", "fixture-key"), ("", "fixture-key"),
-                                    ("fixture-client", ""), ("", "")]:
-                    with self.subTest(file=file, actor=actor, client=bool(client), key=bool(key)):
-                        result = subprocess.run(["bash", "-c", guards[0]["run"]],
-                                                env={"PATH": "/usr/bin:/bin", "GITHUB_ACTOR": actor,
-                                                     "APP_CLIENT_ID": client, "APP_PRIVATE_KEY": key},
-                                                input="", capture_output=True, text=True, timeout=5)
-                        if client and key:
-                            self.assertEqual(result.returncode, 0, result.stderr)
-                        else:
-                            self.assertNotEqual(result.returncode, 0)
-                            self.assertIn("::error::", result.stdout + result.stderr)
-                            self.assertIn("ACTIONS_PUSH_APP_", result.stdout + result.stderr)
-                        self.assertNotIn("fixture-key", result.stdout + result.stderr)
-
+    def test_live_push_check_fails_only_an_unpushed_dependabot_run(self):
+        job = writers.load_workflows(ROOT)["ci.yml"]["jobs"]["version-commit"]
+        checks = [s for s in job["steps"] if s.get("id") == "push-check"]
+        self.assertEqual(len(checks), 1, "ci.yml: missing executable push check")
+        for actor in ["dependabot[bot]", "github-actions[bot]", "maintainer"]:
+            for pushed in ["true", "false", ""]:
+                with self.subTest(actor=actor, pushed=pushed):
+                    result = subprocess.run(["bash", "-c", checks[0]["run"]],
+                                            env={"PATH": "/usr/bin:/bin", "GITHUB_ACTOR": actor,
+                                                 "PUSHED": pushed},
+                                            input="", capture_output=True, text=True, timeout=5)
+                    if actor == "dependabot[bot]" and pushed != "true":
+                        self.assertNotEqual(result.returncode, 0)
+                        self.assertIn("::error::", result.stdout + result.stderr)
+                        self.assertIn("ACTIONS_PUSH_APP_", result.stdout + result.stderr)
+                    else:
+                        self.assertEqual(result.returncode, 0, result.stderr)
 
 if __name__ == "__main__":
     unittest.main()

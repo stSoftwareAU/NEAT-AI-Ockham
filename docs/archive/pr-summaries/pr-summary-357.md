@@ -23,6 +23,22 @@ quarantine and the `ci-required` chain are unchanged.
 
 Closes #357
 
+## Owner approval needed
+
+One job reads two stored secrets that it did not read before. Review treats this
+as blocking until the owner approves it out of band, and no push can clear it.
+
+- **Job:** `open-pull-request` in `cargo-upgrade.yml`.
+- **Secrets:** `ACTIONS_PUSH_APP_CLIENT_ID` and `ACTIONS_PUSH_APP_PRIVATE_KEY`,
+  passed only to `actions/create-github-app-token`.
+- **Why:** issue #357 requires downstream checks to start on the bot-created PR
+  without manual approval, and removes the shared `ACTIONS_PUSH` credential. The
+  job's own `GITHUB_TOKEN` cannot meet the first requirement. The minted token
+  is limited to this repository, with contents and pull-request write.
+
+`version-commit` in `ci.yml` needs no new approval: it passes the two secrets
+only to `bot-push`, as `Develop` already does.
+
 ## Spec
 
 ### Intent and Rationale
@@ -40,18 +56,24 @@ Closes #357
 - The token is minted after preparation, in a job limited to ten minutes, so no
   credential spans a dependency build or a later run. The issuer retries server
   and network faults three times; a permanent refusal fails at once.
-- The pinned `bot-push` warns and succeeds on a Dependabot run without secrets.
-  The caller's `credential-check` step fails before that path. No shared action
-  is copied here.
+- Without an App token the pinned `bot-push` fails the job for every actor but
+  Dependabot, where it warns and succeeds with `pushed=false`. The caller's
+  `push-check` step fails that Dependabot run from the `pushed` output, so it
+  reads no secret. No shared action is copied here.
+- A Dependabot run whose head branch is deleted mid-job also reports
+  `pushed=false`, so it fails the same step. Other actors keep the action's
+  notice.
+- For other actors the failure message is the pinned action's own, which also
+  names the `ACTIONS_PUSH` input that this caller no longer passes.
 - Each refreshed script is still checked before anything else in the job runs or
   commits it. The family-pins contract test now also runs when the copy already
   matches core; before, that case exited early.
 - App installation and key provisioning stay separate from this change, as the
   issue asks. README lists the secret names, including the Dependabot store.
 - The first CI run failed `Commit the Version Increment` because the App inputs
-  were not available to it. The guard is left as it is. The pin and version
-  change was made here with the job's own `scripts/family-pins.sh` and
-  `scripts/auto-version.sh`, so the job has nothing left to commit on this PR.
+  were not available to it. The pin and version change was made here with the
+  job's own `scripts/family-pins.sh` and `scripts/auto-version.sh`, and CI on
+  head `886d810` skipped `version-commit`.
 
 ### Undiscoverable Facts
 
@@ -79,36 +101,21 @@ flowchart LR
     C --> D[Fresh repository-scoped App token]
     D --> E[Version push or Develop dependency PR]
     E --> F[Automatic PR checks on updated head]
-    C --> G[Missing configuration fails]
-    D --> H[Refusal or exhausted retry fails]
+    D --> G[Missing configuration, refusal or exhausted retry fails]
 ```
 
-- The initial implementation's `./quality.sh < /dev/null` passed with neat-core v0.51.10,
-  including Clippy, the workspace tests, cargo-deny, actionlint and Markdown
-  lint.
-- During PR #359 feedback, `timeout 1200 ./quality.sh < /dev/null` failed at
-  Markdown lint: `.git/graft/ockham/build.md:3:60` reports MD033. The scan
-  includes worker-generated Graft Markdown under `.git/`; no repository lint
-  exclusions were added. Later gate stages were not reached in this run.
-- Feedback checks passed: `scripts/test-writer-credentials.sh` against the
-  prepared pinned issuer bundle, `actionlint`, `scripts/spell-check.sh`,
-  `git diff --check`, and `markdownlint-cli2 --no-globs CONTRIBUTING.md
-  docs/archive/pr-summaries/pr-summary-357.md`. CONTRIBUTING's Prerequisites
-  and Local gate sections now include the writer-test requirements already
-  documented in README's Routine writer credentials section.
-- The `version-increment` job's pin, bump and preparation steps were replayed
-  from `ci.yml` on a throwaway commit of this change. They reported nothing to
-  commit and set no `changed` output, so `version-commit` is skipped. The
-  canonical scripts matched core `Develop` at the same time.
-- The worker's own `runAffectedShellcheckChecks` was run against this branch: it
-  failed with `line 4: RUNNER_TEMP: unbound variable` before the step split and
-  passes after it, running all three ShellCheck steps.
-- The fleet's 15 file-scoped workflow checks report nothing on either workflow;
-  a deliberately unpinned copy was reported, so the run was not vacuous.
-- The core, App issuer, download-artifact and setup-node pins were re-resolved
-  from their tags and match.
-- PyYAML 6.0.5 was published on 2026-12-15 and is not yanked; every pinned hash
-  is on PyPI, and OSV lists no advisory for it.
+- `./quality.sh < /dev/null` passed with this change, including the writer tests,
+  codespell, Markdown lint, actionlint, cargo-deny, Clippy, the workspace tests
+  and the documentation build.
+- The validator reports 22 diagnostics on the `Develop` copies of the two
+  workflows and none on this branch. On the copies at head `886d810`, which had
+  the pre-push secret guard, it reports 3.
+- The initial implementation also ran the worker's
+  `runAffectedShellcheckChecks`: it failed with
+  `line 4: RUNNER_TEMP: unbound variable` before the step split and passed after
+  it.
+- The initial implementation re-resolved the core, App issuer, download-artifact
+  and setup-node pins from their tags.
 - Issue numbers cited as provenance:
   - #209: Adopt the canonical NEAT-AI-core runlib.sh, refreshed by the existing
     version-increment job
@@ -121,17 +128,16 @@ flowchart LR
 
 - `scripts/test-writer-workflows.py` (new): 15 tests passed. They cover
   triggers, the gating chain, permissions, App scope, fallback expressions,
-  hidden failures and the order of the refresh checks. They also run the live
-  hand-over, credential-check and `ci-required` steps, with refused and allowed
-  cases.
+  hidden failures, the order of the refresh checks, and that `version-commit`
+  passes the App secrets only to `bot-push` and checks its result next. They also
+  run the live hand-over, push-check and `ci-required` steps, with refused and
+  allowed cases.
 - `test_refreshed_scripts_are_checked_by_the_next_step` was seen failing in all
   14 cases before its rule was added to `scripts/check-writer-workflows.py`.
-- `scripts/test-app-token.mjs` (new): passed against the pinned issuer's shipped
-  bundle with simulated HTTP. It covers scope, renewal, recovery, exhausted
-  retries, permanent refusal and missing configuration. It pins upstream
-  behaviour, so it was never red.
-- Validator corpus: 22 expected diagnostics on the base copies of the two
-  workflows, none on this branch.
+- `scripts/test-app-token.mjs` (new): 7 tests passed against the pinned issuer's
+  shipped bundle with simulated HTTP. It covers scope, renewal, recovery,
+  exhausted retries, permanent refusal and missing configuration. It pins
+  upstream behaviour, so it was never red.
 - `scripts/test-runlib-refresh.sh` (edited): 15 assertions passed.
   `scripts/test-family-pins-refresh.sh` (edited): 24 passed. Both now run the
   refresh step and then the check step, as the runner does, with `RUNNER_TEMP`,
@@ -146,8 +152,10 @@ flowchart LR
 ## Not checked
 
 - Live App issuance, a real App-written push and the checks it starts.
-- The CI `pip install` step locally: this container has PyYAML but no `pip`.
-  The `Shell Script Quality` job that runs it passed on the first CI run.
+- A live Dependabot run. The `pushed=false` path was read from the pinned
+  action's source.
+- The CI `pip install` step locally. The `Shell Script Quality` job that runs it
+  passed on head `886d810`.
 - The real-scorer tests against neat-core v0.51.10: no `rust_scorer` build is
   available here, so they skip.
-- GitHub-hosted CI on the head carrying the pin and version change.
+- GitHub-hosted CI on the head carrying this change.

@@ -46,17 +46,8 @@ ci.yml:
       if: needs.version-increment.outputs.changed == 'true'
       timeout-minutes: 10
       steps:
-        - id: credential-check
-          env:
-            APP_CLIENT_ID: ${{ secrets.ACTIONS_PUSH_APP_CLIENT_ID }}
-            APP_PRIVATE_KEY: ${{ secrets.ACTIONS_PUSH_APP_PRIVATE_KEY }}
-          run: |
-            set -euo pipefail
-            if [[ -z "$APP_CLIENT_ID" || -z "$APP_PRIVATE_KEY" ]]; then
-              echo "::error::ACTIONS_PUSH_APP_CLIENT_ID and ACTIONS_PUSH_APP_PRIVATE_KEY are required"
-              exit 1
-            fi
-        - uses: stSoftwareAU/NEAT-AI-core/.github/actions/bot-push@abb24d372963153100ef53f6a59fb526aba66614  # v0.51.10
+        - id: push
+          uses: stSoftwareAU/NEAT-AI-core/.github/actions/bot-push@abb24d372963153100ef53f6a59fb526aba66614  # v0.51.10
           with:
             app-client-id: ${{ secrets.ACTIONS_PUSH_APP_CLIENT_ID }}
             app-private-key: ${{ secrets.ACTIONS_PUSH_APP_PRIVATE_KEY }}
@@ -65,6 +56,15 @@ ci.yml:
             add-paths: >-
               ockham/Cargo.toml Cargo.lock scripts/runlib.sh scripts/family-pins.sh
               scripts/cargo-build-cleanup.sh
+        - id: push-check
+          env:
+            PUSHED: ${{ steps.push.outputs.pushed }}
+          run: |
+            set -euo pipefail
+            if [[ "$GITHUB_ACTOR" == "dependabot[bot]" && "$PUSHED" != "true" ]]; then
+              echo "::error::bot-push pushed nothing on this Dependabot run"
+              exit 1
+            fi
 cargo-upgrade.yml:
   on:
     schedule: [{cron: '0 6 * * 1'}]

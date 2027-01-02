@@ -32,10 +32,7 @@ APP_INPUTS = {
     "app-client-id": "${{ secrets.ACTIONS_PUSH_APP_CLIENT_ID }}",
     "app-private-key": "${{ secrets.ACTIONS_PUSH_APP_PRIVATE_KEY }}",
 }
-GUARD_ENV = {
-    "APP_CLIENT_ID": APP_INPUTS["app-client-id"],
-    "APP_PRIVATE_KEY": APP_INPUTS["app-private-key"],
-}
+PUSH_CHECK_ENV = {"PUSHED": "${{ steps.push.outputs.pushed }}"}
 SECRET_REF = re.compile(
     r"secrets\s*(?:\.\s*([A-Za-z_][A-Za-z_0-9]*)|\[\s*['\"]([^'\"]+)['\"]\s*\])",
     re.IGNORECASE,
@@ -176,11 +173,13 @@ def validate(documents):
         require(not secret_names(writer.get("env", {})), filename, "job-wide publication secrets are forbidden")
         require("continue-on-error" not in writer, filename, "publication job must not hide failures")
         if filename == "ci.yml":
-            guards = [s for s in steps if s.get("id") == "credential-check"]
-            require(len(guards) == 1 and same_mapping(guards[0].get("env"), GUARD_ENV)
-                    and bool(guards[0].get("run")) and calls
-                    and steps.index(guards[0]) < steps.index(calls[0]), filename,
-                    "explicit credential check required before bot-push, including Dependabot")
+            index = steps.index(calls[0]) if calls else len(steps)
+            check = steps[index + 1] if index + 1 < len(steps) else {}
+            require(bool(calls) and calls[0].get("id") == "push" and check.get("id") == "push-check"
+                    and same_mapping(check.get("env"), PUSH_CHECK_ENV) and bool(check.get("run")),
+                    filename, "bot-push result must be checked by the next step, including Dependabot")
+            require(not any(secret_names(s) for s in steps if s not in calls), filename,
+                    "App configuration must reach only the bot-push inputs")
         require(isinstance(writer.get("timeout-minutes"), str)
                 and writer["timeout-minutes"].isdigit() and 0 < int(writer["timeout-minutes"]) <= 10,
                 filename, "publication must finish within 10 minutes of fresh issuance")
@@ -194,7 +193,7 @@ def validate(documents):
                 require(str(step["uses"]).startswith(allowed_actions), filename,
                         "publication must use trusted actions, without executing repository actions")
             else:
-                require(step.get("id") == ("credential-check" if filename == "ci.yml" else "apply-patch"), filename,
+                require(step.get("id") == ("push-check" if filename == "ci.yml" else "apply-patch"), filename,
                         "publication must not execute preparation or repository scripts")
         for name, job in jobs.items():
             if job is not writer:

@@ -3165,9 +3165,11 @@ repository). The version writer requests contents write only; the dependency
 publisher additionally requests PR write. Neither needs administration access.
 Dependabot-triggered runs need the same names in **Dependabot secrets**:
 [GitHub uses that secret store for those runs](https://docs.github.com/en/code-security/reference/supply-chain-security/troubleshoot-dependabot/dependabot-on-actions#accessing-secrets).
-Missing either value fails the version
-writer before the pinned action's historical Dependabot warning-and-success
-path; the dependency publisher's issuer also fails on missing configuration.
+Without either value the pinned
+`bot-push` action fails the version writer itself, except on a Dependabot run,
+where it warns and succeeds without pushing; the next step reads its `pushed`
+output and fails that run. The dependency publisher's issuer also fails on
+missing configuration.
 No credential value or live provisioning is part of the code validation.
 
 Both publication jobs have a 10-minute limit. The canonical issuer mints a fresh,
@@ -3182,7 +3184,7 @@ from routine renewal. No manual gate or dispatch is required for normal work.
 `scripts/check-writer-workflows.py` parses both writer workflows and validates
 the trigger, permission, patch and credential contracts. CI's `shell-checks`
 job and `quality.sh` run `scripts/test-writer-credentials.sh`: accepted/rejected
-YAML fixtures, real hand-over and credential-check steps, and the pinned
+YAML fixtures, real hand-over and push-check steps, and the pinned
 issuer's shipped bundle with synthetic HTTP responses and an unregistered key
 generated in memory. `scripts/prepare-writer-test-provider.sh` downloads public
 pinned action code as a separate preparation command; the test runner uses no

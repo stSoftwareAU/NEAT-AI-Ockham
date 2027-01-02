@@ -382,21 +382,8 @@ jobs:
           fetch-depth: 0
           persist-credentials: false
 
-      # The pinned action historically succeeds without pushing on Dependabot
-      # when secrets are absent. Fail before entering that path for every actor.
-      - name: Require the repository push App configuration
-        id: credential-check
-        env:
-          APP_CLIENT_ID: ${{ secrets.ACTIONS_PUSH_APP_CLIENT_ID }}
-          APP_PRIVATE_KEY: ${{ secrets.ACTIONS_PUSH_APP_PRIVATE_KEY }}
-        run: |
-          set -euo pipefail
-          if [[ -z "$APP_CLIENT_ID" || -z "$APP_PRIVATE_KEY" ]]; then
-            echo "::error::ACTIONS_PUSH_APP_CLIENT_ID and ACTIONS_PUSH_APP_PRIVATE_KEY are required, including for Dependabot runs"
-            exit 1
-          fi
-
       - name: Commit and push the bump, the pin and any refresh
+        id: push
         uses: stSoftwareAU/NEAT-AI-core/.github/actions/bot-push@abb24d372963153100ef53f6a59fb526aba66614  # v0.51.10
         with:
           branch: ${{ github.event.pull_request.head.ref }}
@@ -411,6 +398,20 @@ jobs:
           app-client-id: ${{ secrets.ACTIONS_PUSH_APP_CLIENT_ID }}
           app-private-key: ${{ secrets.ACTIONS_PUSH_APP_PRIVATE_KEY }}
           allow-github-token: "false"
+
+      # Without the App configuration the pinned action fails for every actor
+      # but Dependabot, where it warns and succeeds without pushing. Read what
+      # it reports, so this step needs no credential of its own.
+      - name: Require the commit to have been pushed on Dependabot runs
+        id: push-check
+        env:
+          PUSHED: ${{ steps.push.outputs.pushed }}
+        run: |
+          set -euo pipefail
+          if [[ "$GITHUB_ACTOR" == "dependabot[bot]" && "$PUSHED" != "true" ]]; then
+            echo "::error::bot-push pushed nothing on this Dependabot run; check that ACTIONS_PUSH_APP_CLIENT_ID and ACTIONS_PUSH_APP_PRIVATE_KEY are in the Dependabot secret store"
+            exit 1
+          fi
 
   shell-checks:
     permissions:
