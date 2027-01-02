@@ -11,6 +11,8 @@ gone from `cargo-upgrade.yml` and `ci.yml`.
   on Dependabot runs. Every job declares its own minimal native permissions.
 - The ShellCheck and contract test of each refreshed canonical script moved from
   the fetching step into the next step.
+- CONTRIBUTING lists Python/PyYAML and Node 24 prerequisites for the writer tests,
+  matching README's Routine writer credentials section.
 - The `neat-core` and `neat-cli` pins move from v0.51.8 to v0.51.10, with
   `Cargo.lock`, and the crate version moves from 0.1.156 to 0.1.157. This is the
   change the `version-increment` job prepared for this PR and `version-commit`
@@ -81,9 +83,19 @@ flowchart LR
     D --> H[Refusal or exhausted retry fails]
 ```
 
-- `./quality.sh < /dev/null` passed on the final code with neat-core v0.51.10,
+- The initial implementation's `./quality.sh < /dev/null` passed with neat-core v0.51.10,
   including Clippy, the workspace tests, cargo-deny, actionlint and Markdown
   lint.
+- During PR #359 feedback, `timeout 1200 ./quality.sh < /dev/null` failed at
+  Markdown lint: `.git/graft/ockham/build.md:3:60` reports MD033. The scan
+  includes worker-generated Graft Markdown under `.git/`; no repository lint
+  exclusions were added. Later gate stages were not reached in this run.
+- Feedback checks passed: `scripts/test-writer-credentials.sh` against the
+  prepared pinned issuer bundle, `actionlint`, `scripts/spell-check.sh`,
+  `git diff --check`, and `markdownlint-cli2 --no-globs CONTRIBUTING.md
+  docs/archive/pr-summaries/pr-summary-357.md`. CONTRIBUTING's Prerequisites
+  and Local gate sections now include the writer-test requirements already
+  documented in README's Routine writer credentials section.
 - The `version-increment` job's pin, bump and preparation steps were replayed
   from `ci.yml` on a throwaway commit of this change. They reported nothing to
   commit and set no `changed` output, so `version-commit` is skipped. The
