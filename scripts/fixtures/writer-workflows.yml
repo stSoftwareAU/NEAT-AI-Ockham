@@ -1,0 +1,90 @@
+# Contract fixture: deliberately small; the live files are also validated.
+ci.yml:
+  on:
+    pull_request:
+      types: [opened, synchronize, reopened, ready_for_review]
+      branches: [Develop, milestone/**]
+    workflow_dispatch:
+  permissions: {contents: read}
+  jobs:
+    validation: {permissions: {contents: read}}
+    quality: {permissions: {contents: read}}
+    security:
+      permissions: {contents: read, checks: write, pull-requests: write}
+    shell-checks: {permissions: {contents: read}}
+    spell-check: {permissions: {contents: read}}
+    version-increment: {permissions: {contents: read}}
+    ci-required:
+      permissions: {contents: read}
+      if: always()
+      needs: [validation, quality, security, shell-checks, spell-check, version-increment, version-commit]
+    version-commit:
+      permissions: {contents: read}
+      needs: version-increment
+      if: needs.version-increment.outputs.changed == 'true'
+      timeout-minutes: 10
+      steps:
+        - id: credential-check
+          env:
+            APP_CLIENT_ID: ${{ secrets.ACTIONS_PUSH_APP_CLIENT_ID }}
+            APP_PRIVATE_KEY: ${{ secrets.ACTIONS_PUSH_APP_PRIVATE_KEY }}
+          run: |
+            set -euo pipefail
+            if [[ -z "$APP_CLIENT_ID" || -z "$APP_PRIVATE_KEY" ]]; then
+              echo "::error::ACTIONS_PUSH_APP_CLIENT_ID and ACTIONS_PUSH_APP_PRIVATE_KEY are required"
+              exit 1
+            fi
+        - uses: stSoftwareAU/NEAT-AI-core/.github/actions/bot-push@fixture
+          with:
+            app-client-id: ${{ secrets.ACTIONS_PUSH_APP_CLIENT_ID }}
+            app-private-key: ${{ secrets.ACTIONS_PUSH_APP_PRIVATE_KEY }}
+            allow-github-token: 'false'
+            patch-artifact: version-increment
+            add-paths: >-
+              ockham/Cargo.toml Cargo.lock scripts/runlib.sh scripts/family-pins.sh
+              scripts/cargo-build-cleanup.sh
+cargo-upgrade.yml:
+  on:
+    schedule: [{cron: '0 6 * * 1'}]
+    workflow_dispatch:
+  permissions: {contents: read}
+  jobs:
+    upgrade:
+      permissions: {contents: read}
+      steps:
+        - run: |
+            set -euo pipefail
+            ./scripts/family-pins.sh --hold-fresh "$RUNNER_TEMP/Cargo.lock.before"
+    open-pull-request:
+      permissions: {contents: read}
+      needs: upgrade
+      if: needs.upgrade.outputs.changed == 'true'
+      timeout-minutes: 10
+      steps:
+        - id: credential-check
+          env:
+            APP_CLIENT_ID: ${{ secrets.ACTIONS_PUSH_APP_CLIENT_ID }}
+            APP_PRIVATE_KEY: ${{ secrets.ACTIONS_PUSH_APP_PRIVATE_KEY }}
+          run: |
+            set -euo pipefail
+            if [[ -z "$APP_CLIENT_ID" || -z "$APP_PRIVATE_KEY" ]]; then
+              echo "::error::ACTIONS_PUSH_APP_CLIENT_ID and ACTIONS_PUSH_APP_PRIVATE_KEY are required"
+              exit 1
+            fi
+        # Multiple comment lines and a name must not hide the action.
+        # Inputs may be folded across physical lines.
+        - name: Mint scoped token
+          id: push-token
+          uses: actions/create-github-app-token@fixture
+          with:
+            client-id: ${{ secrets.ACTIONS_PUSH_APP_CLIENT_ID }}
+            private-key: ${{ secrets.ACTIONS_PUSH_APP_PRIVATE_KEY }}
+            repositories: ${{ github.event.repository.name }}
+            permission-contents: write
+            permission-pull-requests: write
+        - uses: peter-evans/create-pull-request@fixture
+          with:
+            token: ${{ steps.push-token.outputs.token }}
+            base: Develop
+            branch: chore/cargo-upgrade
+            add-paths: Cargo.toml ockham/Cargo.toml Cargo.lock

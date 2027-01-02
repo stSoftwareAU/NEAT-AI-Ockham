@@ -34,6 +34,8 @@ env:
 
 jobs:
   quality:
+    permissions:
+      contents: read
     if: github.event_name != 'pull_request' || !github.event.pull_request.draft
     name: Quality Checks
     needs: [validation]
@@ -94,6 +96,8 @@ jobs:
       include-dependency-review: false
 
   validation:
+    permissions:
+      contents: read
     if: github.event_name != 'pull_request' || !github.event.pull_request.draft
     name: Project Validation
     runs-on: ubuntu-latest
@@ -140,6 +144,8 @@ jobs:
         run: cargo metadata --no-deps --format-version 1 > /dev/null
 
   version-increment:
+    permissions:
+      contents: read
     name: Auto-increment Version
     # The unattended machines rebuild only when the crate version changes, so a
     # PR that lands code at an unchanged version ships nothing. Bump it here
@@ -219,9 +225,8 @@ jobs:
       - name: Refresh scripts/family-pins.sh from NEAT-AI-core
         # Copied byte-for-byte from NEAT-AI-core `Develop` exactly as
         # `runlib.sh` is (NEAT-AI-core#681), and never edited here. The new
-        # bytes are gated where they arrive — a push made with the default
-        # GITHUB_TOKEN starts no new workflow run, so the `shell-checks` job of
-        # this run only ever saw the pre-refresh checkout (Issue #210).
+        # bytes are gated where they arrive; this run checks the original SHA.
+        # The App push then starts checks on the updated head (Issue #357).
         env:
           CORE_REF: Develop
           CORE_REPO: stSoftwareAU/NEAT-AI-core
@@ -255,11 +260,10 @@ jobs:
         # base branch has not seen — never on its own (Issue #210).
         #
         # A moved pin is compiled and tested *here*, where it arrives, for the
-        # same reason the refreshed scripts above are linted here: a push made
-        # with the default GITHUB_TOKEN starts no new workflow run, so the
-        # `quality` job of this run only ever saw the pre-move checkout. Without
-        # this, a breaking core release would land on the branch with
-        # `ci-required` already green and nothing having built it.
+        # same reason the refreshed scripts above are linted here: this run's
+        # `quality` job checks the original SHA. The App push starts another
+        # run on the updated head; the preparation gate still rejects a broken
+        # core release before committing it.
         run: |
           set -euo pipefail
           ./scripts/family-pins.sh
@@ -357,7 +361,7 @@ jobs:
     runs-on: ubuntu-latest
     timeout-minutes: 10
     permissions:
-      contents: write
+      contents: read
 
     steps:
       - name: Checkout the patched commit
@@ -367,8 +371,22 @@ jobs:
           fetch-depth: 0
           persist-credentials: false
 
+      # The pinned action historically succeeds without pushing on Dependabot
+      # when secrets are absent. Fail before entering that path for every actor.
+      - name: Require the repository push App configuration
+        id: credential-check
+        env:
+          APP_CLIENT_ID: ${{ secrets.ACTIONS_PUSH_APP_CLIENT_ID }}
+          APP_PRIVATE_KEY: ${{ secrets.ACTIONS_PUSH_APP_PRIVATE_KEY }}
+        run: |
+          set -euo pipefail
+          if [[ -z "$APP_CLIENT_ID" || -z "$APP_PRIVATE_KEY" ]]; then
+            echo "::error::ACTIONS_PUSH_APP_CLIENT_ID and ACTIONS_PUSH_APP_PRIVATE_KEY are required, including for Dependabot runs"
+            exit 1
+          fi
+
       - name: Commit and push the bump, the pin and any refresh
-        uses: stSoftwareAU/NEAT-AI-core/.github/actions/bot-push@6cecdd36dbd6706e423c9ab640fc34e14858c074  # v0.50.0
+        uses: stSoftwareAU/NEAT-AI-core/.github/actions/bot-push@abb24d372963153100ef53f6a59fb526aba66614  # v0.51.10
         with:
           branch: ${{ github.event.pull_request.head.ref }}
           commit-message: ${{ needs.version-increment.outputs.message }}
@@ -381,9 +399,11 @@ jobs:
           patch-artifact: version-increment
           app-client-id: ${{ secrets.ACTIONS_PUSH_APP_CLIENT_ID }}
           app-private-key: ${{ secrets.ACTIONS_PUSH_APP_PRIVATE_KEY }}
-          push-pat: ${{ secrets.ACTIONS_PUSH }}
+          allow-github-token: "false"
 
   shell-checks:
+    permissions:
+      contents: read
     if: github.event_name != 'pull_request' || !github.event.pull_request.draft
     name: Shell Script Quality
     runs-on: ubuntu-latest
@@ -441,6 +461,8 @@ jobs:
         run: ./scripts/test-family-pins-refresh.sh
 
   spell-check:
+    permissions:
+      contents: read
     if: github.event_name != 'pull_request' || !github.event.pull_request.draft
     name: Spell Check
     runs-on: ubuntu-latest
@@ -459,6 +481,8 @@ jobs:
         run: ./scripts/spell-check.sh
 
   ci-required:
+    permissions:
+      contents: read
     name: CI Required Checks
     needs:
       [validation, quality, security, shell-checks, spell-check, version-increment, version-commit]
