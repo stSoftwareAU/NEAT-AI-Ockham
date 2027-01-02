@@ -56,7 +56,7 @@ ci.yml:
               echo "::error::ACTIONS_PUSH_APP_CLIENT_ID and ACTIONS_PUSH_APP_PRIVATE_KEY are required"
               exit 1
             fi
-        - uses: stSoftwareAU/NEAT-AI-core/.github/actions/bot-push@fixture
+        - uses: stSoftwareAU/NEAT-AI-core/.github/actions/bot-push@abb24d372963153100ef53f6a59fb526aba66614  # v0.51.10
           with:
             app-client-id: ${{ secrets.ACTIONS_PUSH_APP_CLIENT_ID }}
             app-private-key: ${{ secrets.ACTIONS_PUSH_APP_PRIVATE_KEY }}
@@ -87,14 +87,14 @@ cargo-upgrade.yml:
         # Inputs may be folded across physical lines.
         - name: Mint scoped token
           id: push-token
-          uses: actions/create-github-app-token@fixture
+          uses: actions/create-github-app-token@bcd2ba49218906704ab6c1aa796996da409d3eb1  # v3.2.0
           with:
             client-id: ${{ secrets.ACTIONS_PUSH_APP_CLIENT_ID }}
             private-key: ${{ secrets.ACTIONS_PUSH_APP_PRIVATE_KEY }}
             repositories: ${{ github.event.repository.name }}
             permission-contents: write
             permission-pull-requests: write
-        - uses: peter-evans/create-pull-request@fixture
+        - uses: peter-evans/create-pull-request@5f6978faf089d4d20b00c7766989d076bb2fc7f1  # v7
           with:
             token: ${{ steps.push-token.outputs.token }}
             base: Develop
