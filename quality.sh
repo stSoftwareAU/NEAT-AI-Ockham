@@ -52,7 +52,12 @@ echo "Checking the CI steps that refresh and run scripts/family-pins.sh (Issue #
 ./scripts/test-family-pins-refresh.sh
 
 echo "Checking routine writer workflows and credential recovery..."
-./scripts/test-writer-credentials.sh < /dev/null
+writer_bundle="$(mktemp)"
+trap 'rm -f "$writer_bundle"' EXIT
+./scripts/prepare-writer-test-provider.sh >"$writer_bundle"
+./scripts/test-writer-credentials.sh "$writer_bundle" < /dev/null
+rm -f "$writer_bundle"
+trap - EXIT
 
 echo "Running codespell preflight..."
 if ! ./scripts/spell-check.sh; then

@@ -3183,13 +3183,17 @@ the trigger, permission, patch and credential contracts. CI's `shell-checks`
 job and `quality.sh` run `scripts/test-writer-credentials.sh`: accepted/rejected
 YAML fixtures, real hand-over and credential-check steps, and the pinned
 issuer's shipped bundle with synthetic HTTP responses and an unregistered key
-generated in memory. The test preparation downloads public pinned action code;
-the issuer tests use no live credential or network. To run locally, install the
-YAML parser and use Node 24:
+generated in memory. `scripts/prepare-writer-test-provider.sh` downloads public
+pinned action code as a separate preparation command; the test runner uses no
+live credential or network. To run locally, install the YAML parser and use
+Node 24:
 
 ```bash
 python3 -m pip install -r .github/requirements/workflow-requirements.txt
-./scripts/test-writer-credentials.sh < /dev/null
+bundle="$(mktemp)"
+trap 'rm -f "$bundle"' EXIT
+./scripts/prepare-writer-test-provider.sh >"$bundle"
+./scripts/test-writer-credentials.sh "$bundle" < /dev/null
 ```
 
 ### Canonical script refresh boundaries

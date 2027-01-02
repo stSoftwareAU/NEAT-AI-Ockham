@@ -46,6 +46,7 @@ class WorkflowTests(unittest.TestCase):
             (lambda d: d["ci.yml"]["on"]["pull_request"]["branches"].remove("milestone/**"), "new heads"),
             (lambda d: d["ci.yml"]["jobs"]["ci-required"]["needs"].remove("version-commit"), "dependency chain"),
             (lambda d: d["ci.yml"]["jobs"]["shell-checks"]["steps"].clear(), "CI must run"),
+            (lambda d: d["ci.yml"]["jobs"]["shell-checks"]["steps"].pop(0), "CI must prepare"),
             (lambda d: d["cargo-upgrade.yml"]["on"].pop("schedule"), "weekly schedule"),
             (lambda d: d["cargo-upgrade.yml"]["on"].pop("workflow_dispatch"), "optional dispatch"),
         ]:

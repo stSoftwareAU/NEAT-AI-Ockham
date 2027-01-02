@@ -470,8 +470,13 @@ jobs:
           set -euo pipefail
           pip install --user --only-binary=:all: --require-hashes -r .github/requirements/workflow-requirements.txt
 
+      - name: Prepare the public pinned App issuer for offline tests
+        run: |
+          set -euo pipefail
+          ./scripts/prepare-writer-test-provider.sh >"$RUNNER_TEMP/writer-app-token.cjs"
+
       - name: Check routine writer workflows and credential recovery
-        run: ./scripts/test-writer-credentials.sh < /dev/null
+        run: ./scripts/test-writer-credentials.sh "$RUNNER_TEMP/writer-app-token.cjs" < /dev/null
 
   spell-check:
     permissions:

@@ -14,7 +14,10 @@ ci.yml:
     shell-checks:
       permissions: {contents: read}
       steps:
-        - run: ./scripts/test-writer-credentials.sh < /dev/null
+        - run: |
+            set -euo pipefail
+            ./scripts/prepare-writer-test-provider.sh >"$RUNNER_TEMP/writer-app-token.cjs"
+        - run: ./scripts/test-writer-credentials.sh "$RUNNER_TEMP/writer-app-token.cjs" < /dev/null
     spell-check: {permissions: {contents: read}}
     version-increment: {permissions: {contents: read}}
     ci-required:

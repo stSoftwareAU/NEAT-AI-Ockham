@@ -108,7 +108,10 @@ def validate(documents):
                 "ci-required must retain the complete dependency chain")
             writer = jobs.get("version-commit", {})
             checks = jobs.get("shell-checks", {}).get("steps", [])
-            require(any(normalise(s.get("run", "")) == "./scripts/test-writer-credentials.sh</dev/null"
+            require(any(normalise(s.get("run", "")) == 'set-euopipefail./scripts/prepare-writer-test-provider.sh>"$RUNNER_TEMP/writer-app-token.cjs"'
+                        and "if" not in s and "continue-on-error" not in s for s in checks),
+                    filename, "CI must prepare the pinned public issuer separately")
+            require(any(normalise(s.get("run", "")) == './scripts/test-writer-credentials.sh"$RUNNER_TEMP/writer-app-token.cjs"</dev/null'
                         and "if" not in s and "continue-on-error" not in s for s in checks),
                     filename, "CI must run the workflow and credential fixtures")
             require(writer.get("needs") == "version-increment" and normalise(writer.get("if")) ==
