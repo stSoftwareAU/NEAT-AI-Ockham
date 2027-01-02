@@ -21,7 +21,7 @@ ci.yml:
     spell-check: {permissions: {contents: read}}
     version-increment: {permissions: {contents: read}}
     ci-required:
-      permissions: {contents: read}
+      permissions: {}
       if: always()
       needs: [validation, quality, security, shell-checks, spell-check, version-increment, version-commit]
     version-commit:

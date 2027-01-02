@@ -499,8 +499,7 @@ jobs:
         run: ./scripts/spell-check.sh
 
   ci-required:
-    permissions:
-      contents: read
+    permissions: {}
     name: CI Required Checks
     needs:
       [validation, quality, security, shell-checks, spell-check, version-increment, version-commit]

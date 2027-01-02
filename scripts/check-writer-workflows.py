@@ -85,7 +85,8 @@ def validate(documents):
                 errors.append(f"{location}: malformed job")
                 continue
             expected = ({"contents": "read", "checks": "write", "pull-requests": "write"}
-                        if filename == "ci.yml" and name == "security" else {"contents": "read"})
+                        if filename == "ci.yml" and name == "security" else
+                        {} if filename == "ci.yml" and name == "ci-required" else {"contents": "read"})
             require(job.get("permissions") == expected, location,
                     "job must declare its minimal native permissions")
             require(not job.get("environment"), location, "routine jobs must not require an environment gate")
