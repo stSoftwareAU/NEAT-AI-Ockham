@@ -15,7 +15,8 @@ Closes #357
 - Bot-written heads need automatic downstream checks. The callers reuse the
   canonical App issuer and NEAT-AI-core `bot-push` rather than introduce another
   credential implementation. Native job tokens remain read-only except the
-  existing security workflow's unchanged check/report permissions.
+  existing security workflow's unchanged check/report permissions; the
+  result-only `ci-required` aggregator receives no token permissions.
 - The local YAML validator owns these two callers' workflow contracts and runs
   with its fixtures in `shell-checks` and `quality.sh`.
 
