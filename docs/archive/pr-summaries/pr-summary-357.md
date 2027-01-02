@@ -11,6 +11,10 @@ gone from `cargo-upgrade.yml` and `ci.yml`.
   on Dependabot runs. Every job declares its own minimal native permissions.
 - The ShellCheck and contract test of each refreshed canonical script moved from
   the fetching step into the next step.
+- The `neat-core` and `neat-cli` pins move from v0.51.8 to v0.51.10, with
+  `Cargo.lock`, and the crate version moves from 0.1.156 to 0.1.157. This is the
+  change the `version-increment` job prepared for this PR and `version-commit`
+  could not push.
 
 The weekly schedule, optional dispatch, PR triggers, 24-hour dependency
 quarantine and the `ci-required` chain are unchanged.
@@ -42,6 +46,10 @@ Closes #357
   matches core; before, that case exited early.
 - App installation and key provisioning stay separate from this change, as the
   issue asks. README lists the secret names, including the Dependabot store.
+- The first CI run failed `Commit the Version Increment` because the App inputs
+  were not available to it. The guard is left as it is. The pin and version
+  change was made here with the job's own `scripts/family-pins.sh` and
+  `scripts/auto-version.sh`, so the job has nothing left to commit on this PR.
 
 ### Undiscoverable Facts
 
@@ -51,12 +59,16 @@ Closes #357
 - The replay without step `env:` is in stSoftwareAU/VibeCoder,
   `worker/deno/lib/pre_push_gate.ts` (`runAffectedShellcheckChecks`). This
   repository no longer depends on that behaviour changing.
-- Whether the App is installed and its secrets are set was not checked. Until
-  they are, the version and dependency writers fail visibly by design.
+- `ACTIONS_PUSH_APP_CLIENT_ID` and `ACTIONS_PUSH_APP_PRIVATE_KEY` still need
+  provisioning, as far as the failed run shows. Until they are available, the
+  dependency writer fails visibly, and so does `version-commit` on any later PR
+  that needs a version bump, pin move or script refresh. That blocks
+  `CI Required Checks` unless the branch already carries the change.
 
 ## Evidence
 
-Workflow, script and documentation changes only; no visual surface.
+Workflow, script, documentation, dependency-pin and version changes; no visual
+surface.
 
 ```mermaid
 flowchart LR
@@ -69,8 +81,13 @@ flowchart LR
     D --> H[Refusal or exhausted retry fails]
 ```
 
-- `./quality.sh < /dev/null` passed on the final code, including Clippy, the
-  workspace tests, cargo-deny, actionlint and Markdown lint.
+- `./quality.sh < /dev/null` passed on the final code with neat-core v0.51.10,
+  including Clippy, the workspace tests, cargo-deny, actionlint and Markdown
+  lint.
+- The `version-increment` job's pin, bump and preparation steps were replayed
+  from `ci.yml` on a throwaway commit of this change. They reported nothing to
+  commit and set no `changed` output, so `version-commit` is skipped. The
+  canonical scripts matched core `Develop` at the same time.
 - The worker's own `runAffectedShellcheckChecks` was run against this branch: it
   failed with `line 4: RUNNER_TEMP: unbound variable` before the step split and
   passes after it, running all three ShellCheck steps.
@@ -117,5 +134,8 @@ flowchart LR
 ## Not checked
 
 - Live App issuance, a real App-written push and the checks it starts.
-- The CI `pip install` step: this container has PyYAML but no `pip`.
-- GitHub-hosted CI on this head, which runs once the PR is raised.
+- The CI `pip install` step locally: this container has PyYAML but no `pip`.
+  The `Shell Script Quality` job that runs it passed on the first CI run.
+- The real-scorer tests against neat-core v0.51.10: no `rust_scorer` build is
+  available here, so they skip.
+- GitHub-hosted CI on the head carrying the pin and version change.
