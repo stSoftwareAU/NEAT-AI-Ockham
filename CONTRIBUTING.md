@@ -21,6 +21,9 @@ moved tag, `Cargo.lock` and the version bump in one commit on your PR branch.
 ## Prerequisites
 
 - Rust pinned by `rust-toolchain.toml` (rustup resolves it automatically).
+- Python 3 with PyYAML (`python3 -m pip install -r
+  .github/requirements/workflow-requirements.txt`) and Node 24 for the routine
+  writer workflow and App issuer contract tests.
 - `shellcheck`, `codespell` (`pip install --user codespell`),
   `cargo install cargo-deny --locked`; optionally `markdownlint-cli2` and
   `actionlint` (CI runs them regardless).
@@ -52,7 +55,8 @@ otherwise valid commits solely because the emoji is absent.
 ```
 
 mirrors CI: shell syntax + shellcheck, the canonical-script contract tests,
-codespell, markdownlint, actionlint, cargo-deny, `cargo fmt --check`, clippy with
+the routine writer workflow and App issuer contract tests, codespell,
+markdownlint, actionlint, cargo-deny, `cargo fmt --check`, clippy with
 `-D warnings -D clippy::filter_next -D clippy::collapsible_if`,
 `cargo test --all-features`, rustdoc with `-D warnings`.
 

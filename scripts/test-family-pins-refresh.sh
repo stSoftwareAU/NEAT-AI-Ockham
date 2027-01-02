@@ -6,17 +6,19 @@
 # that pin is the `version-increment` job: it overwrites `scripts/family-pins.sh`
 # from NEAT-AI-core `Develop` and then runs it. Both steps commit to the PR
 # branch, so their failure paths are worth more than a reading of the YAML. Each
-# step's own `run:` body is lifted out of `.github/workflows/ci.yml` and executed
-# against a `gh` shim — no network, no token, nothing fetched — over a throwaway
-# fixture repository.
+# step's own `run:` body (refresh, the check after it, and the move) is lifted out
+# of `.github/workflows/ci.yml` and executed against a `gh` shim — no network, no
+# token, nothing fetched — over a throwaway fixture repository. Refresh and check
+# run as the runner does them: separate processes, the check only after a
+# successful refresh and without the workflow-only variables (Issue #357).
 #
 # What it pins:
 #   * an unfetchable file fails the refresh and leaves the local copy alone;
 #   * a body that is not a script fails the refresh and leaves the copy alone;
 #   * a differing, healthy copy is installed, still executable;
 #   * an identical copy is left alone;
-#   * a copy that is valid bash but breaks the pin contract fails the refresh —
-#     the gate that stops ungated bytes riding the job's commit;
+#   * a copy that is valid bash but breaks the pin contract fails the job in the
+#     check step — the gate that stops ungated bytes riding the job's commit;
 #   * the move step builds a moved pin, reports it for the commit step, fails
 #     the job when the new core does not compile, and does none of that when
 #     the pin is already current.
@@ -72,8 +74,10 @@ extract_to() {
 }
 
 REFRESH_STEP="${WORK_DIR}/refresh.sh"
+CHECK_STEP="${WORK_DIR}/check.sh"
 MOVE_STEP="${WORK_DIR}/move.sh"
 extract_to "${REFRESH_STEP}" "Refresh scripts/family-pins.sh from NEAT-AI-core"
+extract_to "${CHECK_STEP}" "Check the refreshed scripts/family-pins.sh"
 extract_to "${MOVE_STEP}" "Move the neat-core pin to core's latest release"
 
 # A `gh` that prints the file $1 instead of fetching it, or fails when $1 is
@@ -94,7 +98,7 @@ EOF
 }
 
 # A fixture repository carrying a stale copy of the script being refreshed,
-# plus the contract test the refresh step runs over the new bytes.
+# plus the contract test the check step runs over the new bytes.
 new_fixture() {
   local dir="${WORK_DIR}/$1"
   mkdir -p "${dir}/scripts"
@@ -113,7 +117,9 @@ run_refresh() {
       RUNNER_TEMP="${WORK_DIR}" \
       CORE_REF=Develop \
       CORE_REPO=stSoftwareAU/NEAT-AI-core \
-      bash "${REFRESH_STEP}"
+      bash "${REFRESH_STEP}" &&
+      : >"${WORK_DIR}/${name}.refreshed" &&
+      env -u RUNNER_TEMP -u CORE_REF -u CORE_REPO bash "${CHECK_STEP}"
   ) >"${WORK_DIR}/${name}.out" 2>"${WORK_DIR}/${name}.err"
 }
 
@@ -159,13 +165,16 @@ assert_eq "an identical copy is reported as already matching" "0" \
   "$(grep -q 'already matches' "${WORK_DIR}/identical.out"; echo $?)"
 
 echo ""
-echo "=== valid bash that breaks the pin contract fails the step ==="
+echo "=== valid bash that breaks the pin contract fails the job ==="
 DIR="$(new_fixture contract)"
 BEFORE_CANONICAL="$(cksum <"${CANONICAL}")"
 printf '#!/usr/bin/env bash\n# parses, rewrites nothing, refuses nothing\nset -euo pipefail\nexit 0\n' \
   >"${WORK_DIR}/contract.payload"
 run_refresh "${DIR}" "${WORK_DIR}/contract.payload" contract && RC=0 || RC=$?
-assert_eq "a contract-breaking copy fails the step" "1" "${RC}"
+assert_eq "a contract-breaking copy fails the job" "1" "${RC}"
+REFRESHED=no
+[[ -f "${WORK_DIR}/contract.refreshed" ]] && REFRESHED=yes
+assert_eq "the refresh step passes, so the check step is what refuses" "yes" "${REFRESHED}"
 assert_eq "the failure is the contract test, not the fetch" "0" \
   "$(grep -q 'FAIL: ' "${WORK_DIR}/contract.out"; echo $?)"
 assert_eq "this repository's own canonical copy is untouched by these tests" \

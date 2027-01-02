@@ -1,0 +1,102 @@
+# Contract fixture: deliberately small; the live files are also validated.
+ci.yml:
+  on:
+    pull_request:
+      types: [opened, synchronize, reopened, ready_for_review]
+      branches: [Develop, milestone/**]
+    workflow_dispatch:
+  permissions: {contents: read}
+  jobs:
+    validation: {permissions: {contents: read}}
+    quality: {permissions: {contents: read}}
+    security:
+      permissions: {contents: read, checks: write, pull-requests: write}
+    shell-checks:
+      permissions: {contents: read}
+      steps:
+        - run: |
+            set -euo pipefail
+            ./scripts/prepare-writer-test-provider.sh >"$RUNNER_TEMP/writer-app-token.cjs"
+        - run: ./scripts/test-writer-credentials.sh "$RUNNER_TEMP/writer-app-token.cjs" < /dev/null
+    spell-check: {permissions: {contents: read}}
+    version-increment:
+      permissions: {contents: read}
+      steps:
+        - name: Refresh scripts/runlib.sh from NEAT-AI-core
+          run: echo refresh
+        - name: Check the refreshed scripts/runlib.sh
+          run: |
+            set -euo pipefail
+            shellcheck --severity=warning -s bash scripts/cargo-build-cleanup.sh scripts/runlib.sh
+            ./scripts/test-runlib.sh </dev/null
+        - name: Refresh scripts/family-pins.sh from NEAT-AI-core
+          run: echo refresh
+        - name: Check the refreshed scripts/family-pins.sh
+          run: |
+            set -euo pipefail
+            shellcheck --severity=warning -s bash scripts/family-pins.sh
+            ./scripts/test-family-pins.sh </dev/null
+    ci-required:
+      permissions: {}
+      if: always()
+      needs: [validation, quality, security, shell-checks, spell-check, version-increment, version-commit]
+    version-commit:
+      permissions: {contents: read}
+      needs: version-increment
+      if: needs.version-increment.outputs.changed == 'true'
+      timeout-minutes: 10
+      steps:
+        - id: push
+          uses: stSoftwareAU/NEAT-AI-core/.github/actions/bot-push@abb24d372963153100ef53f6a59fb526aba66614  # v0.51.10
+          with:
+            app-client-id: ${{ secrets.ACTIONS_PUSH_APP_CLIENT_ID }}
+            app-private-key: ${{ secrets.ACTIONS_PUSH_APP_PRIVATE_KEY }}
+            allow-github-token: 'false'
+            patch-artifact: version-increment
+            add-paths: >-
+              ockham/Cargo.toml Cargo.lock scripts/runlib.sh scripts/family-pins.sh
+              scripts/cargo-build-cleanup.sh
+        - id: push-check
+          env:
+            PUSHED: ${{ steps.push.outputs.pushed }}
+          run: |
+            set -euo pipefail
+            if [[ "$GITHUB_ACTOR" == "dependabot[bot]" && "$PUSHED" != "true" ]]; then
+              echo "::error::bot-push pushed nothing on this Dependabot run"
+              exit 1
+            fi
+cargo-upgrade.yml:
+  on:
+    schedule: [{cron: '0 6 * * 1'}]
+    workflow_dispatch:
+  permissions: {contents: read}
+  jobs:
+    upgrade:
+      permissions: {contents: read}
+      steps:
+        - run: |
+            set -euo pipefail
+            ./scripts/family-pins.sh --hold-fresh "$RUNNER_TEMP/Cargo.lock.before"
+    open-pull-request:
+      permissions: {contents: read}
+      needs: upgrade
+      if: needs.upgrade.outputs.changed == 'true'
+      timeout-minutes: 10
+      steps:
+        # Multiple comment lines and a name must not hide the action.
+        # Inputs may be folded across physical lines.
+        - name: Mint scoped token
+          id: push-token
+          uses: actions/create-github-app-token@bcd2ba49218906704ab6c1aa796996da409d3eb1  # v3.2.0
+          with:
+            client-id: ${{ secrets.ACTIONS_PUSH_APP_CLIENT_ID }}
+            private-key: ${{ secrets.ACTIONS_PUSH_APP_PRIVATE_KEY }}
+            repositories: ${{ github.event.repository.name }}
+            permission-contents: write
+            permission-pull-requests: write
+        - uses: peter-evans/create-pull-request@5f6978faf089d4d20b00c7766989d076bb2fc7f1  # v7
+          with:
+            token: ${{ steps.push-token.outputs.token }}
+            base: Develop
+            branch: chore/cargo-upgrade
+            add-paths: Cargo.toml ockham/Cargo.toml Cargo.lock

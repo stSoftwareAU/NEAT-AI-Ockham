@@ -34,6 +34,8 @@ env:
 
 jobs:
   quality:
+    permissions:
+      contents: read
     if: github.event_name != 'pull_request' || !github.event.pull_request.draft
     name: Quality Checks
     needs: [validation]
@@ -94,6 +96,8 @@ jobs:
       include-dependency-review: false
 
   validation:
+    permissions:
+      contents: read
     if: github.event_name != 'pull_request' || !github.event.pull_request.draft
     name: Project Validation
     runs-on: ubuntu-latest
@@ -140,6 +144,8 @@ jobs:
         run: cargo metadata --no-deps --format-version 1 > /dev/null
 
   version-increment:
+    permissions:
+      contents: read
     name: Auto-increment Version
     # The unattended machines rebuild only when the crate version changes, so a
     # PR that lands code at an unchanged version ships nothing. Bump it here
@@ -212,16 +218,22 @@ jobs:
               cp "$fetched" "scripts/${helper}"
               chmod +x "scripts/${helper}"
             fi
-            shellcheck --severity=warning -s bash "scripts/${helper}"
           done
+
+      # A step of its own, reading only the checkout, so it also runs outside
+      # Actions: the pre-push gate replays every ShellCheck step (Issue #357).
+      - name: Check the refreshed scripts/runlib.sh
+        run: |
+          set -euo pipefail
+          shellcheck --severity=warning -s bash scripts/cargo-build-cleanup.sh scripts/runlib.sh
           ./scripts/test-runlib.sh </dev/null
 
       - name: Refresh scripts/family-pins.sh from NEAT-AI-core
         # Copied byte-for-byte from NEAT-AI-core `Develop` exactly as
         # `runlib.sh` is (NEAT-AI-core#681), and never edited here. The new
-        # bytes are gated where they arrive — a push made with the default
-        # GITHUB_TOKEN starts no new workflow run, so the `shell-checks` job of
-        # this run only ever saw the pre-refresh checkout (Issue #210).
+        # bytes are gated by the next step, before anything else here runs or
+        # commits them; this run's `shell-checks` job checks the original SHA.
+        # The App push then starts checks on the updated head (Issue #357).
         env:
           CORE_REF: Develop
           CORE_REPO: stSoftwareAU/NEAT-AI-core
@@ -246,6 +258,10 @@ jobs:
           echo "Refreshing scripts/family-pins.sh from ${CORE_REPO}@${CORE_REF}"
           cp "$fetched" scripts/family-pins.sh
           chmod +x scripts/family-pins.sh
+
+      - name: Check the refreshed scripts/family-pins.sh
+        run: |
+          set -euo pipefail
           shellcheck --severity=warning -s bash scripts/family-pins.sh
           ./scripts/test-family-pins.sh </dev/null
 
@@ -255,11 +271,10 @@ jobs:
         # base branch has not seen — never on its own (Issue #210).
         #
         # A moved pin is compiled and tested *here*, where it arrives, for the
-        # same reason the refreshed scripts above are linted here: a push made
-        # with the default GITHUB_TOKEN starts no new workflow run, so the
-        # `quality` job of this run only ever saw the pre-move checkout. Without
-        # this, a breaking core release would land on the branch with
-        # `ci-required` already green and nothing having built it.
+        # same reason the refreshed scripts above are linted here: this run's
+        # `quality` job checks the original SHA. The App push starts another
+        # run on the updated head; the preparation gate still rejects a broken
+        # core release before committing it.
         run: |
           set -euo pipefail
           ./scripts/family-pins.sh
@@ -357,7 +372,7 @@ jobs:
     runs-on: ubuntu-latest
     timeout-minutes: 10
     permissions:
-      contents: write
+      contents: read
 
     steps:
       - name: Checkout the patched commit
@@ -368,7 +383,8 @@ jobs:
           persist-credentials: false
 
       - name: Commit and push the bump, the pin and any refresh
-        uses: stSoftwareAU/NEAT-AI-core/.github/actions/bot-push@6cecdd36dbd6706e423c9ab640fc34e14858c074  # v0.50.0
+        id: push
+        uses: stSoftwareAU/NEAT-AI-core/.github/actions/bot-push@abb24d372963153100ef53f6a59fb526aba66614  # v0.51.10
         with:
           branch: ${{ github.event.pull_request.head.ref }}
           commit-message: ${{ needs.version-increment.outputs.message }}
@@ -381,9 +397,25 @@ jobs:
           patch-artifact: version-increment
           app-client-id: ${{ secrets.ACTIONS_PUSH_APP_CLIENT_ID }}
           app-private-key: ${{ secrets.ACTIONS_PUSH_APP_PRIVATE_KEY }}
-          push-pat: ${{ secrets.ACTIONS_PUSH }}
+          allow-github-token: "false"
+
+      # Without the App configuration the pinned action fails for every actor
+      # but Dependabot, where it warns and succeeds without pushing. Read what
+      # it reports, so this step needs no credential of its own.
+      - name: Require the commit to have been pushed on Dependabot runs
+        id: push-check
+        env:
+          PUSHED: ${{ steps.push.outputs.pushed }}
+        run: |
+          set -euo pipefail
+          if [[ "$GITHUB_ACTOR" == "dependabot[bot]" && "$PUSHED" != "true" ]]; then
+            echo "::error::bot-push pushed nothing on this Dependabot run; check that ACTIONS_PUSH_APP_CLIENT_ID and ACTIONS_PUSH_APP_PRIVATE_KEY are in the Dependabot secret store"
+            exit 1
+          fi
 
   shell-checks:
+    permissions:
+      contents: read
     if: github.event_name != 'pull_request' || !github.event.pull_request.draft
     name: Shell Script Quality
     runs-on: ubuntu-latest
@@ -440,7 +472,27 @@ jobs:
       - name: Check the CI steps that refresh and run scripts/family-pins.sh
         run: ./scripts/test-family-pins-refresh.sh
 
+      - name: Set up Node for the App issuer contract tests
+        uses: actions/setup-node@8fccf151e3ba8038c300f83b40c8fd1e94f9c5ce  # v7.2.0
+        with:
+          node-version: "24.24.0"
+
+      - name: Install the workflow YAML parser
+        run: |
+          set -euo pipefail
+          pip install --user --only-binary=:all: --require-hashes -r .github/requirements/workflow-requirements.txt
+
+      - name: Prepare the public pinned App issuer for offline tests
+        run: |
+          set -euo pipefail
+          ./scripts/prepare-writer-test-provider.sh >"$RUNNER_TEMP/writer-app-token.cjs"
+
+      - name: Check routine writer workflows and credential recovery
+        run: ./scripts/test-writer-credentials.sh "$RUNNER_TEMP/writer-app-token.cjs" < /dev/null
+
   spell-check:
+    permissions:
+      contents: read
     if: github.event_name != 'pull_request' || !github.event.pull_request.draft
     name: Spell Check
     runs-on: ubuntu-latest
@@ -459,6 +511,7 @@ jobs:
         run: ./scripts/spell-check.sh
 
   ci-required:
+    permissions: {}
     name: CI Required Checks
     needs:
       [validation, quality, security, shell-checks, spell-check, version-increment, version-commit]
